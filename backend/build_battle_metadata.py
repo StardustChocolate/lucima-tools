@@ -69,6 +69,11 @@ def read_rows(source: Path, name: str):
         yield number, consumed
 
 
+def build_sweep_energy(source: Path) -> dict:
+    return {row["ID"]: int(row["Energy"]) for _, row in read_rows(source, "Scene")
+            if row["ID"].startswith(("Hunt", "Elf", "BH", "URG_")) and "Energy" in row}
+
+
 def build_battle_metadata(source: Path, provenance: dict) -> tuple[dict, dict]:
     tables, counts, unresolved, hashes = {}, {}, [], {}
     extraction_path = source / "文本" / "文本提取报告.json"

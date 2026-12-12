@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>LucimaTools · 璐茜玛的深层幻影</title>
   <link rel="icon" type="image/png" href="/assets/app-icon.png?v=77">
-  <link rel="stylesheet" href="/static/style.css?v=271">
+  <link rel="stylesheet" href="/static/style.css?v=322">
   <link rel="stylesheet" href="/static/encyclopedia-card.css?v=7">
   <link rel="stylesheet" href="/static/encyclopedia-bond.css?v=1">
 </head>
@@ -436,23 +436,28 @@
           <div class="toolbox-home" id="toolboxHome">
             <div class="tool-grid">
               <button class="tool-tile tool-tile-primary" type="button" data-tool="equipment-filter">
-                <span class="tool-icon" aria-hidden="true"><img class="task-icon-light-invert" src="/assets/ui/equipment.png" alt=""></span>
-                <span class="tool-tile-copy"><strong>装备过滤器</strong><small>管理装备筛选方案</small></span>
+                <span class="tool-icon tool-icon-equipment" aria-hidden="true"></span>
+                <span class="tool-tile-copy"><strong>装备过滤器</strong><small>老实刷装备，很枯燥吧~</small></span>
+                <span class="tool-arrow" aria-hidden="true">→</span>
+              </button>
+              <button class="tool-tile" type="button" data-tool="sale">
+                <span class="tool-icon tool-icon-svg" aria-hidden="true"><svg><use href="#ui-trash-2"></use></svg></span>
+                <span class="tool-tile-copy"><strong>自动分解</strong><small>一把抓住，顷刻炼化</small></span>
                 <span class="tool-arrow" aria-hidden="true">→</span>
               </button>
               <button class="tool-tile" type="button" data-tool="encyclopedia">
-                <span class="tool-icon" aria-hidden="true"><img class="task-icon-light-invert" src="/assets/ui/hero-illustrated.png" alt=""></span>
-                <span class="tool-tile-copy"><strong>图鉴查询</strong><small>浏览角色与羁绊资料</small></span>
+                <span class="tool-icon tool-icon-hero-illustrated" aria-hidden="true"></span>
+                <span class="tool-tile-copy"><strong>图鉴查询</strong><small>图鉴图鉴，谁是星陨计划胸最大的女人？</small></span>
                 <span class="tool-arrow" aria-hidden="true">→</span>
               </button>
               <button class="tool-tile" type="button" data-tool="gacha">
-                <span class="tool-icon" aria-hidden="true"><img class="task-icon-light-invert" src="/assets/ui/summon.png" alt=""></span>
-                <span class="tool-tile-copy"><strong>抽卡</strong><small>选择卡池，自动招募 UP 目标</small></span>
+                <span class="tool-icon tool-icon-summon" aria-hidden="true"></span>
+                <span class="tool-tile-copy"><strong>抽卡</strong><small>我的回合，抽卡！</small></span>
                 <span class="tool-arrow" aria-hidden="true">→</span>
               </button>
               <button class="tool-tile" type="button" data-tool="background-limit-test">
                 <span class="tool-icon tool-icon-svg" aria-hidden="true"><svg><use href="#ui-timer"></use></svg></span>
-                <span class="tool-tile-copy"><strong>后台计时测试</strong><small>比较应用内外计时</small></span>
+                <span class="tool-tile-copy"><strong>后台计时测试</strong><small>？！砸瓦鲁多？！</small></span>
                 <span class="tool-arrow" aria-hidden="true">→</span>
               </button>
               <div class="tool-tile tool-tile-muted" aria-disabled="true">
@@ -463,10 +468,38 @@
             </div>
           </div>
 
+          <div class="tool-page hidden" id="equipmentSalePage">
+            <div class="tool-page-head">
+              <button class="tool-back" type="button" id="saleBack">← <span>返回工具箱</span></button>
+              <div class="tool-page-title"><h2>自动分解</h2></div>
+            </div>
+            <div class="tool-tab-row">
+              <div class="seg tool-tabs" role="group" aria-label="分解类别">
+                <button type="button" class="active" aria-pressed="true" aria-controls="saleEquipmentPanel">装备</button>
+              </div>
+            </div>
+            <div class="card sale-workspace" id="saleEquipmentPanel">
+              <h3>规则定义</h3>
+              <div id="saleRules"></div>
+              <label class="request-delay-toggle">
+                <span class="settings-row-copy">
+                  <b id="saleReserveChipsName">预留炼制芯片装备</b>
+                  <small class="tdesc" id="saleReserveChipsHint">保留 70 级 +0 装备：稀有 36 件、史诗 2 件</small>
+                </span>
+                <span class="target-score-toggle">
+                  <input type="checkbox" role="switch" id="saleReserveChips" aria-labelledby="saleReserveChipsName" aria-describedby="saleReserveChipsHint">
+                  <span class="target-score-switch" aria-hidden="true"></span>
+                </span>
+              </label>
+              <p class="tdesc">排除已锁定、已穿戴装备</p>
+              <div id="saleSummary" role="status"></div>
+              <button type="button" class="btn primary" id="saleSubmit" disabled>批量分解</button>
+            </div>
+          </div>
           <div class="tool-page hidden" id="equipmentFilterPage">
             <div class="tool-page-head">
               <button class="tool-back" type="button" id="toolboxBack">← <span>返回工具箱</span></button>
-              <div class="tool-page-title"><span class="tool-icon small" aria-hidden="true"><img class="task-icon-light-invert" src="/assets/ui/equipment.png" alt=""></span><h2>装备过滤器</h2></div>
+              <div class="tool-page-title"><span class="tool-icon small tool-icon-equipment" aria-hidden="true"></span><h2>装备过滤器</h2></div>
               <span class="preview-badge">预览</span>
             </div>
             <div class="filter-workspace">
@@ -585,17 +618,39 @@
           <div class="tool-page hidden" id="gachaPage">
             <div class="tool-page-head">
               <button class="tool-back" type="button" id="gachaBack">← <span>返回工具箱</span></button>
-              <div class="tool-page-title"><span class="tool-icon small" aria-hidden="true"><img class="task-icon-light-invert" src="/assets/ui/summon.png" alt=""></span><h2>抽卡</h2></div>
+              <div class="tool-page-title"><span class="tool-icon small tool-icon-summon" aria-hidden="true"></span><h2>抽卡</h2></div>
             </div>
             <div class="gacha-workspace">
+              <div class="tool-tab-row">
+                <div class="seg tool-tabs" id="gachaTabs" role="group" aria-label="抽卡功能">
+                  <button type="button" data-gacha-tab="summon" class="active" aria-pressed="true">自动抽卡</button>
+                  <button type="button" data-gacha-tab="history" aria-pressed="false">抽卡记录</button>
+                </div>
+                <div class="gacha-history-sync">
+                  <span class="gacha-history-status" id="gachaHistoryStatus" role="status"></span>
+                  <button class="act-options-refresh" type="button" id="gachaHistoryRefresh" title="同步抽卡记录" aria-label="同步抽卡记录">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-rotate-cw"></use></svg>
+                  </button>
+                </div>
+              </div>
               <div class="card gacha-settings" id="gachaSettings"><div class="tdesc">正在加载卡池…</div></div>
+              <div id="gachaHistory" class="hidden">
+                <section class="gacha-history-summary" id="gachaHistorySummary" aria-labelledby="gachaHistoryOverviewTitle">
+                  <h3 class="gacha-rating-heading" id="gachaHistoryOverviewTitle">
+                    <span class="gacha-rating-dial" aria-hidden="true"></span>
+                    <span class="gacha-rating-text"><span>近期评价</span> <strong id="gachaHistoryRating">…</strong></span>
+                  </h3>
+                  <div class="gacha-history-overview" id="gachaHistoryOverview"></div>
+                </section>
+                <div class="card gacha-history-detail" id="gachaHistoryDetail"></div>
+              </div>
             </div>
           </div>
 
           <div class="tool-page hidden" id="encyclopediaPage">
             <div class="tool-page-head encyclopedia-page-head">
               <button class="tool-back" type="button" id="encyclopediaBack">← <span>返回工具箱</span></button>
-              <div class="tool-page-title"><span class="tool-icon small" aria-hidden="true"><img class="task-icon-light-invert" src="/assets/ui/hero-illustrated.png" alt=""></span><h2>图鉴查询</h2></div>
+              <div class="tool-page-title"><span class="tool-icon small tool-icon-hero-illustrated" aria-hidden="true"></span><h2>图鉴查询</h2></div>
             </div>
 
             <div class="encyclopedia-collection seg" id="encyclopediaCollection" role="group" aria-label="图鉴类型">
@@ -643,7 +698,7 @@
           <div class="tool-page hidden" id="encyclopediaDetailPage">
             <div class="tool-page-head encyclopedia-page-head encyclopedia-detail-page-head">
               <button class="tool-back" type="button" id="encyclopediaDetailBack">← <span>返回图鉴</span></button>
-              <div class="tool-page-title"><span class="tool-icon small" aria-hidden="true"><img class="task-icon-light-invert" src="/assets/ui/hero-illustrated.png" alt=""></span><h2>角色图鉴</h2></div>
+              <div class="tool-page-title"><span class="tool-icon small tool-icon-hero-illustrated" aria-hidden="true"></span><h2>角色图鉴</h2></div>
               <div class="encyclopedia-detail-actions">
               <div class="encyclopedia-zoom-controls" role="group" aria-label="图鉴卡片缩放">
                 <button type="button" data-encyclopedia-zoom="out" title="缩小卡片" aria-label="缩小卡片"><svg aria-hidden="true"><use href="#ui-zoom-out"></use></svg></button>
@@ -1078,12 +1133,14 @@
   <script src="/static/encyclopedia-media.js?v=4"></script>
   <script src="/static/encyclopedia-export.js?v=6"></script>
   <script src="/static/voting.js?v=2"></script>
-  <script src="/static/reward-track.js?v=1"></script>
-  <script src="/static/anniversary.js?v=2"></script>
+  <script src="/static/reward-track.js?v=3"></script>
+  <script src="/static/anniversary.js?v=3"></script>
   <script src="/static/activity-store.js?v=3"></script>
-  <script src="/static/gacha.js?v=9"></script>
-  <script src="/static/app.js?v=286"></script>
-  <script src="/static/guild.js?v=14"></script>
+  <script src="/static/gacha.js?v=12"></script>
+  <script src="/static/gacha-history.js?v=30"></script>
+  <script src="/static/equipment-sale.js?v=6"></script>
+  <script src="/static/app.js?v=298"></script>
+  <script src="/static/guild.js?v=15"></script>
   <script src="/static/guild-store.js?v=5"></script>
 </body>
 </html>

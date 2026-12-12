@@ -766,6 +766,7 @@ class GameClient:
         with self._inventory_lock:
             self.account_state = state
             self._activity_pending = None
+            self._equipment_sale_pending = set()
             self._reset_inventory_locked(state)
             game_clock.sync(self, state, reset=True)
 
@@ -852,7 +853,10 @@ class GameClient:
         results = body.get("Results")
         settlements = [body] + ([entry for entry in results if isinstance(entry, dict)]
                                 if isinstance(results, list) else [])
+        from .equipment_sale import merge_settlement
         for settlement in settlements:
+            merge_settlement(self.account_state, settlement)
+            self._update_collect_book(settlement)
             drop = settlement.get("Drop")
             record = settlement.get("CommodityRecord")
             guild_cost = isinstance(record, dict) and record.get("Store") == "CaptainShop"
@@ -906,6 +910,26 @@ class GameClient:
         callback = getattr(self, 'inventory_increase_callback', None)
         if callback and increases:
             callback(increases)
+
+    def _update_collect_book(self, settlement):
+        book = (self.account_state.get('CollectBook') or {}).get('Datas')
+        if not isinstance(book, list):
+            return
+        gained = set()
+        for field in ('Drop', 'VirtualDrop'):
+            drop = settlement.get(field)
+            if not isinstance(drop, dict) or not isinstance(drop.get('Items'), list):
+                continue
+            for entry in drop['Items']:
+                if not isinstance(entry, dict):
+                    continue
+                for key, kind in (('RoleData', 'Role'), ('Artifact', 'Artifact')):
+                    obj = entry.get(key)
+                    if isinstance(obj, dict) and isinstance(obj.get('StaticID'), str):
+                        gained.add((kind, obj['StaticID']))
+        if gained:
+            gained.difference_update((row.get('Type'), row.get('StaticID')) for row in book if isinstance(row, dict))
+            book.extend({'Type': kind, 'StaticID': sid} for kind, sid in gained)
 
     def _apply_commodity_record(self, body: dict):
         """把 BuyCommodity 响应里的 `CommodityRecord`(该档购买后的新状态)写回缓存货架。

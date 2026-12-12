@@ -587,8 +587,8 @@ async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_
         if win and not response["confirmed"]:
             response.update(ok=False, detail="结算结果未确认，等待登录同步刷新")
         if response["ok"] and response["confirmed"]:
-            from .tasks import _format_scene_drop
-            response["lines"] = _format_scene_drop(reward).get("lines", [])
+            from .tasks import settle_scene_drop
+            response["lines"] = settle_scene_drop(reward).get("lines", [])
     return response
 
 

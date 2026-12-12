@@ -20,6 +20,7 @@ from datetime import datetime, time as datetime_time, timedelta, timezone
 from typing import Any, Callable
 
 from . import config, game_clock
+from .summon_history import service as summon_history, new_sync as new_summon_history_sync
 from .maintenance import service as maintenance_service
 from .logutil import log as _log
 from . import redeem_codes
@@ -105,6 +106,7 @@ class Account:
         self.email = email
         self.client = client
         self.portal = portal
+        self.sale_batches = {}  # 本账号正在扫荡的各轮装备掉落，读写受 self.lock 保护
         self.shop_shelf: list | None = None
         self.support_cache: dict = {}         # 活动关卡助战列表原始条目 cuid->entry
         self.lock = threading.Lock()          # 保护对 client 的并发访问
@@ -127,6 +129,7 @@ class Account:
         self._shop_free_last = 0.0
         self._state_refresh_at = _next_daily_state_refresh()
         self.state_revision = 1
+        self.summon_history_sync = new_summon_history_sync()
         self.state_synced_at = int(time.time() * 1000)
         game_clock.now_ms(self.client)
         self._request_context = threading.local()
@@ -893,6 +896,7 @@ class Account:
             runtime['captainShopWatchCurrencies'] = set()
 
     def _note_guild_login(self):
+        summon_history.request(self, login=True)
         # Drop the old server clock after a new authoritative login snapshot.
         self.guild_runtime.clear()
         self.guild_runtime["stateSyncedAtMs"] = self.state_synced_at
@@ -1329,6 +1333,13 @@ class Account:
             return 0.0
         # 每日快照刷新是账号级调度事件，即使没有开启任何任务也必须参与唤醒计算。
         cands: list[float] = [max(0.0, self._state_refresh_at - now), redeem_codes.next_refresh_delay()]
+        history_delay = summon_history.delay(self)
+        if history_delay == 0:
+            # Continue queued history immediately; the next turn still runs
+            # normal tasks first. Do not clamp this to the overdue-task delay.
+            return 0.0
+        if history_delay is not None:
+            cands.append(history_delay)
         guild_delay = self._guild_due_delay()
         if guild_delay is not None:
             cands.append(guild_delay)
@@ -1555,6 +1566,9 @@ class Account:
                     self._startup_done = True
                     self._run_startup_tasks()
                 self.run_due(prefix, login_only=False)
+                # History is optional work: one query after all normal tasks,
+                # releasing the account between pools so other work can proceed.
+                summon_history.step(self)
             except Exception as e:
                 _log.exception("账号 %s 后台巡检异常: %s", self.email, e)
                 self.push_log({"id": "automation", "name": "自动任务", "ok": False,

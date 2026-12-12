@@ -13,8 +13,10 @@ from __future__ import annotations
 import json
 import logging
 import platform as host_platform
+import queue
 import re
 import sys
+import threading
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -80,6 +82,43 @@ def format_payload(value: Any) -> str:
         return json.dumps(safe, ensure_ascii=False, separators=(",", ":"))
     return str(safe)
 
+class _ConsoleHandler(logging.Handler):
+    """Mirror logs without letting a paused terminal block application threads."""
+
+    def __init__(self, stream):
+        super().__init__()
+        self._stream = stream
+        self._messages: queue.Queue[str | None] = queue.Queue(maxsize=256)
+        threading.Thread(target=self._write_messages, name="console-log", daemon=True).start()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self._closed:
+            return
+        try:
+            self._messages.put_nowait(self.format(record))
+        except queue.Full:
+            # The rotating file handler already has the full log.
+            pass
+
+    def _write_messages(self) -> None:
+        while not self._closed:
+            message = self._messages.get()
+            if message is None:
+                return
+            try:
+                self._stream.write(message + '\n')
+                self._stream.flush()
+            except (OSError, ValueError):
+                pass
+
+    def close(self) -> None:
+        super().close()
+        try:
+            self._messages.put_nowait(None)
+        except queue.Full:
+            pass
+
+
 _configured = False
 
 
@@ -102,8 +141,8 @@ def setup() -> logging.Logger:
     except Exception:
         pass  # 日志目录不可写时不影响主流程
     # 源码运行时也往 stderr 打一份（冻结后无控制台，写文件为主）
-    if not getattr(sys, "frozen", False):
-        sh = logging.StreamHandler()
+    if not getattr(sys, "frozen", False) and sys.stderr is not None:
+        sh = _ConsoleHandler(sys.stderr) if config.TEST_SERVER else logging.StreamHandler(sys.stderr)
         sh.setFormatter(logging.Formatter("[%(levelname)s] %(message)s"))
         logger.addHandler(sh)
     _configured = True

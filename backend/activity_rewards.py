@@ -14,7 +14,15 @@ from .game_client import GameError, GameMessage
 KINDS = {'story': '故事奖励', 'achievement': '成就奖励'}
 
 
-def build_catalog(quests, groups, activities, loc, catalog_version=''):
+def build_catalog(quests, groups, activities, loc, catalog_version='', *, drops=(), names=None):
+    fixed_rewards = {}
+    for row in drops:
+        count = row.get('MinItemCount') or ''
+        if (row.get('Rate') == '1' and count.isdigit() and count == row.get('MaxItemCount')
+                and not row.get('Group') and not row.get('DropFun') and row.get('TagString')):
+            item = row['TagString']
+            fixed_rewards.setdefault(row['DropID'], []).append(
+                {'item': item, 'count': int(count), 'name': (names or {}).get(item, item)})
     definitions = {row['ID']: row for row in activities if row.get('Type') == 'SideStory'}
     owners = {row['ID']: row for row in groups
               if row.get('Type') in {'Branch', 'BranchAchievement'}
@@ -37,14 +45,25 @@ def build_catalog(quests, groups, activities, loc, catalog_version=''):
         guards = list(dict.fromkeys(filter(None, [
             *str(group.get('ActivityIDs') or '').split('~'),
             *str(row.get('ActivityIDs') or '').split('~')])))
-        event[kind].append({'id': row['ID'], 'activities': guards})
-    return {'schema': 1, 'catalog': catalog_version, 'activities': result}
+        quest = {'id': row['ID'], 'activities': guards}
+        if kind == 'story':
+            scene = re.search(r'_(\d+)_(\d+)$', row.get('ConditionID') or '')
+            if scene:
+                quest['label'] = '-'.join(scene.groups())
+            if row.get('Condition') == 'GroupQuestFinished':
+                quest['label'] = '完成'
+            quest['rewards'] = fixed_rewards.get(row.get('Drops'), [])
+        else:
+            quest['label'] = loc.get(row.get('CustomConditionText')) or loc.get(row.get('Name')) or row['ID']
+            quest['target'] = int(row.get('ConditionCount') or 1)
+        event[kind].append(quest)
+    return {'schema': 3, 'catalog': catalog_version, 'activities': result}
 
 
 @resources.cached
 def catalog():
     data = resources.read_json('assets/game_config.json', {}).get('activityRewards')
-    if data is None:
+    if not isinstance(data, dict) or data.get('schema') != 3:
         # An installed app can still have the same official release compiled
         # by an earlier version. Only use the bundled catalog if it matches.
         root = Path(os.environ.get('ARK_ASSET_ROOT') or Path(__file__).resolve().parents[1])
@@ -52,7 +71,7 @@ def catalog():
         current = resources.snapshot().manifest.get('catalog', '')
         if not current or current == bundled.get('catalog'):
             data = bundled
-    if not isinstance(data, dict) or data.get('schema') != 1:
+    if not isinstance(data, dict) or data.get('schema') not in (1, 2, 3):
         raise GameError('活动奖励资料尚未就绪，请更新游戏数据')
     return data
 
@@ -73,7 +92,7 @@ def _available(state, kind, now):
         if _is_activity_live(schedule.get(aid), int(now * 1000)):
             for quest in event[kind]:
                 if all(_is_activity_live(schedule.get(guard), int(now * 1000)) for guard in quest['activities']):
-                    yield quest['id']
+                    yield aid, event['name'], quest
 
 
 @resources.pinned
@@ -82,11 +101,42 @@ def status(state, *, now=None):
     records = _records(state)
     result = {}
     for kind in KINDS:
-        ids = list(_available(state, kind, now))
+        available = list(_available(state, kind, now))
+        ids = [quest['id'] for _, _, quest in available]
         claimable = [sid for sid in ids if records.get(sid, {}).get('IsFinish') is True
                      and records[sid].get('IsRewarded') is False]
         result[kind] = {'claimable': len(claimable), 'claimed': sum(
             records.get(sid, {}).get('IsRewarded') is True for sid in ids)}
+        if kind == 'story':
+            tracks = {}
+            for aid, name, quest in available:
+                record = records.get(quest['id'], {})
+                mode = ('claimed' if record.get('IsRewarded') is True else
+                        'ready' if quest['id'] in claimable else 'progress')
+                track = tracks.setdefault(aid, {'id': aid, 'name': name, 'tiers': []})
+                track['tiers'].append({'label': quest.get('label', ''), 'state': mode,
+                                       'rewards': quest.get('rewards', [])})
+            for track in tracks.values():
+                track['tiers'].sort(key=lambda tier: tier['label'] == '完成')
+                for index, tier in enumerate(track['tiers'], 1):
+                    tier['target'] = index
+                    tier['label'] = tier['label'] or f'第{index}项'
+                track['progress'] = next((t['target'] - 1 for t in track['tiers'] if t['state'] == 'progress'),
+                                         len(track['tiers']))
+            result[kind]['tracks'] = list(tracks.values())
+        else:
+            groups = {}
+            for aid, name, quest in available:
+                sid = quest['id']
+                record = records.get(sid, {})
+                mode = ('claimed' if record.get('IsRewarded') is True else
+                        'ready' if sid in claimable else 'progress')
+                group = groups.setdefault(aid, {'name': name, 'tasks': []})
+                group['tasks'].append({'label': quest.get('label', sid), 'target': quest.get('target'),
+                                       'count': record.get('Count'), 'state': mode})
+            for group in groups.values():
+                group['tasks'].sort(key=lambda task: ('ready', 'progress', 'claimed').index(task['state']))
+            result[kind].update(groups=list(groups.values()), total=len(ids))
     return result
 
 
@@ -108,7 +158,8 @@ def claim(client, kind):
 
     while True:
         records = _records(client.account_state or {})
-        ids = [sid for sid in _available(client.account_state or {}, kind, game_clock.now_ms(client) / 1000)
+        available = _available(client.account_state or {}, kind, game_clock.now_ms(client) / 1000)
+        ids = [sid for sid in (quest['id'] for _, _, quest in available)
                if sid not in attempted and records.get(sid, {}).get('IsFinish') is True
                and records[sid].get('IsRewarded') is False]
         if not ids:

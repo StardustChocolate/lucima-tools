@@ -89,30 +89,42 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return appcore.customized_equip_ep(body.get("account"), body.get("action"), body)
         if path == "/api/store/buy":
             return appcore.store_buy_ep(body.get("account"), body.get("picks", []))
+        if path == "/api/equipment-sale/batch/start":
+            return appcore.start_drop_batch(body.get("account"), body.get("rule"))
+        if path == "/api/equipment-sale/batch/finish":
+            return appcore.finish_drop_batch(body.get("account"), body.get("batchId"))
+        if path in ("/api/equipment-sale/preview", "/api/equipment-sale/sell"):
+            return appcore.equipment_sale_action(body.get("account"), body.get("rule"),
+                execute=path.endswith("/sell"), confirmation=body.get("confirmation"))
         if path == "/api/sweep/run":
             return appcore.sweep_run(body.get("account"), body["sceneId"], body["teamId"],
-                                     body.get("quick", True))
+                                     body.get("quick", True), body.get("saleRule"), body.get("batchId"))
         if path == "/api/activity/run":
             urgent_modes = (body.get("urgentSpecializations")
                             if "urgentSpecializations" in body
                             else body.get("urgentSpecialization"))
             return appcore.activity_run(body.get("account"), body["sceneId"], body["teamId"],
                                         body.get("supportCuid"), body.get("quick", True),
-                                        urgent_modes)
+                                        urgent_modes, body.get("saleRule"), body.get("batchId"),
+                                        body.get("reserveUrgent") is True)
         if path == "/api/activity/rewards/claim":
             return appcore.activity_claim_rewards(body.get("account"), body.get("kind"))
         if path == "/api/activity/progress/run":
             return appcore.activity_progress_run(body.get("account"), body.get("family"),
-                                                 body.get("teamId"), body.get("supportCuid"))
+                                                 body.get("teamId"), body.get("supportCuid"), body.get("saleRule"))
         if path == "/api/activity/progress/cancel":
             return appcore.activity_progress_cancel(body.get("account"))
+        if path == '/api/gacha/selection':
+            return appcore.gacha_selection(body)
         if path == '/api/gacha/start':
             return appcore.gacha_start(body.get('account'), body.get('params'), body.get('requestId'))
         if path == '/api/gacha/cancel':
             return appcore.gacha_cancel(body.get('account'), body.get('id'))
+        if path == '/api/gacha/history/sync':
+            return appcore.gacha_history_sync(body.get('account'))
         if path == "/api/activity/urgent/clear":
             return appcore.activity_clear_urgent(
-                body.get("account"), body["teamId"], body.get("supportCuid"))
+                body.get("account"), body["teamId"], body.get("supportCuid"), body.get("saleRule"), body.get("batchId"))
         if path == "/api/abyss/config":
             waves = body.get("waves")
             if waves is None:
@@ -232,6 +244,8 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return appcore.activity_rewards_options(query.get("account"))
         if path == "/api/activity/options":
             return appcore.activity_options(query.get("account"))
+        if path == "/api/activity/supports":
+            return appcore.activity_supports(query.get("account"))
         if path == "/api/abyss/options":
             return appcore.abyss_options(query.get("account"))
         if path == "/api/arena/options":
@@ -244,6 +258,11 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return appcore.activity_store_options(query.get('account'))
         if path == '/api/gacha/options':
             return appcore.gacha_options(query.get('account'))
+        if path == '/api/gacha/history':
+            return appcore.gacha_history(query.get('account'), query.get('category', 'normal'),
+                                         query.get('kind', 'role'), query.get('page', 1),
+                                         show_historical_pity=query.get('showHistoricalPity') == '1',
+                                         show_off_banner=query.get('showOffBanner') != '0')
         if path == "/api/config":
             return appcore.get_config()
         if path == "/api/preferences":

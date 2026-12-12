@@ -1108,9 +1108,9 @@ BUY_TARGETS = [
 # 缺省 = 全部目标（与前端"未配置时全选"一致）。account 的 params 为空时用它。
 DEFAULT_SHOP_WANTED = [sid for t in BUY_TARGETS for sid in t["ids"]]
 
-# 装备品阶（ClassLV -> 名称）。0普通/1一般/2稀有/3史诗/4传说（与图鉴一致）。
+# 装备品阶（ClassLV，对应客户端装备筛选面板）。
 LEGENDARY_CLASSLV = 4
-CLASSLV_TIER = {0: "普通", 1: "一般", 2: "稀有", 3: "史诗", 4: "传说"}
+CLASSLV_TIER = {0: "一般", 1: "高级", 2: "稀有", 3: "史诗", 4: "传说"}
 
 # 部位（图鉴 slot 键）-> 中文
 SLOT_CN = {
@@ -1246,7 +1246,7 @@ def parse_equipment(equip: dict) -> dict:
     cl = equip.get("ClassLV")
     enhance = equip.get("Enhance")
     if enhance is None:
-        enhance = equip.get("EnhanceLevel", 0)
+        enhance = equip.get("EnhanceLevel", equip.get("LV", 0))
     try:
         enhance = max(0, int(round(float(enhance))))
     except (TypeError, ValueError):
@@ -2658,7 +2658,8 @@ def task_free_summon(c: GameClient, params=None, runtime: dict | None = None) ->
         game_clock.sync(c, res)
         runtime.pop("pendingSnapshot", None)
         completed += count
-        parts = [f"{row['star']}★ {('团员' if row['kind'] == 'role' else '羁绊')}·{row['name']}" for row in found]
+        parts = [(f"{row['star']}★ " if row['star'] else '') +
+                 f"{('团员' if row['kind'] == 'role' else '羁绊')}·{row['name']}" for row in found]
         counter = {}
         _collect_items((res.get("Drop") or {}).get("Items", []), counter)
         if counter:
@@ -2847,9 +2848,19 @@ def _scene_failure_detail(message: str, fail_label: str = "挑战") -> str:
 
 def _format_scene_drop(reward: dict) -> dict:
     """把一次关卡掉落合成一条日志，保留装备详情卡片。无掉落时返回空字典。"""
+    return _format_drop_items((reward.get("Drop") or {}).get("Items") or [])
+
+
+def settle_scene_drop(reward: dict) -> dict:
+    from .equipment_sale import record_drops
+    record_drops((reward.get("Drop") or {}).get("Items") or [])
+    return _format_scene_drop(reward)
+
+
+def _format_drop_items(items, prefix="获得 ") -> dict:
     counter: dict = {}
     equips = []
-    for it in (reward.get("Drop") or {}).get("Items") or []:
+    for it in items:
         eq = it.get("Equipment")
         if eq is not None:
             equips.append(parse_equipment(eq))
@@ -2868,24 +2879,45 @@ def _format_scene_drop(reward: dict) -> dict:
             eq_list.append({"text": f"{lv_txt}{tier}{card.get('name') or card.get('staticID')}",
                             "card": card})
         line = {"type": "drop", "text": items_txt, "equips": eq_list}
-        detail = "获得 " + "、".join(([items_txt] if items_txt else []) + [e["text"] for e in eq_list])
+        if prefix != "获得 ":
+            line["prefix"] = prefix
+        detail = prefix + "、".join(([items_txt] if items_txt else []) + [e["text"] for e in eq_list])
     else:
-        line = detail = f"获得 {items_txt}"
+        line = detail = prefix + items_txt
     return {"lines": [line], "detail": detail}
+
+
+def _sweep_stamina_stop(c: GameClient, scene_id: str, reserve_urgent: bool) -> dict | None:
+    from .game_data import sweep_energy
+    costs = sweep_energy()
+    pending = urgent_missions(c) if reserve_urgent else []
+    try:
+        cost = costs[scene_id]
+        reserve = sum(costs[mission["SceneID"]] for mission in pending)
+    except KeyError as error:
+        return {"ok": False, "precheckStop": True, "detail": f"缺少关卡 {error.args[0]} 的体力配置，已停止"}
+    current = c.resource_gauges()["stamina"]["current"]
+    new_mission_reserve = 1 if reserve_urgent else 0
+    if current >= cost + reserve + new_mission_reserve:
+        return None
+    detail = f"体力不足，当前 {current} 点，本关需要 {cost} 点"
+    if reserve:
+        detail += f"，另需为 {len(pending)} 个紧急任务预留 {reserve} 点"
+    if new_mission_reserve:
+        detail += f"，为本场可能新增的紧急任务预留 {new_mission_reserve} 点"
+    return {"ok": False, "precheckStop": True, "detail": detail}
 
 
 def _finish_scene(c: GameClient, scene_id: str, team_id: str,
                   quick_battle: bool = True, support: dict | None = None,
                   meta: dict | None = None, fail_label: str = "扫荡",
-                  scene_data: dict | None = None, dead_count: int = 0) -> dict:
+                  scene_data: dict | None = None, dead_count: int = 0, reserve_urgent: bool = False) -> dict:
     """提交一次关卡结算(照抓包 SceneHandler.FinishScene 请求复现)。
     讨伐扫荡/元素探索/活动关卡共用；活动关卡多传 support(助战成员)+ 用 _ACTIVITY_META。
 
-    两处暂时简化(先跑通再补)：
     - Camp2DeadList(战斗中被击杀的敌方单位标识)：扫荡带空列表、活动不带；
       紧急任务按场景敌人数生成随机 UUID（与抓包中的客户端临时 UUID 语义一致）。
-    - 体力不足/背包已满等失败场景目前无法从请求前置判断(需要专门抓包该失败响应)，
-      先用"响应里有没有 Drop.Items"作为唯一成功判据：没有掉落就当失败并停止循环。
+    - 发送结算前检查体力；发送后以实际掉落判断本场是否成功。
     """
     m = meta or _SWEEP_META
     state = c.account_state or {}
@@ -2898,6 +2930,10 @@ def _finish_scene(c: GameClient, scene_id: str, team_id: str,
          if s.get("StaticID") == scene_id), None)
     if scene is None:
         raise GameError(f"关卡 {scene_id} 未在账号数据中找到(可能尚未解锁)")
+
+    stop = _sweep_stamina_stop(c, scene_id, reserve_urgent)
+    if stop:
+        return stop
 
     role_pos_map = team.get("TeamSetting", {}).get("RolePosMap", {})
     if not role_pos_map:
@@ -2941,7 +2977,7 @@ def _finish_scene(c: GameClient, scene_id: str, team_id: str,
     urgent_result = ({"urgentMissionContainer": urgent_container}
                      if urgent_container is not None else {})
 
-    drop = _format_scene_drop(res)
+    drop = settle_scene_drop(res)
     if not drop:
         return {"ok": False, "detail": "未检测到掉落（可能是网络问题/体力不足/背包已满），已停止",
                 **urgent_result}
@@ -3084,7 +3120,7 @@ def support_brief(entry: dict) -> dict | None:
     """助战条目 -> 前端展示用精简项，无队长/无 CUID 则 None。
 
     {cuid, name, hero:{id,name,level,star,imprint}}。助战列表和收藏夹共用，
-    保证两边卡片长得一样(avatar/grade 由 appcore 补，见 activity_options)。
+    保证两边卡片长得一样(avatar/grade 由 appcore 补，见 activity_supports)。
     """
     cap = _support_captain(entry)
     if cap is None:
@@ -3168,11 +3204,11 @@ def _build_support(entry: dict) -> dict:
 
 
 def activity_once(c: GameClient, scene_id: str, team_id: str,
-                  support_entry: dict | None = None, quick_battle: bool = True) -> dict:
+                  support_entry: dict | None = None, quick_battle: bool = True, *, reserve_urgent=False) -> dict:
     """活动关卡一次。support_entry=助战列表原始条目(None=不用助战)。"""
     support = _build_support(support_entry) if support_entry else None
     return _finish_scene(c, scene_id, team_id, quick_battle, support=support,
-                         meta=_ACTIVITY_META, fail_label="活动关卡")
+                         meta=_ACTIVITY_META, fail_label="活动关卡", reserve_urgent=reserve_urgent)
 
 
 # ============ 紧急任务（由活动关卡自动清理） ============

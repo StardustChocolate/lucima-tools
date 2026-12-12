@@ -172,14 +172,8 @@ function applyGuildSnapshot(account, value) {
     if ($('guildWeeklyTasks').innerHTML !== taskHTML) $('guildWeeklyTasks').innerHTML = taskHTML;
     $('guildWeeklyScore').textContent = Number.isFinite(weekly.score) ? weekly.score.toLocaleString() : '—';
     const holder = $('guildWeeklyTiers');
-    const track = holder.querySelector('.reward-track');
-    const previous = states.get(holder.dataset.account);
-    if (track?.getClientRects().length && previous) previous.weeklyScrollLeft = track.scrollLeft;
     const tierHTML = rewardTrackHTML(tiers, weekly.score, { label: '全团积分', key: 'guild-weekly' });
-    if (holder.innerHTML !== tierHTML) holder.innerHTML = tierHTML;
-    holder.dataset.account = activeAccount;
-    const current = holder.querySelector('.reward-track');
-    if (current) current.scrollLeft = st.weeklyScrollLeft || 0;
+    renderRewardTracks(holder, tierHTML, JSON.stringify([activeAccount, weekly.week]));
   }
   function paint() {
     const account = activeAccount;

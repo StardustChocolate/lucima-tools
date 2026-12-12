@@ -37,10 +37,7 @@ function renderAnniversaryProgress(id = 'anniversary', data = null) {
   const shape = JSON.stringify([email, state.dataVersion, events]);
   if (root._anniversaryShape === shape) return;
   root._anniversaryShape = shape;
-  // Preserve horizontal position while quest progress and claim marks update.
-  const scroll = new Map([...host.querySelectorAll('[data-reward-track]')]
-    .map(node => [node.dataset.rewardTrack, node.scrollLeft]));
-  host.innerHTML = events.map(a => {
+  const html = events.map(a => {
     const known = Number.isFinite(a.points), total = a.total || 1;
     return `<section class="anniversary-activity">
       <div class="anniversary-heading"><strong>${filterEscape(a.name)}</strong>
@@ -62,9 +59,7 @@ function renderAnniversaryProgress(id = 'anniversary', data = null) {
       }).join('')}</div>
     </section>`;
   }).join('') || `<div class="tdesc">${filterEscape(state.note || '暂无进行中的周年挑战')}</div>`;
-  host.querySelectorAll('[data-reward-track]').forEach(node => {
-    node.scrollLeft = scroll.get(node.dataset.rewardTrack) || 0;
-  });
+  renderRewardTracks(host, html, email);
   host.querySelectorAll('img').forEach(image => image.addEventListener('error', () => {
     if (image.dataset.fallback) { image.hidden = true; return; }
     image.dataset.fallback = 'true';

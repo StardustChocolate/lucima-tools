@@ -128,9 +128,9 @@ def status(state, params=None, runtime=None, *, now_ms=None):
 
 
 def task(client, params=None, runtime=None, on_partial=None):
-    from .tasks import _collect_items, _fmt_items
+    from .tasks import _format_drop_items
     runtime = runtime if runtime is not None else {}
-    lines, errors = [], []
+    lines, details, errors = [], [], []
     sent = False
 
     def snapshot(aid):
@@ -201,20 +201,22 @@ def task(client, params=None, runtime=None, on_partial=None):
                     raise GameError('领奖结果未确认')
                 client._apply_quest_updates(response)
                 runtime['waitingForLogin'].pop(aid, None)
-                gains = {}
-                for result in results:
-                    _collect_items((result.get('Drop') or {}).get('Items'), gains)
-                line = f'领取{label}奖励：{_fmt_items(gains)}'
-                lines.append(line)
+                prefix = f'领取{label}奖励：'
+                drops = (item for result in results for item in (result.get('Drop') or {}).get('Items') or [])
+                reward = _format_drop_items(drops, prefix) or {'detail': prefix + '无产出'}
+                details.append(reward['detail'])
                 if on_partial:
-                    on_partial({'ok': True, 'detail': line})
+                    on_partial({'ok': True, **reward})
+                else:
+                    lines.extend(reward.get('lines') or [reward['detail']])
         except TaskDeferred:
             raise
         except Exception as error:
             waiting = aid in runtime.get('waitingForLogin', {})
             errors.append(f'{error}，等待登录同步刷新' if waiting else str(error))
-    return {'ok': not errors, 'skipped': not lines and not errors,
-            'detail': '；'.join(([] if on_partial else lines) + errors) or status(
+    return {'ok': not errors, 'skipped': not details and not errors,
+            'lines': lines + errors,
+            'detail': '；'.join(([] if on_partial else details) + errors) or status(
                 client.account_state, params, runtime, now_ms=game_clock.now_ms(client))['note'],
             'retryManaged': bool(errors and runtime.get('waitingForLogin')),
-            'liveLogged': bool(on_partial and lines and not errors)}
+            'liveLogged': bool(on_partial and details and not errors)}

@@ -14,11 +14,12 @@ import json
 import os
 import re
 import threading
+import uuid
 import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from . import config, game_clock
+from . import config, game_clock, equipment_sale
 from . import accounts
 from . import background_timer
 from . import redeem_codes
@@ -977,10 +978,50 @@ def sweep_options(account: str, kind: str = "hunt") -> dict:
     return {"elements": elements, "scenes": scenes, "teams": list_teams(acc.client)}
 
 
-def sweep_run(account: str, scene_id: str, team_id: str, quick_battle: bool = True) -> dict:
+def equipment_sale_action(account, rule, *, execute=False, confirmation=None):
+    acc = _require(account, allow_disconnected=not execute)
+    try:
+        with (acc.lock if execute else nullcontext()), resources.pin():
+            items = equipment_sale.candidates(acc.client, equipment_sale.normalize(rule))
+            signature = equipment_sale.token(items)
+            if execute:
+                if not items or signature != confirmation:
+                    raise ApiError(409, "匹配装备已变化，请重新确认")
+                return {"detail": equipment_sale.sell(acc.client, items)}
+            for item in items:
+                item["name"] = item_name(item["staticID"])
+            return {"items": items, "confirmation": signature}
+    except GameError as error:
+        raise ApiError(400, str(error)) from error
+
+
+def start_drop_batch(account, rule):
     acc = _require(account)
     try:
-        with acc.lock, resources.pin():
+        batch = equipment_sale.DropBatch(rule)
+    except GameError as error:
+        raise ApiError(400, str(error)) from error
+    with acc.lock:
+        key = uuid.uuid4().hex
+        acc.sale_batches[key] = batch
+    return {"batchId": key}
+
+
+def finish_drop_batch(account, key):
+    acc = _require(account, allow_disconnected=True)
+    if not isinstance(key, str):
+        raise ApiError(400, "缺少任务批次")
+    with acc.lock, resources.pin():
+        batch = acc.sale_batches.pop(key, None)
+        if batch is not None:
+            batch.finish(acc)
+    return {"ok": True}
+
+
+def sweep_run(account: str, scene_id: str, team_id: str, quick_battle: bool = True, sale_rule=None, batch_id=None) -> dict:
+    acc = _require(account)
+    try:
+        with acc.lock, resources.pin(), equipment_sale.collect_drops(acc, sale_rule, batch_id):
             r = sweep_once(acc.client, scene_id, team_id, quick_battle)
     except GameError as e:
         raise ApiError(400, str(e))
@@ -997,22 +1038,32 @@ def _decorate_support(brief: dict) -> dict:
 
 
 def activity_options(account: str) -> dict:
-    """活动关卡选项：当期全部已解锁关卡 + 队伍 + 助战好友 + 助战收藏夹。
+    """从本地账号快照读取活动、关卡和队伍。"""
+    from .activity_progress import options as progress_options
+    acc = _require(account, allow_disconnected=True)
+    state = acc.client.account_state or {}
+    with resources.pin():
+        now_ms = game_clock.now_ms(acc.client)
+        return {
+            "scenes": activity_scenes(state, now_ms=now_ms),
+            "activities": progress_options(state, now=now_ms / 1000),
+            "teams": list_teams(acc.client),
+        }
 
-    助战列表原始条目缓存到 Account.support_cache 供 activity_run 构建 payload。
+
+def activity_supports(account: str) -> dict:
+    """查询助战好友并缓存原始条目，供活动战斗使用。
     收藏夹(按账号存，见 config.load_support_favs)里的人**即使已不在助战列表**也照样
     返回，用存下来的快照打；若他还在列表里，则用列表新快照覆盖存档(自动刷新，对方
     升级/换装后数据保持最新)。
     """
-    from .activity_progress import options as progress_options
     acc = _require(account)
-    state = acc.client.account_state or {}
     try:
         with acc.lock, resources.pin():
             friends, raw = query_support_friends(acc.client)
+            acc.support_cache = raw
     except GameError as e:
         raise ApiError(400, str(e))
-    acc.support_cache = raw
 
     # 收藏夹：在线的用新快照刷新存档，不在线的沿用旧快照
     favs = config.load_support_favs(acc.email)
@@ -1033,13 +1084,7 @@ def activity_options(account: str) -> dict:
     for f in friends:
         f["fav"] = str(f["cuid"]) in fav_cuids
         _decorate_support(f)
-    return {
-        "scenes": activity_scenes(state, now_ms=game_clock.now_ms(acc.client)),
-        "activities": progress_options(state, now=game_clock.now_ms(acc.client) / 1000),
-        "teams": list_teams(acc.client),
-        "supports": friends,
-        "favorites": fav_list,
-    }
+    return {"supports": friends, "favorites": fav_list}
 
 
 def gacha_options(account: str) -> dict:
@@ -1051,11 +1096,9 @@ def gacha_options(account: str) -> dict:
 
 
 def gacha_start(account: str, params, request_id) -> dict:
-    from .gacha import normalize
     acc = _require(account)
     try:
-        normalized = normalize(params)
-        job = gacha_jobs.start(acc, normalized, request_id)
+        job = gacha_jobs.start(acc, params, request_id)
         acc.params = {**acc.params, 'gacha': job['params']}
         config.save_account(acc.email, toggles=acc.toggles, params=acc.params)
         return {'job': job}
@@ -1066,6 +1109,32 @@ def gacha_start(account: str, params, request_id) -> dict:
 def gacha_cancel(account: str, request_id=None) -> dict:
     acc = _require(account, allow_disconnected=True)
     return {'job': gacha_jobs.cancel(acc, request_id)}
+
+
+def gacha_selection(body) -> dict:
+    acc = _require(body.get('account'))
+    try:
+        gacha_jobs.change_selection(acc, body.get('poolId'), body.get('role'), body.get('expected'), body.get('remove'))
+        return gacha_options(acc.email)
+    except GameError as error:
+        raise ApiError(400, str(error)) from error
+
+
+def gacha_history(account: str, category='normal', kind='role', page=1, *,
+                  show_historical_pity=False, show_off_banner=True) -> dict:
+    from .summon_history import service
+    acc = _require(account, allow_disconnected=True)
+    try:
+        return service.snapshot(acc, category, kind, page, show_historical_pity=show_historical_pity,
+                                show_off_banner=show_off_banner)
+    except GameError as error:
+        raise ApiError(400, str(error)) from error
+
+
+def gacha_history_sync(account: str) -> dict:
+    from .summon_history import service
+    acc = _require(account)
+    return {'sync': service.request(acc)}
 
 
 def support_fav_add(account: str, support_cuid: str) -> dict:
@@ -1093,7 +1162,7 @@ def support_fav_remove(account: str, support_cuid: str) -> dict:
 def activity_rewards_options(account: str) -> dict:
     from .activity_rewards import status
     acc = _require(account, allow_disconnected=True)
-    with acc.lock, resources.pin():
+    with resources.pin():
         return status(acc.client.account_state or {}, now=game_clock.now_ms(acc.client) / 1000)
 
 
@@ -1138,13 +1207,14 @@ def _normalize_urgent_specializations(value) -> list[str] | None:
 
 def activity_run(account: str, scene_id: str, team_id: str,
                  support_cuid: str | None = None, quick_battle: bool = True,
-                 urgent_specializations=None) -> dict:
+                 urgent_specializations=None, sale_rule=None, batch_id=None, reserve_urgent=False) -> dict:
     acc = _require(account)
     entry = _activity_support_entry(acc, support_cuid)
     urgent_modes = _normalize_urgent_specializations(urgent_specializations)
     try:
-        with acc.lock, resources.pin():
-            r = activity_once(acc.client, scene_id, team_id, entry, quick_battle)
+        with acc.lock, resources.pin(), equipment_sale.collect_drops(acc, sale_rule, batch_id):
+            r = activity_once(acc.client, scene_id, team_id, entry, quick_battle,
+                              reserve_urgent=reserve_urgent or urgent_modes is not None)
             if r.get("ok") and urgent_modes is not None:
                 try:
                     urgent = cleanup_urgent_missions(
@@ -1180,7 +1250,7 @@ def activity_progress_cancel(account: str) -> dict:
     return {"ok": True, "running": event is not None}
 
 
-def activity_progress_run(account: str, family: str, team_id: str, support_cuid=None) -> dict:
+def activity_progress_run(account: str, family: str, team_id: str, support_cuid=None, sale_rule=None) -> dict:
     from . import activity_progress
     acc = _require(account)
     if not re.fullmatch(r"BH\d+", family or ""):
@@ -1203,7 +1273,7 @@ def activity_progress_run(account: str, family: str, team_id: str, support_cuid=
                 _activity_progress[acc.email] = snapshot
 
     try:
-        with acc.lock, resources.pin():
+        with acc.lock, resources.pin(), equipment_sale.collect_drops(acc, sale_rule):
             result = activity_progress.run(acc.client, family, team_id, entry,
                                            cancel_event=event, on_progress=on_progress,
                                            on_partial=lambda partial: acc.push_log(partial, ""))
@@ -1217,12 +1287,12 @@ def activity_progress_run(account: str, family: str, team_id: str, support_cuid=
 
 
 def activity_clear_urgent(account: str, team_id: str,
-                          support_cuid: str | None = None) -> dict:
+                          support_cuid: str | None = None, sale_rule=None, batch_id=None) -> dict:
     """活动扫荡结束时，清空账号当前剩余的限时紧急任务。"""
     acc = _require(account)
     entry = _activity_support_entry(acc, support_cuid)
     try:
-        with acc.lock, resources.pin():
+        with acc.lock, resources.pin(), equipment_sale.collect_drops(acc, sale_rule, batch_id):
             result = cleanup_urgent_missions(
                 acc.client, team_id, entry, clear_all=True)
     except GameError as e:

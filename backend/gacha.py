@@ -29,20 +29,156 @@ def build_free_bonuses(statuses):
     return bonuses
 
 
-def build_catalog(commodities, activities, drops, names, ranks, loc, catalog="", *, server_statuses=()):
+def _star(value):
+    if isinstance(value, str) and re.fullmatch(r'[1-6]', value):
+        return int(value)
+    return value if type(value) is int and 1 <= value <= 6 else None
+
+
+def build_stars(tables):
+    """Summon stars are direct values, separate from sd_Item's item rarity."""
+    stars = {}
+    for kind, field in (('Role', 'InitStar'), ('Artifact', 'Star')):
+        for sid, row in tables.get(kind, {}).items():
+            if field == 'InitStar' and row.get('IsHero') != '1':
+                continue
+            value = _star(row.get(field))
+            if value is not None:
+                stars[sid] = value
+    return stars
+
+
+def build_history_pools(commodities, activities, loc, drop_tags=None):
+    """Include ended UP pools; their logs remain queryable after the sale ends."""
+    pools, mystic_limits = {}, set()
+    for row in commodities:
+        if row.get('Store') != 'Summon':
+            continue
+        sid = row['ID']
+        activity = activities.get(row.get('ActivityID'), {})
+        category = ('normal' if sid == 'NormalSummon' else
+                    'galaxy' if sid == 'GalaxySummon' else
+                    'up' if ((activity.get('Type') in {'SummonPickUp', 'MultiSummon'}
+                             and not sid.startswith('FriendSummon'))
+                             or sid.startswith('AcyivitySummon') and row.get('GuaranteedRoleIDs')) else None)
+        if sid.startswith('TestSummon'):
+            continue
+        if activity.get('Type') in {'SummonMystic', 'MultiSummonMystic'}:
+            mystic_limits.add(int(row.get('GuaranteedCount') or 0))
+        if category:
+            pools[sid] = {'id': sid, 'category': category,
+                          'name': re.sub(r'<[^>]*>', '', loc.get(row.get('Name'), sid)),
+                          'guarantee': int(row.get('GuaranteedCount') or 0)}
+        if category == 'up' and activity.get('Type') != 'MultiSummon':
+            roles = list(filter(None, row.get('GuaranteedRoleIDs', '').split('~')))
+            artifacts = list(filter(None, activity.get('SummonArtifactID', '').split('~')))
+            if not activity and drop_tags:
+                artifacts = sorted(tag for tag in drop_tags.get(row.get('Drops'), ())
+                                   if re.fullmatch(r'A[0-9]{4}', tag))
+            if roles or artifacts:
+                pools[sid]['featured'] = {'role': roles, 'artifact': artifacts}
+    pools['MysticSummon'] = {'id': 'MysticSummon', 'category': 'mystic', 'name': '神秘招募',
+                             'guarantee': next(iter(mystic_limits)) if len(mystic_limits) == 1 else 0}
+    return pools
+
+
+def build_rating_rules(commodities, drops, history, items):
+    by_drop = {}
+    for row in drops:
+        if row.get('GroupWeight'):
+            by_drop.setdefault(row['DropID'], []).append(row)
+    members = {}
+    for item in items:
+        for tag in (item.get('Tags') or '').split('~'):
+            if tag:
+                members.setdefault(tag, set()).add(item['ID'])
+
+    rules, mystic = {}, set()
+    for commodity in commodities:
+        sid = commodity['ID']
+        if commodity.get('Store') != 'Summon':
+            continue
+        pool = history.get(sid, {})
+        category = pool.get('category')
+        if not category and sid.startswith(('MysticSummon', 'MultiSummonMystic')):
+            category = 'mystic'
+        if not category:
+            continue
+        rows = by_drop.get(commodity.get('Drops'), [])
+        selected = dict(re.findall(r'(RoleDropID|ArtifactDropID):"([^"]+)"', commodity.get('DynamicField1') or ''))
+        featured = pool.get('featured', {})
+        roles = set(featured.get('role') or (commodity.get('GuaranteedRoleIDs') or '').split('~')) - {''}
+        artifacts = set(featured.get('artifact', []))
+        role_weight = artifact_weight = 0.0
+        for row in rows:
+            tag = row['TagString']
+            weight = float(row['GroupWeight'])
+            candidates = members.get(tag, {tag})
+            if (category == 'normal' and tag in ('Star5', 'MLStar5')
+                    or category == 'galaxy' and tag == 'MLStar5'
+                    or category in ('up', 'mystic') and candidates <= roles):
+                role_weight += weight
+            elif (category == 'normal' and tag == 'Art5'
+                  or category == 'up' and candidates <= artifacts):
+                artifact_weight += weight
+        # Selectable banners inject extra weighted groups. Their five-star roles
+        # can only come from the selected group. Shared logs omit the selected bonds.
+        extra = {key: sum(float(r['GroupWeight']) for r in by_drop.get(drop_id, []))
+                 for key, drop_id in selected.items()}
+        role_weight += extra.get('RoleDropID', 0)
+        total = sum(float(r['GroupWeight']) for r in rows) + sum(extra.values())
+        if not total or not role_weight:
+            continue
+        rule = {'role': round(role_weight / total, 12), 'artifact': round(artifact_weight / total, 12),
+                'guarantee': int(commodity.get('GuaranteedCount') or 0)}
+        if category == 'mystic':
+            mystic.add((rule['role'], rule['guarantee']))
+        else:
+            if selected:
+                rule['selectedArtifactRate'] = round(extra.get('ArtifactDropID', 0) / total, 12)
+            rules[sid] = rule
+    # Mystic history is shared across rotations, so its rate must agree.
+    if len(mystic) == 1:
+        role, guarantee = mystic.pop()
+        rules['MysticSummon'] = {'role': role, 'artifact': 0, 'guarantee': guarantee}
+    return rules
+
+
+def connected_artifacts(roles):
+    result = {}
+    for row in roles:
+        fields = ' '.join(v for k, v in row.items() if k.startswith('DynamicField') and v)
+        match = re.search(r'ConnectArtifact#(A\d+)', fields)
+        if match:
+            result[row['ID']] = match[1]
+    return result
+
+
+def build_catalog(commodities, activities, drops, names, stars, loc, catalog="", *, server_statuses=(),
+                  items=(), role_rows=(), stores=()):
     activities = {row['ID']: row for row in activities}
     drops_by_id = {}
     for row in drops:
         drops_by_id.setdefault(row['DropID'], set()).add(row.get('TagString', ''))
+    links = connected_artifacts(role_rows)
+    shop_currencies = {shop['ID']: shop.get('CurrencyIDs', '') for shop in stores}
+    role_tags = {row['ID']: set((row.get('Tags') or '').split('~')) | {row['ID']}
+                 for row in items if row['ID'] in links}
     pools = {}
     for row in commodities:
         aid = row.get('ActivityID', '')
         activity = activities.get(aid, {})
         roles = list(filter(None, row.get('GuaranteedRoleIDs', '').split('~')))
-        # Selective, combination and Mystic target selection have separate rules.
-        if row.get('Store') != 'Summon' or not (
-            row['ID'] == 'NormalSummon' or activity.get('Type') == 'SummonPickUp' and len(roles) == 1
-        ):
+        pool_id = row.get('ID', '')
+        activity_type = activity.get('Type')
+        combination = activity_type == 'MultiSummon' and not pool_id.startswith(('MultiSummonNewbie', 'TestSummon'))
+        supported = (
+            combination or pool_id in {'NormalSummon', 'GalaxySummon'}
+            or activity_type == 'SummonPickUp' and (roles or pool_id.startswith('FriendSummon'))
+            or activity_type == 'SummonMystic' and len(roles) == 1
+            or pool_id.startswith('AcyivitySummon') and len(roles) == 1
+        )
+        if row.get('Store') != 'Summon' or not supported:
             continue
         if any(row.get(key) for key in ('Condition', 'Cost', 'Discount', 'VersionControl')):
             continue
@@ -58,22 +194,47 @@ def build_catalog(commodities, activities, drops, names, ranks, loc, catalog="",
                 prices.append({'item': sid, 'name': names.get(sid, sid), 'count': amount})
         if not prices:
             continue
-        artifact = activity.get('SummonArtifactID', '')
-        if artifact and artifact not in drops_by_id.get(row.get('Drops'), set()):
-            raise ValueError(f'卡池 {row["ID"]} 的 UP 羁绊配置不一致')
+        if combination:
+            info = row.get('DynamicField1') or ''
+            role_drop = re.search(r'RoleDropID:"([^"]+)"', info)
+            slots = re.search(r'MaxSelectCount:(\d+)', info)
+            tags = drops_by_id.get(role_drop[1], set()) if role_drop else set()
+            candidates = {sid: names.get(sid, sid) for sid, member_tags in role_tags.items() if member_tags & tags}
+            if not slots or not 0 < int(slots[1]) <= len(candidates):
+                continue
+        artifacts = list(filter(None, activity.get('SummonArtifactID', '').split('~')))
+        if not activity and drops_by_id:
+            artifacts = sorted(tag for tag in drops_by_id.get(row.get('Drops'), ())
+                               if re.fullmatch(r'A[0-9]{4}', tag))
+        drop_tags = drops_by_id.get(row.get('Drops'), set())
+        if any(artifact not in names and artifact not in drop_tags for artifact in artifacts):
+            raise ValueError(f'卡池 {pool_id} 的 UP 羁绊配置不一致')
         pools[row['ID']] = {
-            'id': row['ID'], 'name': loc.get(row.get('Name'), row['ID']),
+            'id': pool_id, 'name': loc.get(row.get('Name'), pool_id),
+            'category': ('mystic' if activity_type == 'SummonMystic' else
+                         'galaxy' if pool_id == 'GalaxySummon' else
+                         'friend' if pool_id.startswith('FriendSummon') else
+                         'normal' if pool_id == 'NormalSummon' else 'up'),
             'activities': list(dict.fromkeys(filter(None, [aid, *row.get('ActivityIDs', '').split('~')]))),
             'prices': prices, 'freeCount': int(row.get('FreeCount') or 0),
             'guarantee': int(row.get('GuaranteedCount') or 0),
-            'roles': [{'id': sid, 'name': names.get(sid, sid), 'star': int(ranks.get(sid, 4)) + 1,
+            'roles': [{'id': sid, 'name': names.get(sid, sid), 'star': stars.get(sid),
                        'image': f'/assets/avatars/{sid}.png'} for sid in roles],
             'artifacts': [{'id': artifact, 'name': names.get(artifact, artifact),
-                           'star': int(ranks.get(artifact, 0)) + 1,
-                           'image': f'/assets/gacha/artifacts/{artifact}.webp'}] if artifact else [],
+                           'star': stars.get(artifact),
+                           'image': f'/assets/gacha/artifacts/{artifact}.webp'} for artifact in artifacts],
         }
+        if combination:
+            pools[pool_id].update(candidates=candidates, slots=int(slots[1]))
+            token = shop_currencies.get(pool_id)
+            if token and token in names:
+                pools[pool_id]['token'] = {'item': token, 'name': names[token]}
     used = {aid for pool in pools.values() for aid in pool['activities']}
-    return {'schema': 1, 'catalog': catalog, 'pools': pools, 'freeBonuses': build_free_bonuses(server_statuses),
+    history = build_history_pools(commodities, activities, loc, drops_by_id)
+    return {'schema': 1, 'catalog': catalog, 'pools': pools, 'stars': stars,
+            'historyPools': history, 'ratingRules': build_rating_rules(commodities, drops, history, items),
+            'connectedArtifacts': links,
+            'freeBonuses': build_free_bonuses(server_statuses),
             'activities': {aid: {'IsUnlimitTime': activities.get(aid, {}).get('IsUnlimitTime', '')}
                            for aid in used}}
 
@@ -81,14 +242,31 @@ def build_catalog(commodities, activities, drops, names, ranks, loc, catalog="",
 @resources.cached
 def catalog():
     value = resources.read_json('assets/game_config.json', {}).get('gacha')
-    if value is None:
-        # An older compiler can have the same official data but omit this feature.
-        root = Path(os.environ.get('ARK_ASSET_ROOT') or Path(__file__).resolve().parents[1])
-        bundled = json.loads((root / 'assets/game_config.json').read_text(encoding='utf-8')).get('gacha', {})
-        current = resources.snapshot().manifest.get('catalog', '')
-        if not current or current == bundled.get('catalog'):
-            value = bundled
+    root = Path(os.environ.get('ARK_ASSET_ROOT') or Path(__file__).resolve().parents[1])
+    bundled = json.loads((root / 'assets/game_config.json').read_text(encoding='utf-8')).get('gacha', {})
+    current = resources.snapshot().manifest.get('catalog', '')
+    bundled_catalog = bundled.get('catalog', '')
+    current_revision = re.fullmatch(r'catalog_(\d+)', current)
+    bundled_revision = re.fullmatch(r'catalog_(\d+)', bundled_catalog)
+    use_bundled = value is None or not current or not bundled_catalog
+    if value is not None and current and bundled_catalog:
+        use_bundled = current == bundled_catalog or bool(
+            current_revision and bundled_revision
+            and int(current_revision.group(1)) <= int(bundled_revision.group(1)))
+    if use_bundled:
+        # A runtime snapshot may have been compiled before this gacha catalog was complete.
+        value = bundled
     return value if isinstance(value, dict) and value.get('schema') == 1 else {}
+
+
+@resources.cached
+def star_index():
+    value = catalog().get('stars')
+    if isinstance(value, dict):
+        return value
+    # Older compiled snapshots already contain these official fields in battle
+    # tables, so they can supply correct stars before the next data rebuild.
+    return build_stars(resources.read_json('assets/abyss_battle_static.json', {}).get('tables', {}))
 
 
 def balance(state, sid):
@@ -99,7 +277,8 @@ def balance(state, sid):
 def contract_prices(pool, prefer_exclusive=True):
     """Optionally keep pool-specific contracts ahead of the ordinary contract."""
     if not prefer_exclusive:
-        return [price for price in pool['prices'] if price['item'] == '5']
+        ordinary = [price for price in pool['prices'] if price['item'] == '5']
+        return ordinary or list(pool['prices'])
     return sorted(pool['prices'], key=lambda price: price['item'] == '5')
 
 
@@ -139,9 +318,26 @@ def free_quota(state, pool, *, now_ms=None):
 
 
 def pool_open(pool, state, now=None):
+    if pool.get('slots') and not any(row.get('ActivityID') == pool['activities'][0] for row in
+            (state.get('ActivityDBSettingContainer') or {}).get('SettingList', [])):
+        return False
     return all(activity_open(aid, state, now=time.time() if now is None else now,
                              tables={'Activity': catalog().get('activities', {})})
                for aid in pool['activities'])
+
+
+def combination_targets(pool, saved):
+    selected = saved.get('SummonRoleIDs') or []
+    names = resources.read_json('backend/item_names.json', {})
+    links = catalog()['connectedArtifacts']
+    roles, artifacts = [], []
+    for sid in selected:
+        if sid not in pool['candidates'] or sid not in links:
+            continue
+        aid = links[sid]
+        roles.append({'id': sid, 'name': pool['candidates'][sid], 'image': f'/assets/avatars/{sid}.png'})
+        artifacts.append({'id': aid, 'name': names.get(aid, aid), 'image': f'/assets/gacha/artifacts/{aid}.webp'})
+    return roles, artifacts
 
 
 def options(state, *, now=None):
@@ -153,6 +349,23 @@ def options(state, *, now=None):
             continue
         row = deepcopy(definition)
         saved = record(state, row['id']) or {}
+        if row.get('slots'):
+            row['roles'], row['artifacts'] = combination_targets(row, saved)
+            book = (state.get('CollectBook') or {}).get('Datas')
+            known = {entry.get('StaticID') for entry in book or []}
+            links = catalog()['connectedArtifacts']
+            names = resources.read_json('backend/item_names.json', {})
+            row['collectionKnown'] = isinstance(book, list)
+            row['candidates'] = {
+                sid: {'name': name, 'bond': links[sid], 'bondName': names.get(links[sid], links[sid]),
+                      'roleOwned': sid in known, 'bondOwned': links[sid] in known}
+                for sid, name in row['candidates'].items()}
+            row['selected'] = saved.get('SummonRoleIDs') or []
+            row['locked'] = bool(saved.get('BuyCount') or saved.get('FreeBuyCount'))
+            if row.get('token'):
+                row['token']['balance'] = balance(state, row['token']['item'])
+        for target in (*row['roles'], *row['artifacts']):
+            target['star'] = _star(star_index().get(target['id']))
         row['prices'] = [{**price, 'balance': balance(state, price['item'])} for price in contract_prices(row)]
         try:
             quota = free_quota(state, row, now_ms=None if now is None else int(now * 1000))
@@ -176,7 +389,7 @@ def normalize(value):
     if not pool or not pool['prices']:
         raise GameError('请选择有效的卡池')
     role, artifact = value.get('stopRole') is True, value.get('stopArtifact') is True
-    if role and not pool['roles'] or artifact and not pool['artifacts']:
+    if not pool.get('slots') and (role and not pool['roles'] or artifact and not pool['artifacts']):
         raise GameError('该卡池没有所选的 UP 目标')
     return {'poolId': pool_id, 'count': int(count),
             'stopRole': role, 'stopArtifact': artifact,
@@ -211,9 +424,8 @@ def results(response):
                     continue
                 seen.add(identity)
                 names = resources.read_json('backend/item_names.json', {})
-                ranks = resources.read_json('backend/item_rank.json', {})
                 output.append({'kind': kind, 'id': sid, 'name': names.get(sid, sid),
-                               'star': int(obj.get('Star') or int(ranks.get(sid, 0)) + 1),
+                               'star': _star(obj.get('Star')) or _star(star_index().get(sid)),
                                'virtual': field == 'VirtualDrop'})
     return output
 
@@ -295,6 +507,50 @@ class JobManager:
         with self._lock:
             return self._uncertain.get(acc.email) == (acc, acc.state_revision)
 
+    def change_selection(self, acc, pool_id, role, expected, remove):
+        from .tasks import _buy_payload, _synth_record
+        with acc.lock, resources.pin():
+            if not self._current(acc) or not acc.client.is_connected():
+                raise GameError('账号会话已变化，请重新打开抽卡页')
+            if self.status(acc)['running'] or self.blocked(acc):
+                raise GameError('当前抽卡状态不允许修改组合')
+            state = acc.client.account_state or {}
+            pool = catalog()['pools'].get(pool_id) if isinstance(pool_id, str) else None
+            if not pool or not pool.get('slots') or not pool_open(pool, state, now=game_clock.now_ms(acc.client) / 1000):
+                raise GameError('该组合池未开放')
+            saved = record(state, pool_id)
+            if saved is None:
+                saved = _synth_record(pool_id, 'Summon')
+                saved['LastResetTime'] = {'$date': game_clock.now_ms(acc.client)}
+            selected = saved.get('SummonRoleIDs') or []
+            if saved.get('BuyCount') or saved.get('FreeBuyCount'):
+                raise GameError('已进行首次招募，组合已锁定')
+            if expected != selected:
+                raise GameError('组合已变化，请核对后再选择')
+            if not isinstance(role, str) or role not in pool['candidates'] or type(remove) is not bool:
+                raise GameError('请选择该组合池的候选团员')
+            if remove != (role in selected) or not remove and len(selected) >= pool['slots']:
+                raise GameError('当前组合无法进行此操作')
+            wanted = [sid for sid in selected if sid != role] if remove else [*selected, role]
+            route = 'StoreHandler.' + ('DeleteSelectSummonRole' if remove else 'SelectSummonRole')
+            payload = _buy_payload(acc.client, saved, extra={'SelectRoleID': role})
+            revision = acc.state_revision
+            try:
+                response = acc.client.call(route, payload)
+                updated = response.get('CommodityRecord') or {}
+                if (updated.get('Store') != 'Summon' or updated.get('StaticID') != pool_id or
+                        updated.get('SummonRoleIDs', []) != wanted or not updated.get('_id')):
+                    raise Unconfirmed('组合响应不完整')
+                acc.client._apply_commodity_record(response)
+                if record(state, pool_id) != updated:
+                    raise Unconfirmed('组合记录未同步')
+            except (GameMessage, TaskDeferred):
+                raise
+            except Exception as error:
+                with self._lock:
+                    self._uncertain[acc.email] = (acc, revision)
+                raise GameError('组合变更结果未确认，请重新登录同步') from error
+
     def status(self, acc):
         with self._lock:
             job = self._jobs.get((acc.email, self._latest.get(acc.email)))
@@ -305,6 +561,9 @@ class JobManager:
                      'results': deepcopy(job['results'][-10:]), 'blocked': self.blocked(acc)}
             value['balances'] = {price['item']: balance(acc.client.account_state or {}, price['item'])
                                  for price in job['_pool']['prices']}
+            token = job['_pool'].get('token')
+            if token:
+                value['balances'][token['item']] = balance(acc.client.account_state or {}, token['item'])
             saved = record(acc.client.account_state or {}, job['params']['poolId']) or {}
             value['guaranteedCount'] = int(saved.get('GuaranteedCount') or 0)
             if value['state'] == 'uncertain' and not value['blocked']:
@@ -335,6 +594,15 @@ class JobManager:
                 raise GameError('上次抽卡结果未确认，等待登录同步刷新')
             params = normalize(value)
             pool = catalog()['pools'][params['poolId']]
+            selected = None
+            if pool.get('slots'):
+                saved = record(acc.client.account_state or {}, pool['id']) or {}
+                selected = list(saved.get('SummonRoleIDs') or [])
+                if len(set(selected)) != pool['slots'] or len(selected) != pool['slots'] or not all(
+                        sid in pool['candidates'] for sid in selected):
+                    raise GameError(f'请先选满 {pool["slots"]} 名组合团员')
+                if selected != value.get('selected'):
+                    raise GameError('组合已变化，请核对后再开始')
             if not pool_open(pool, acc.client.account_state or {},
                              now=game_clock.now_ms(acc.client) / 1000):
                 raise GameError('该卡池尚未开放或已经结束，请重新选择')
@@ -346,7 +614,7 @@ class JobManager:
                    'state': 'running', 'running': True, 'completed': 0,
                    'requested': params['count'], 'params': params, 'poolName': pool['name'],
                    'spent': 0, 'results': [], 'message': '等待账号空闲',
-                   '_account': acc, '_revision': acc.state_revision, '_pool': deepcopy(pool)}
+                   '_account': acc, '_revision': acc.state_revision, '_pool': deepcopy(pool), '_selected': selected}
             self._jobs[(acc.email, request_id)] = job
             self._latest[acc.email] = request_id
             self._events[(acc.email, request_id)] = event
@@ -408,6 +676,12 @@ class JobManager:
                             raise GameError('卡池资料已变化，抽卡已停止，请重新确认设置')
                         state = acc.client.account_state or {}
                         saved = deepcopy(record(state, pool['id']) or _synth_record(pool['id'], 'Summon'))
+                        if pool.get('slots'):
+                            if self.blocked(acc) or saved.get('SummonRoleIDs') != job['_selected']:
+                                raise GameError('组合已变化，请重新确认后开始')
+                            roles, artifacts = combination_targets(pool, saved)
+                        else:
+                            roles, artifacts = pool['roles'], pool['artifacts']
                         free = free_quota(state, pool, now_ms=game_clock.now_ms(acc.client))['remaining'] > 0
                         price = contract_prices(pool)[0] if free else next(
                             (p for p in contract_prices(pool, params['preferExclusive'])
@@ -424,6 +698,8 @@ class JobManager:
                         pending = True
                         response = acc.client.call('StoreHandler.BuyCommodity', payload)
                         result, spent = settle(response, pool, currency, saved, free)
+                        if pool.get('slots') and response['CommodityRecord'].get('SummonRoleIDs') != job['_selected']:
+                            raise Unconfirmed('抽卡后的组合未能确认')
                         pending = False
                         # Keep confirmed balances and records even for lightweight clients.
                         acc.client._apply_now_items(response)
@@ -439,11 +715,15 @@ class JobManager:
                             job['results'].append(result)
                             del job['results'][:-100]
                         label = '角色' if result['kind'] == 'role' else '羁绊'
-                        line = f'第 {job["completed"]} 抽：{result["star"]}★ {label}·{result["name"]}'
+                        star = f'{result["star"]}★ ' if result['star'] else ''
+                        line = f'第 {job["completed"]} 抽：{star}{label}·{result["name"]}'
                         line += f'，消耗 {spent} {price["name"]}' if spent else '（免费）'
                         acc.push_log({'id': 'gacha', 'name': '自动抽卡', 'ok': True, 'detail': line}, '')
-                        role_hit = params['stopRole'] and result['kind'] == 'role' and result['id'] in [r['id'] for r in pool['roles']]
-                        artifact_hit = params['stopArtifact'] and result['kind'] == 'artifact' and result['id'] in [r['id'] for r in pool['artifacts']]
+                        if pool.get('slots') and job['completed'] == 1:
+                            from .summon_history import service
+                            service.remember_combination(acc, pool['id'])
+                        role_hit = params['stopRole'] and result['kind'] == 'role' and result['id'] in [r['id'] for r in roles]
+                        artifact_hit = params['stopArtifact'] and result['kind'] == 'artifact' and result['id'] in [r['id'] for r in artifacts]
                         if role_hit or artifact_hit:
                             self._finish(acc, job, f'已抽到 UP {label}·{result["name"]}')
                             return

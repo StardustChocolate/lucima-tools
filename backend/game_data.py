@@ -23,6 +23,14 @@ def metadata() -> dict:
     raise GameError("公共游戏配置缺失或无效，请更新应用资源")
 
 
+@resources.cached
+def sweep_energy() -> dict:
+    costs = metadata().get("sweepEnergy")
+    if costs is None:  # Older installed data is recompiled at the next update check.
+        costs = resources.Snapshot().read("assets/game_config.json", {}).get("sweepEnergy", {})
+    return costs
+
+
 def public_int(identifier: str) -> int:
     try:
         return int(metadata()["tables"]["PublicVariable"][identifier]["VALUE"])
@@ -56,6 +64,11 @@ def activity_open(identifier: str, state: dict, *, now: float, tables: dict | No
         return False
     if enabled(setting.get("IsIgnoreTime")):
         return True
+    start, end = activity_window(setting, now)
+    return start <= now <= end
+
+
+def activity_window(setting: dict, now: float) -> tuple[float, float]:
     start, end = timestamp(setting.get("StartTime")), timestamp(setting.get("EndTime"))
     off_days = int(setting.get("OffDays") or 0)
     if enabled(setting.get("IsRepeat")) or off_days > 0:
@@ -63,7 +76,7 @@ def activity_open(identifier: str, state: dict, *, now: float, tables: dict | No
         open_hours = int((end - start) / 3600)
         period_hours = open_hours + off_days * 24
         if period_hours <= 0:
-            raise GameError(f"活动 {identifier} 的重复周期无效")
+            raise GameError(f"活动 {setting.get('ActivityID')} 的重复周期无效")
         start += int((now - start) / (period_hours * 3600)) * period_hours * 3600
         end = start + open_hours * 3600
-    return start <= now <= end
+    return start, end

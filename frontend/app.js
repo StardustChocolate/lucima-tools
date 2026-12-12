@@ -18,7 +18,7 @@ const _CONNECTION_BLOCKED_PATHS = new Set([
   "/api/tasks/auto", "/api/tasks/run", "/api/shop/reset", "/api/shop/buy",
   "/api/star-source/query", "/api/star-source/refresh", "/api/star-source/buy",
   "/api/customized-equip/action", "/api/store/options", "/api/store/buy",
-  "/api/sweep/options", "/api/sweep/run", "/api/activity/options", "/api/activity/run",
+  "/api/equipment-sale/sell", "/api/sweep/options", "/api/sweep/run", "/api/activity/supports", "/api/activity/run",
   "/api/activity/progress/run", "/api/activity/rewards/claim",
   "/api/activity/urgent/clear", "/api/support/favorite", "/api/support/unfavorite",
   "/api/arena/options", "/api/arena/config", "/api/dev/call",
@@ -162,7 +162,7 @@ async function flushFrontendSettings() {
   frontendSettingsSaveInFlight = true;
   try {
     await api("/api/preferences", { settings: { ...FRONTEND_SETTINGS } });
-    frontendSettingsDirty = false;
+    frontendSettingsDirty = frontendSettingsSavePending;
   } catch (error) {
     frontendSettingsSavePending = true;
     console.warn("保存前端设置失败：", error);
@@ -174,6 +174,7 @@ async function flushFrontendSettings() {
     }
   } finally {
     frontendSettingsSaveInFlight = false;
+    if (frontendSettingsSavePending && !frontendSettingsSaveTimer) scheduleFrontendSettingsSave();
   }
 }
 
@@ -629,7 +630,7 @@ function stopManualTasksForMaintenance(email) {
   }
   if (customizedEquipRunning[email]) customizedEquipStopRequested[email] = true;
   if (sweepRunning[email]) sweepStopRequested[email] = true;
-  if (actRunning[email]) actStopRequested[email] = true;
+  if (actRunning[email]) actStopReason[email] = "connection";
   const loop = DEV_LOOP_STATES.get(email);
   if (loop?.running) {
     loop.stopRequested = true;
@@ -796,7 +797,7 @@ function logResult(r, prefix = "", email = activeAccount, ts = null) {
       });
       // 道具和装备并成同一个"、"列表：获得 30500金币、18星源粉末、85级传说烈焰晶石爪 ▸
       const parts = ln.text ? [ln.text, ...links] : links;
-      logTo(email, `[${prefix}${r.name}] 获得 ${parts.join("、")}`, cls, ts);
+      logTo(email, `[${prefix}${r.name}] ${filterEscape(ln.prefix ?? "获得 ")}${parts.join("、")}`, cls, ts);
     } else {
       logTo(email, `[${prefix}${r.name}] ${ln}`, cls, ts);
     }
@@ -2129,31 +2130,42 @@ function enabledToggleIds() {
 const clampCount = (v) => Math.min(999, Math.max(1, parseInt(v) || 1));
 
 // 手动任务面板：普通任务=自带启动按钮的行；自定义 UI 任务(shop/sweep)=各自控件
+function renderManualCard(t) {
+  if (t.ui === "shop") return renderShopWidget(t);
+  if (t.ui === "starshop") return renderStarSourceShopWidget(t);
+  if (t.ui === "customizedequip") return renderCustomizedEquipWidget(t);
+  if (t.ui === "sweep") return renderSweepWidget(t);
+  if (t.ui === "activity") return renderActivityWidget(t);
+  if (t.ui === "abyss") return renderAbyssWidget(t);
+  if (t.ui === "storebuy") return renderStoreWidget(t);
+  // 普通任务：名称+描述在左，启动按钮在右（不再多选+统一执行）
+  return `<div class="task-row">
+    <div class="ticon">${taskIconHTML(t.id)}</div>
+    <div class="tinfo"><div class="tname">${t.name}</div><div class="tdesc">${t.desc}</div></div>
+    <div class="tstate" id="ts-${t.id}"></div>
+    <button type="button" class="mini task-run" data-id="${t.id}">启动</button>
+  </div>`;
+}
+
 function renderManualPanel(tasks) {
-  $("taskList").innerHTML = tasks
-    .map((t) => {
-      if (t.ui === "shop") return renderShopWidget(t);
-      if (t.ui === "starshop") return renderStarSourceShopWidget(t);
-      if (t.ui === "customizedequip") return renderCustomizedEquipWidget(t);
-      if (t.ui === "sweep") return renderSweepWidget(t);
-      if (t.ui === "activity") return renderActivityWidget(t);
-      if (t.ui === "abyss") return renderAbyssWidget(t);
-      if (t.ui === "storebuy") return renderStoreWidget(t);
-      // 普通任务：名称+描述在左，启动按钮在右（不再多选+统一执行）
-      return `<div class="task-row">
-        <div class="ticon">${taskIconHTML(t.id)}</div>
-        <div class="tinfo"><div class="tname">${t.name}</div><div class="tdesc">${t.desc}</div></div>
-        <div class="tstate" id="ts-${t.id}"></div>
-        <button type="button" class="mini task-run" data-id="${t.id}">启动</button>
-      </div>`;
-    })
-    .join("");
+  const rendered = [];
+  $("taskList").innerHTML = tasks.map(t => {
+    try {
+      const html = renderManualCard(t);
+      rendered.push(t);
+      return html;
+    } catch (error) {
+      console.error("主动任务卡片加载失败", t.id, error);
+      return `<div class="task-row"><div class="tinfo"><div class="tname">${filterEscape(t.name)}</div>
+        <div class="tdesc">卡片加载失败，请刷新页面</div></div></div>`;
+    }
+  }).join("");
   // 所有标准主动任务卡片统一绑定展开状态；功能 bind 只负责专属交互和选项加载。
   bindStandardAccountPanels($("taskList"), "manual");
   document.querySelectorAll("#taskList .task-run").forEach((b) =>
     b.addEventListener("click", () => runSingleTask(b.dataset.id, b))
   );
-  tasks.forEach((t) => {
+  rendered.forEach((t) => {
     if (t.ui === "shop") bindShopWidget(t.id);
     if (t.ui === "starshop") bindStarSourceShopWidget(t.id);
     if (t.ui === "customizedequip") bindCustomizedEquipWidget(t.id);
@@ -3695,6 +3707,7 @@ function getSweepCfg(id) {
     const v = JSON.parse(frontendStorageGet(sweepLsKey(id))) || {};
     return {
       count: v.count || 5, element: v.element || "", sceneId: v.sceneId || "", teamId: v.teamId || "",
+      autoSale: v.autoSale === true,
       quick: v.quick !== false,  // 默认勾选：使用快速战斗券
     };
   } catch {
@@ -3853,6 +3866,7 @@ function renderSweepWidget(t) {
         <span class="target-score-switch" aria-hidden="true"></span>
         <span>使用快速战斗券</span>
       </label>
+      ${saleSwitchHTML(cfg.autoSale)}
       <button type="button" class="btn primary sweep-start">▶ 开始扫荡</button>
       <div class="sweep-summary" id="sweepSummary-${t.id}"></div>
     </div>
@@ -3881,6 +3895,7 @@ async function bindSweepWidget(id) {
     })
   );
 
+  root.querySelector(".auto-equipment-sale").onchange = e => setSweepCfg(id, {autoSale: e.target.checked});
   const quick = root.querySelector(".sweep-quick");
   if (quick) quick.addEventListener("change", () => setSweepCfg(id, { quick: quick.checked }));
 
@@ -3993,17 +4008,21 @@ async function runSweep(id) {
   startBtn.textContent = "停止";
   const sceneName = (root.querySelector(".sweep-scene .dd-cur")?.textContent || cfg.sceneId).trim();
   logTo(email, `开始${taskName}：${sceneName} × ${cfg.count} 次`);
+  let batchId;
   let done = 0;
   let stopped = false;
   try {
+    if (cfg.autoSale) batchId = await startSaleBatch(email);
     for (let i = 1; i <= cfg.count; i++) {
       await waitRequestDelayBetweenIterations(i, () => sweepStopRequested[email]);
       if (sweepStopRequested[email]) {
         stopped = true;
         break;
       }
-      const r = await api("/api/sweep/run", { account: email, sceneId: cfg.sceneId, teamId: cfg.teamId, quick: cfg.quick });
+      const r = await api("/api/sweep/run", { account: email, sceneId: cfg.sceneId, teamId: cfg.teamId, quick: cfg.quick,
+        ...(batchId && {batchId}) });
       if (r.status) applyStatus(email, r.status, r.nextClaims);
+      if (r.precheckStop) { logTo(email, `[${taskName}] ${r.detail}，结束扫荡`, "warn"); break; }
       logResult({ ...r, name: taskName }, `第${i}次·`, email);
       if (sweepStopRequested[email]) {
         stopped = true;
@@ -4012,11 +4031,12 @@ async function runSweep(id) {
       if (!r.ok) { logTo(email, `第 ${i} 次未获得掉落，停止扫荡`, "err"); break; }
       done++;
     }
-    if (stopped) logTo(email, `[${taskName}] 已停止，未继续后续请求`, "warn");
+    if (stopped) logTo(email, `[${taskName}] 已停止扫荡`, "warn");
     if (summary && email === activeAccount) summary.textContent = `完成 ${done}/${cfg.count} 次`;
   } catch (e) {
     logTo(email, `扫荡出错：${e.message}`, "err");
   } finally {
+    if (batchId) await finishSaleBatch(email, batchId);
     sweepRunning[email] = false;
     delete sweepRunningTask[email];
     delete sweepStopRequested[email];
@@ -4678,7 +4698,7 @@ function getActCfg() {
     return {
       count: v.count || 5, sceneId: v.sceneId || "", teamId: v.teamId || "",
       mode: ["progress", "rewards"].includes(v.mode) ? v.mode : "sweep", family: v.family || "",
-      supportCuid: v.supportCuid || "", quick: v.quick !== false,
+      supportCuid: v.supportCuid || "", quick: v.quick !== false, autoSale: v.autoSale === true,
       urgentEnabled: v.urgentEnabled !== false,
       urgentSpecializations,
     };
@@ -4715,14 +4735,17 @@ function renderActivityWidget(t) {
         <button type="button" class="b-tab${cfg.mode === "rewards" ? " active" : ""}" role="tab" aria-selected="${cfg.mode === "rewards"}" data-act-mode="rewards">奖励领取</button>
       </div><button type="button" class="act-options-refresh" title="重新加载活动关卡选项" aria-label="重新加载活动关卡选项"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-rotate-cw"></use></svg></button></div>
       <div class="act-rewards-only act-reward-actions${cfg.mode === "rewards" ? "" : " hidden"}">
-        <div class="shop-row col">
-          <button type="button" class="btn primary" data-act-reward="story">领取故事奖励</button>
-          <span class="act-reward-count" data-act-reward-count="story">加载中…</span>
+        <div class="act-story-tracks"></div>
+        <button type="button" class="btn primary" data-act-reward="story">领取故事奖励</button>
+        <div class="act-achievements">
+          <div class="act-achievement-head">
+            <button type="button" class="mini act-achievement-toggle" aria-controls="act-achievements-${t.id}">成就任务 ▸</button>
+            <span class="act-reward-count" data-act-reward-count="achievement">加载中…</span>
+          </div>
+          <div class="act-achievement-bar" aria-hidden="true"><span></span><i></i></div>
+          <div class="act-achievement-table hidden" id="act-achievements-${t.id}"></div>
         </div>
-        <div class="shop-row col">
-          <button type="button" class="btn primary" data-act-reward="achievement">领取成就奖励</button>
-          <span class="act-reward-count" data-act-reward-count="achievement">加载中…</span>
-        </div>
+        <button type="button" class="btn primary" data-act-reward="achievement">领取成就奖励</button>
       </div>
       <div class="shop-row col act-progress-only${cfg.mode === "progress" ? "" : " hidden"}">
         <span class="shop-lbl">活动</span>
@@ -4739,52 +4762,55 @@ function renderActivityWidget(t) {
         <span class="shop-lbl">队伍</span>
         <div class="dd-slot act-team-slot"><div class="dd-loading">加载中…</div></div>
       </div>
-      <div class="shop-row col">
-        <span class="shop-lbl">助战好友</span>
-        <div class="act-support-slot"><div class="dd-loading">加载中…</div></div>
-      </div>
-      <div class="shop-row">
-        <span class="shop-lbl">扫荡次数</span>
-        <div class="count-box">
-          <button type="button" class="count-btn" data-d="-1" aria-label="减少扫荡次数"><svg aria-hidden="true"><use href="#ui-minus"></use></svg></button>
-          <input type="text" inputmode="numeric" class="count-in act-count" value="${cfg.count}">
-          <span class="count-unit">次</span>
-          <button type="button" class="count-btn" data-d="1" aria-label="增加扫荡次数"><svg aria-hidden="true"><use href="#ui-plus"></use></svg></button>
+      <div class="act-battle-only">
+        <div class="shop-row col">
+          <span class="shop-lbl">助战好友</span>
+          <div class="act-support-slot"><div class="dd-loading">加载中…</div></div>
         </div>
-      </div>
-      <label class="quick-ticket-toggle target-score-toggle act-quick-row">
-        <input type="checkbox" role="switch" class="act-quick" ${cfg.quick ? "checked" : ""}>
-        <span class="target-score-switch" aria-hidden="true"></span>
-        <span>使用快速战斗券</span>
-      </label>
-      <div class="act-urgent-control${cfg.urgentEnabled ? " enabled" : ""}">
-        <label class="act-urgent-toggle target-score-toggle">
-          <input type="checkbox" role="switch" class="act-urgent-enabled" ${cfg.urgentEnabled ? "checked" : ""}>
-          <span class="target-score-switch" aria-hidden="true"></span>
-          <span>自动清理紧急任务</span>
-        </label>
-        <div class="act-urgent-modes${cfg.urgentEnabled ? "" : " hidden"}" role="group" aria-label="紧急任务特化类型，可多选">
-          <div class="act-urgent-option${cfg.urgentSpecializations.includes("gold") ? " selected" : ""}">
-            <label class="act-urgent-choice">
-              <input type="checkbox" data-urgent-mode="gold" ${cfg.urgentSpecializations.includes("gold") ? "checked" : ""}>
-              ${checkboxUIHTML()}
-              <span>金币特化</span>
-            </label>
-            <button type="button" class="act-urgent-help" data-urgent-help="gold" aria-label="查看金币特化说明" aria-expanded="false" title="查看说明">
-              <svg aria-hidden="true"><use href="#ui-circle-help"></use></svg>
-            </button>
-            <p class="act-urgent-help-text hidden" data-urgent-help-text="gold">发现赏金任务时立即完成；其它任务最多暂存两个以提高目标出现概率，本轮活动结束后统一清理。</p>
+        <div class="shop-row">
+          <span class="shop-lbl">扫荡次数</span>
+          <div class="count-box">
+            <button type="button" class="count-btn" data-d="-1" aria-label="减少扫荡次数"><svg aria-hidden="true"><use href="#ui-minus"></use></svg></button>
+            <input type="text" inputmode="numeric" class="count-in act-count" value="${cfg.count}">
+            <span class="count-unit">次</span>
+            <button type="button" class="count-btn" data-d="1" aria-label="增加扫荡次数"><svg aria-hidden="true"><use href="#ui-plus"></use></svg></button>
           </div>
-          <div class="act-urgent-option${cfg.urgentSpecializations.includes("catalyst") ? " selected" : ""}">
-            <label class="act-urgent-choice">
-              <input type="checkbox" data-urgent-mode="catalyst" ${cfg.urgentSpecializations.includes("catalyst") ? "checked" : ""}>
-              ${checkboxUIHTML()}
-              <span>催化剂特化</span>
-            </label>
-            <button type="button" class="act-urgent-help" data-urgent-help="catalyst" aria-label="查看催化剂特化说明" aria-expanded="false" title="查看说明">
-              <svg aria-hidden="true"><use href="#ui-circle-help"></use></svg>
-            </button>
-            <p class="act-urgent-help-text hidden" data-urgent-help-text="catalyst">发现催化剂任务时立即完成；其它任务最多暂存两个以提高目标出现概率，本轮活动结束后统一清理。</p>
+        </div>
+        <label class="quick-ticket-toggle target-score-toggle act-quick-row">
+          <input type="checkbox" role="switch" class="act-quick" ${cfg.quick ? "checked" : ""}>
+          <span class="target-score-switch" aria-hidden="true"></span>
+          <span>使用快速战斗券</span>
+        </label>
+        ${saleSwitchHTML(cfg.autoSale)}
+        <div class="act-urgent-control${cfg.urgentEnabled ? " enabled" : ""}">
+          <label class="act-urgent-toggle target-score-toggle">
+            <input type="checkbox" role="switch" class="act-urgent-enabled" ${cfg.urgentEnabled ? "checked" : ""}>
+            <span class="target-score-switch" aria-hidden="true"></span>
+            <span>自动清理紧急任务</span>
+          </label>
+          <div class="act-urgent-modes${cfg.urgentEnabled ? "" : " hidden"}" role="group" aria-label="紧急任务特化类型，可多选">
+            <div class="act-urgent-option${cfg.urgentSpecializations.includes("gold") ? " selected" : ""}">
+              <label class="act-urgent-choice">
+                <input type="checkbox" data-urgent-mode="gold" ${cfg.urgentSpecializations.includes("gold") ? "checked" : ""}>
+                ${checkboxUIHTML()}
+                <span>金币特化</span>
+              </label>
+              <button type="button" class="act-urgent-help" data-urgent-help="gold" aria-label="查看金币特化说明" aria-expanded="false" title="查看说明">
+                <svg aria-hidden="true"><use href="#ui-circle-help"></use></svg>
+              </button>
+              <p class="act-urgent-help-text hidden" data-urgent-help-text="gold">发现赏金任务时立即完成；其它任务最多暂存两个以提高目标出现概率，本轮活动结束后统一清理。</p>
+            </div>
+            <div class="act-urgent-option${cfg.urgentSpecializations.includes("catalyst") ? " selected" : ""}">
+              <label class="act-urgent-choice">
+                <input type="checkbox" data-urgent-mode="catalyst" ${cfg.urgentSpecializations.includes("catalyst") ? "checked" : ""}>
+                ${checkboxUIHTML()}
+                <span>催化剂特化</span>
+              </label>
+              <button type="button" class="act-urgent-help" data-urgent-help="catalyst" aria-label="查看催化剂特化说明" aria-expanded="false" title="查看说明">
+                <svg aria-hidden="true"><use href="#ui-circle-help"></use></svg>
+              </button>
+              <p class="act-urgent-help-text hidden" data-urgent-help-text="catalyst">发现催化剂任务时立即完成；其它任务最多暂存两个以提高目标出现概率，本轮活动结束后统一清理。</p>
+            </div>
           </div>
         </div>
       </div>
@@ -4831,14 +4857,49 @@ function updateActivityMode(id) {
     button.disabled = false;
     button.classList.remove("task-stop-button");
   }
-  root.querySelector(".act-options-refresh").disabled = busy || root.dataset.loading === "1" || root.dataset.rewardsLoading === "1";
+  if (!busy) button.disabled = !root.dataset.loaded || (!!getActCfg().supportCuid && !root.dataset.supportsLoaded);
+  const loading = rewards ? !!root.dataset.rewardsLoading : !!(root.dataset.loading || root.dataset.supportsLoading);
+  const refresh = root.querySelector(".act-options-refresh");
+  refresh.disabled = busy || loading;
+  refresh.classList.toggle("loading", loading);
   root.querySelectorAll("[data-act-reward]").forEach((button) => {
     const kind = button.dataset.actReward;
     button.disabled = busy || root.dataset.rewardsLoading === "1";
     button.textContent = actRewarding[activeAccount] === kind ? "领取中…" : kind === "story" ? "领取故事奖励" : "领取成就奖励";
     const state = actRewardState[activeAccount]?.[kind];
-    root.querySelector(`[data-act-reward-count="${kind}"]`).textContent = state
-      ? (state.claimable ? `${state.claimable} 项可领取` : "暂无可领取奖励") : "暂未获取状态";
+    if (kind === "achievement") {
+      const host = root.querySelector(".act-achievement-table");
+      const summary = root.querySelector('[data-act-reward-count="achievement"]');
+      summary.textContent = !state ? (root.dataset.rewardsLoading === "1" ? "加载中…" : "暂未获取状态")
+        : state.total ? `已领 ${state.claimed}/${state.total}${state.claimable ? ` · ${state.claimable} 项可领取` : ""}` : "暂无活动成就";
+      const bar = root.querySelector(".act-achievement-bar");
+      bar.hidden = !state?.total;
+      if (state?.total) {
+        bar.firstElementChild.style.width = `${state.claimed / state.total * 100}%`;
+        bar.lastElementChild.style.width = `${state.claimable / state.total * 100}%`;
+      }
+      if (!host.classList.contains("hidden") && host._achievementState !== state) {
+        host.innerHTML = (state?.groups || []).map(group =>
+          (state.groups.length > 1 ? `<div class="shop-lbl">${filterEscape(group.name)}</div>` : "") +
+          `<table aria-label="${filterEscape(group.name)}成就"><tbody>${group.tasks.map(task => {
+            const status = task.state === "claimed" ? "✓ 已领取" : task.state === "ready" ? "可领取" :
+              Number.isFinite(task.count) && task.target ? `${Math.min(task.count, task.target)}/${task.target}` : "待同步";
+            const name = task.label === "关卡完成次数" ? "累计通关" : task.label;
+            const label = task.target > 1 ? `${name} ${task.target} 次` : name;
+            return `<tr><th scope="row">${filterEscape(label)}</th><td class="${task.state === "ready" ? "ready" : ""}">${status}</td></tr>`;
+          }).join("")}</tbody></table>`).join("");
+        host._achievementState = state;
+      }
+    } else {
+      const host = root.querySelector(".act-story-tracks");
+      if (host._storyState !== state) {
+        const html = (state?.tracks || []).map(track =>
+          (state.tracks.length > 1 ? `<div class="shop-lbl">${filterEscape(track.name)}</div>` : "") +
+          rewardTrackHTML(track.tiers, track.progress, {label: track.name + "故事进度", key: track.id})).join("");
+        renderRewardTracks(host, html, activeAccount);
+        host._storyState = state;
+      }
+    }
   });
   root.querySelectorAll(".dd-slot, .act-support-slot").forEach((node) => {
     node.inert = !!(running || actRunning[activeAccount]);
@@ -4866,8 +4927,6 @@ async function loadActivityRewards(id) {
   const email = activeAccount;
   if (!root || root.dataset.rewardsLoading === "1") return;
   root.dataset.rewardsLoading = "1";
-  const refresh = root.querySelector(".act-options-refresh");
-  refresh.classList.add("loading");
   updateActivityMode(id);
   try {
     const state = await api(`/api/activity/rewards/options?account=${encodeURIComponent(email)}`);
@@ -4876,7 +4935,6 @@ async function loadActivityRewards(id) {
     logTo(email, `加载活动奖励失败：${error.message}`, "err");
   } finally {
     delete root.dataset.rewardsLoading;
-    refresh.classList.remove("loading");
     if (activeAccount === email && root.isConnected) updateActivityMode(id);
   }
 }
@@ -4928,7 +4986,7 @@ async function runActivityProgress(id) {
   logTo(email, "开始活动自动推关", "info");
   try {
     const result = await api("/api/activity/progress/run", { account: email, family: cfg.family,
-      teamId: cfg.teamId, supportCuid: cfg.supportCuid || null });
+      teamId: cfg.teamId, supportCuid: cfg.supportCuid || null, ...(cfg.autoSale && {saleRule: saleRule(email)}) });
     applyActivityProgress(email, result.activityProgress);
     if (result.status) applyStatus(email, result.status, result.nextClaims);
     logResult({ ...result, name: "活动自动推关" }, "", email);
@@ -4977,27 +5035,24 @@ async function bindActivityWidget(id) {
   if (!root) return;
   const body = root.querySelector(".shop-body");
   const toggle = root.querySelector(".act-toggle");
+  const renderAchievements = () => updateActivityMode(id);
+  bindAccountPanel(root.querySelector(".act-achievement-toggle"), root.querySelector(".act-achievement-table"),
+    `manual:${id}:achievements`, { label: "成就任务", onOpen: renderAchievements, onRestore: renderAchievements });
   const sceneRow = root.querySelector(".act-scene-slot").closest(".shop-row");
   const countRow = root.querySelector(".act-count").closest(".shop-row");
   [sceneRow, countRow, root.querySelector(".act-quick-row"), root.querySelector(".act-urgent-control")]
     .forEach((node) => node.classList.add("act-sweep-only"));
   [root.querySelector(".act-team-slot"), root.querySelector(".act-support-slot")]
     .forEach((node) => node.closest(".shop-row").classList.add("act-battle-only"));
+  const loadTab = () => getActCfg().mode === "rewards" ? loadActivityRewards(id) : loadActivityOptions(id);
   root.querySelectorAll("[data-act-mode]").forEach((button) => button.addEventListener("click", () => {
     if (actRunning[activeAccount] || actProgressRunning[activeAccount] || actRewarding[activeAccount]) return;
     setActCfg({ mode: button.dataset.actMode });
     updateActivityMode(id);
-    if (getActCfg().mode === "rewards") void loadActivityRewards(id);
-    else if (!root.dataset.loaded) void loadActivityOptions(id);
+    void loadTab();
   }));
   updateActivityMode(id);
-  bindAccountPanel(toggle, body, `manual:${id}`, { onOpen: async () => {
-    if (getActCfg().mode === "rewards") await loadActivityRewards(id);
-    else if (!root.dataset.loaded) await loadActivityOptions(id);
-  }, onRestore: async () => {
-    if (getActCfg().mode === "rewards") await loadActivityRewards(id);
-    else if (accountOptionCache(`activity:${id}`) && !root.dataset.loaded) await loadActivityOptions(id);
-  }});
+  bindAccountPanel(toggle, body, `manual:${id}`, { onOpen: loadTab, onRestore: loadTab });
 
   root.querySelector(".act-options-refresh").addEventListener("click", () => {
     if (getActCfg().mode === "rewards") void loadActivityRewards(id);
@@ -5017,6 +5072,7 @@ async function bindActivityWidget(id) {
     })
   );
 
+  root.querySelector(".auto-equipment-sale").onchange = e => setActCfg({autoSale: e.target.checked});
   const quick = root.querySelector(".act-quick");
   if (quick) quick.addEventListener("change", () => setActCfg({ quick: quick.checked }));
 
@@ -5057,37 +5113,32 @@ async function bindActivityWidget(id) {
   });
   if (actRunning[activeAccount]) {
     const button = root.querySelector(".act-start");
-    const stopping = !!actStopRequested[activeAccount];
+    const stopping = !!actStopReason[activeAccount];
     button.disabled = stopping;
     button.classList.add("task-stop-button");
     button.textContent = stopping ? "停止中…" : "停止";
   }
 }
 
-async function loadActivityOptions(id, refresh = false) {
+function loadActivityOptions(id, refresh = false) {
+  return Promise.all([loadActivityStages(id, refresh), loadActivitySupports(id, refresh)]);
+}
+
+async function loadActivityStages(id, refresh = false) {
   const root = $(`act-${id}`);
-  if (!root || root.dataset.loading === "1") return false;
+  if (!root || root.dataset.loading || (root.dataset.loaded && !refresh)) return;
   const sceneSlot = root.querySelector(".act-scene-slot");
   const teamSlot = root.querySelector(".act-team-slot");
-  const supSlot = root.querySelector(".act-support-slot");
-  const refreshButton = root.querySelector(".act-options-refresh");
   const email = activeAccount;
   const cacheKey = `activity:${id}`;
   const cached = !refresh && accountOptionCache(cacheKey, email);
   root.dataset.loading = "1";
-  refreshButton.disabled = true;
-  refreshButton.classList.add("loading");
-  if (refresh || (!root.dataset.loaded && !cached)) {
-    root.querySelector(".act-family-slot").innerHTML = `<div class="dd-loading">加载中…</div>`;
-    sceneSlot.innerHTML = `<div class="dd-loading">加载中…</div>`;
-    teamSlot.innerHTML = `<div class="dd-loading">加载中…</div>`;
-    supSlot.innerHTML = `<div class="dd-loading">加载中…</div>`;
-  }
+  updateActivityMode(id);
   try {
     const options = cached || await api("/api/activity/options");
     if (activeAccount !== email || !root.isConnected) return false;
     if (!cached) setAccountOptionCache(cacheKey, options, email);
-    const { scenes = [], teams = [], supports = [], favorites = [], activities = [] } = options;
+    const { scenes = [], teams = [], activities = [] } = options;
     const cfg = getActCfg();
     const familySlot = root.querySelector(".act-family-slot");
     const family = activities.some((a) => a.id === cfg.family) ? cfg.family : activities[0]?.id || "";
@@ -5114,7 +5165,6 @@ async function loadActivityOptions(id, refresh = false) {
     bindDropdown(sceneSlot.querySelector(".dropdown"), (v) => setActCfg({ sceneId: v }));
     bindDropdown(teamSlot.querySelector(".dropdown"), (v) => setActCfg({ teamId: v }));
 
-    renderSupportPicker(id, supports || [], favorites || []);
     root.dataset.loaded = "1";
     return true;
   } catch (e) {
@@ -5122,16 +5172,14 @@ async function loadActivityOptions(id, refresh = false) {
     delete root.dataset.loaded;
     sceneSlot.innerHTML = `<div class="act-load-error"><span>加载失败</span><button type="button" class="act-options-retry">重新加载</button></div>`;
     teamSlot.innerHTML = `<div class="dd-loading err">等待重新加载</div>`;
-    supSlot.innerHTML = `<div class="dd-loading err">等待重新加载</div>`;
     const familySlot = root.querySelector(".act-family-slot");
     familySlot.innerHTML = `<div class="act-load-error"><span>加载失败</span><button type="button" class="act-options-retry">重新加载</button></div>`;
-    familySlot.querySelector(".act-options-retry").addEventListener("click", () => loadActivityOptions(id, true));
-    sceneSlot.querySelector(".act-options-retry")?.addEventListener("click", () => loadActivityOptions(id, true));
+    familySlot.querySelector(".act-options-retry").addEventListener("click", () => loadActivityStages(id, true));
+    sceneSlot.querySelector(".act-options-retry").addEventListener("click", () => loadActivityStages(id, true));
     log(`加载活动关卡选项失败：${e.message}`, "err");
     return false;
   } finally {
     delete root.dataset.loading;
-    refreshButton.classList.remove("loading");
     if (activeAccount === email && root.isConnected) updateActivityMode(id);
   }
 }
@@ -5140,14 +5188,49 @@ async function loadActivityOptions(id, refresh = false) {
 // 收藏夹按账号存（后端 settings.json 的 accounts[email].support_favs），收藏过的人
 // 只出现在收藏组、不在下面重复。最近一次拉到的选项缓存下来，星标增删后可就地重渲染
 // 而不用重发请求；缓存按账号分键，换号不会串用上一个号的收藏夹。
-const ACT_SUPPORTS = {};   // `${taskId}::${email}` -> {supports, favorites}
-const actSupKey = (id) => `${id}::${activeAccount || "_"}`;
+async function loadActivitySupports(id, refresh = false) {
+  const root = $(`act-${id}`);
+  if (!root || root.dataset.supportsLoading || (root.dataset.supportsLoaded && !refresh)) return;
+  const email = activeAccount;
+  const key = `activitySupports:${id}`;
+  const slot = root.querySelector(".act-support-slot");
+  const showStatus = (failed) => {
+    slot.innerHTML = `<div class="${failed ? "act-load-error" : "dd-loading"}"><span>${failed ? "助战加载失败" : "正在加载好友助战…"}</span>
+      ${failed ? '<button type="button" class="act-options-retry">重试</button>' : ''}
+      ${getActCfg().supportCuid ? '<button type="button" class="btn ghost act-support-skip">不使用助战</button>' : ''}</div>`;
+    slot.querySelector(".act-options-retry")?.addEventListener("click", () => loadActivitySupports(id, true));
+    slot.querySelector(".act-support-skip")?.addEventListener("click", () => {
+      setActCfg({ supportCuid: "" });
+      showStatus(failed);
+      updateActivityMode(id);
+    });
+  };
+  root.dataset.supportsLoading = "1";
+  delete root.dataset.supportsLoaded;
+  try {
+    const cached = !refresh && accountOptionCache(key, email);
+    if (!cached) showStatus(false);
+    updateActivityMode(id);
+    const data = cached || await api("/api/activity/supports");
+    if (activeAccount !== email || !root.isConnected) return;
+    renderSupportPicker(id, data.supports, data.favorites);
+    setAccountOptionCache(key, data, email);
+    root.dataset.supportsLoaded = "1";
+  } catch (error) {
+    if (activeAccount !== email || !root.isConnected) return;
+    setAccountOptionCache(key, null, email);
+    showStatus(true);
+    logTo(email, `加载好友助战失败：${error.message}`, "err");
+  } finally {
+    delete root.dataset.supportsLoading;
+    if (activeAccount === email && root.isConnected) updateActivityMode(id);
+  }
+}
 
 function renderSupportPicker(id, supports, favorites) {
   const root = $(`act-${id}`);
   if (!root) return;
   const supSlot = root.querySelector(".act-support-slot");
-  ACT_SUPPORTS[actSupKey(id)] = { supports, favorites };
   const favs = favorites || [];
   const favIds = new Set(favs.map((f) => String(f.cuid)));
   const rest = supports.filter((f) => !favIds.has(String(f.cuid)));
@@ -5191,20 +5274,23 @@ function renderSupportPicker(id, supports, favorites) {
 // 星标增删。成功后就地更新缓存并重渲染（不重发 options 请求）。
 async function toggleSupportFav(id, cuid, isFav, btn) {
   const email = activeAccount;
-  const cache = ACT_SUPPORTS[actSupKey(id)] || { supports: [], favorites: [] };
+  const key = `activitySupports:${id}`;
+  let favorite;
   btn.disabled = true;
   try {
     if (isFav) {
       await api("/api/support/unfavorite", { account: email, cuid });
-      cache.favorites = (cache.favorites || []).filter((f) => String(f.cuid) !== String(cuid));
       logTo(email, `已从收藏夹移除助战 UID ${cuid}`);
     } else {
       const r = await api("/api/support/favorite", { account: email, cuid });
-      cache.favorites = [...(cache.favorites || []), r.favorite]
-        .sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
+      favorite = r.favorite;
       logTo(email, `已收藏助战 ${r.favorite.name || cuid}（${r.favorite.hero?.name || ""}）`);
     }
-    renderSupportPicker(id, cache.supports, cache.favorites);
+    const cache = accountOptionCache(key, email);
+    if (!cache) return;
+    cache.favorites = cache.favorites.filter(f => String(f.cuid) !== String(cuid));
+    if (favorite) cache.favorites = [...cache.favorites, favorite].sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
+    if (activeAccount === email && $(`act-${id}`)?.dataset.supportsLoaded) renderSupportPicker(id, cache.supports, cache.favorites);
   } catch (e) {
     btn.disabled = false;
     logTo(email, `收藏助战失败：${e.message}`, "err");
@@ -5213,7 +5299,7 @@ async function toggleSupportFav(id, cuid, isFav, btn) {
 
 // 运行编排：同扫荡（锁定发起账号、显式带 email、无掉落即停）。
 const actRunning = {};  // email -> bool
-const actStopRequested = {};
+const actStopReason = {};
 function logActivityUrgentResults(cleanup, prefix, email) {
   (cleanup?.results || []).forEach((result) => {
     const reason = result.reason ? `·${result.reason}` : "";
@@ -5232,7 +5318,7 @@ async function runActivity(id) {
   const summary = $(`actSummary-${id}`);
   actRunning[email] = true;
   updateActivityMode(id);
-  actStopRequested[email] = false;
+  actStopReason[email] = null;
   startBtn.disabled = false;
   startBtn.classList.add("task-stop-button");
   startBtn.textContent = "停止";
@@ -5242,27 +5328,26 @@ async function runActivity(id) {
   const urgentModeNames = cfg.urgentSpecializations.map((mode) => mode === "catalyst" ? "催化剂特化" : "金币特化");
   const urgentModeText = urgentModeNames.length ? urgentModeNames.join("、") : "仅保留两个非目标任务";
   logTo(email, `开始${taskName}：${sceneName} × ${cfg.count} 次${supName ? `（助战 ${supName}）` : "（无助战）"}${cfg.urgentEnabled ? `，自动清理紧急任务（${urgentModeText}）` : ""}`);
+  let batchId;
   let done = 0;
   let stopped = false;
   let urgentSpecializations = cfg.urgentEnabled ? [...cfg.urgentSpecializations] : null;
   try {
+    if (cfg.autoSale) batchId = await startSaleBatch(email);
     for (let i = 1; i <= cfg.count; i++) {
-      await waitRequestDelayBetweenIterations(i, () => actStopRequested[email]);
-      if (actStopRequested[email]) {
+      await waitRequestDelayBetweenIterations(i, () => actStopReason[email]);
+      if (actStopReason[email]) {
         stopped = true;
         break;
       }
       const r = await api("/api/activity/run", {
         account: email, sceneId: cfg.sceneId, teamId: cfg.teamId,
         supportCuid: cfg.supportCuid || null, quick: cfg.quick,
-        urgentSpecializations,
+        urgentSpecializations, reserveUrgent: cfg.urgentEnabled, ...(batchId && {batchId}),
       });
       if (r.status) applyStatus(email, r.status, r.nextClaims);
+      if (r.precheckStop) { logTo(email, `[${taskName}] ${r.detail}，结束扫荡`, "warn"); break; }
       logResult({ ...r, name: taskName }, `第${i}次·`, email);
-      if (actStopRequested[email]) {
-        stopped = true;
-        break;
-      }
       if (r.urgentCleanup) {
         logActivityUrgentResults(r.urgentCleanup, `第${i}次·紧急任务·`, email);
         if (!r.urgentCleanup.ok) {
@@ -5272,16 +5357,21 @@ async function runActivity(id) {
       }
       if (!r.ok) { logTo(email, `第 ${i} 次未获得掉落，停止扫荡`, "err"); break; }
       done++;
+      if (actStopReason[email]) {
+        stopped = true;
+        break;
+      }
     }
-    if (stopped) logTo(email, `[${taskName}] 已停止，未继续后续请求`, "warn");
+    if (stopped) logTo(email, `[${taskName}] 已停止扫荡`, "warn");
     if (summary && email === activeAccount) summary.textContent = `完成 ${done}/${cfg.count} 次`;
   } catch (e) {
     logTo(email, `活动关卡出错：${e.message}`, "err");
   } finally {
-    if (cfg.urgentEnabled && !stopped) {
+    if (cfg.urgentEnabled && actStopReason[email] !== "connection" && (!cfg.autoSale || batchId)) {
       try {
         const cleanup = await api("/api/activity/urgent/clear", {
           account: email, teamId: cfg.teamId, supportCuid: cfg.supportCuid || null,
+          ...(batchId && {batchId}),
         });
         if (cleanup.status) applyStatus(email, cleanup.status, cleanup.nextClaims);
         logActivityUrgentResults(cleanup, "紧急任务·", email);
@@ -5292,8 +5382,9 @@ async function runActivity(id) {
         logTo(email, `紧急任务最终清理失败：${error.message}`, "err");
       }
     }
+    if (batchId) await finishSaleBatch(email, batchId);
     actRunning[email] = false;
-    delete actStopRequested[email];
+    delete actStopReason[email];
     if (email === activeAccount && startBtn.isConnected) {
       startBtn.disabled = false;
       startBtn.classList.remove("task-stop-button");
@@ -5305,8 +5396,8 @@ async function runActivity(id) {
 }
 
 function requestActivityStop(id, email) {
-  if (!email || !actRunning[email]) return;
-  actStopRequested[email] = true;
+  if (!email || !actRunning[email] || actStopReason[email]) return;
+  actStopReason[email] = "manual";
   const root = $(`act-${id}`);
   const button = root?.querySelector(".act-start");
   if (button) {
@@ -8476,6 +8567,7 @@ function showToolboxPage(tool) {
     "background-limit-test": "backgroundLimitTestPage",
     encyclopedia: "encyclopediaPage",
     gacha: "gachaPage",
+    sale: "equipmentSalePage",
   };
   const page = $(pages[tool]);
   if (!page) return;
@@ -8487,6 +8579,7 @@ function showToolboxPage(tool) {
   if (tool === "background-limit-test") enterBackgroundLimitTestPage();
   if (tool === "encyclopedia") initEncyclopedia();
   if (tool === "gacha") enterGachaPage();
+  if (tool === "sale") enterEquipmentSale();
 }
 
 const BACKGROUND_TEST_POLL_MS = 1000;

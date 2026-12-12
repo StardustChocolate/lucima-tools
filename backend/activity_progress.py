@@ -122,7 +122,7 @@ def start_info(state: dict, sid: str, team_id: str, support: dict | None = None,
 
 
 def finish_once(client, info: dict, scene: dict) -> dict:
-    from .tasks import _cache_urgent_missions, _format_scene_drop, _scene_failure_detail
+    from .tasks import _cache_urgent_missions, settle_scene_drop, _scene_failure_detail
     sid = info["SceneData"]["StaticID"]
     client._activity_pending = (client.account_state, sid)
     try:
@@ -137,7 +137,7 @@ def finish_once(client, info: dict, scene: dict) -> dict:
     _cache_urgent_missions(client, reward)
     returned = reward.get("SceneData") or {}
     confirmed = returned.get("StaticID") == sid and cleared(returned)
-    return {**(_format_scene_drop(reward) if confirmed else {}), "ok": confirmed, "confirmed": confirmed,
+    return {**(settle_scene_drop(reward) if confirmed else {}), "ok": confirmed, "confirmed": confirmed,
             "detail": "通关成功" if confirmed else "结算结果未确认，等待登录同步刷新"}
 
 
