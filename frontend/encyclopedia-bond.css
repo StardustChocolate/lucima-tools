@@ -1,32 +1,36 @@
 /* Approved bond card skin; source SHA256: 0d666d060f0c1e7fa02ce802ee0108cf04c922553422b440d75c219924d73830 */
+/* Legacy sRGB palette: keep Android rendering independent of color-mix(). */
+.encyclopedia-bond{--c-rgb:255,200,97;--c2-rgb:255,154,61;--c-mix-070a0c-8:rgb(26.84,25.2,18.8);--c-mix-fff-78:rgb(255,212.1,131.76);--c-mix-fff-85:rgb(255,208.25,120.7);--c-mix-9aa-60:rgb(214.2,188,126.2)}
+.encyclopedia-bond[data-star="4"]{--c-rgb:195,155,255;--c2-rgb:138,99,255;--c-mix-070a0c-8:rgb(22.04,21.6,31.44);--c-mix-fff-78:rgb(208.2,177,255);--c-mix-fff-85:rgb(204,170,255);--c-mix-9aa-60:rgb(178.2,161,221)}
+.encyclopedia-bond[data-star="3"]{--c-rgb:124,200,255;--c2-rgb:63,141,255;--c-mix-070a0c-8:rgb(16.36,25.2,31.44);--c-mix-fff-78:rgb(152.82,212.1,255);--c-mix-fff-85:rgb(143.65,208.25,255);--c-mix-9aa-60:rgb(135.6,188,221)}
 .encyclopedia-bond *{box-sizing:border-box}
 .encyclopedia-bond{width:1000px;position:relative;overflow:hidden;font-family:"Microsoft YaHei UI","Microsoft YaHei","PingFang SC",sans-serif}
 .encyclopedia-bond .star{width:1em;height:1em;fill:currentColor;vertical-align:-.12em}
 .encyclopedia-bond .num{font-family:"Bahnschrift","Segoe UI",sans-serif}
 .encyclopedia-bond{--c:#ffc861;--c2:#ff9a3d;padding:50px 56px 30px;color:#eef5f3;
- background:radial-gradient(820px 460px at 88% -6%,color-mix(in srgb,var(--c) 26%,transparent),transparent 70%),
- radial-gradient(600px 420px at 0% 100%,color-mix(in srgb,var(--c2) 14%,transparent),transparent 70%),
- linear-gradient(180deg,color-mix(in srgb,var(--c) 8%,#070a0c),#05070a)}
+ background:radial-gradient(820px 460px at 88% -6%,rgba(var(--c-rgb),0.26),transparent 70%),
+ radial-gradient(600px 420px at 0% 100%,rgba(var(--c2-rgb),0.14),transparent 70%),
+ linear-gradient(180deg,var(--c-mix-070a0c-8),#05070a)}
 .encyclopedia-bond:before{content:"";position:absolute;inset:0;opacity:.07;
  background:repeating-linear-gradient(0deg,var(--c) 0 1px,transparent 1px 40px),repeating-linear-gradient(90deg,var(--c) 0 1px,transparent 1px 40px)}
-.encyclopedia-bond .frame{position:absolute;inset:14px;border:2px solid color-mix(in srgb,var(--c) 78%,#fff);border-radius:4px;
- box-shadow:0 0 22px color-mix(in srgb,var(--c) 75%,transparent),inset 0 0 26px color-mix(in srgb,var(--c) 38%,transparent)}
-.encyclopedia-bond .frame:before{content:"";position:absolute;inset:9px;border:1px solid color-mix(in srgb,var(--c) 34%,transparent)}
+.encyclopedia-bond .frame{position:absolute;inset:14px;border:2px solid var(--c-mix-fff-78);border-radius:4px;
+ box-shadow:0 0 22px rgba(var(--c-rgb),0.75),inset 0 0 26px rgba(var(--c-rgb),0.38)}
+.encyclopedia-bond .frame:before{content:"";position:absolute;inset:9px;border:1px solid rgba(var(--c-rgb),0.34)}
 .encyclopedia-bond .frame i{position:absolute;width:44px;height:44px;border:4px solid #fff;filter:drop-shadow(0 0 6px var(--c))}
 .encyclopedia-bond .frame i:nth-child(1){left:-3px;top:-3px;border-right:0;border-bottom:0}
 .encyclopedia-bond .frame i:nth-child(2){right:-3px;top:-3px;border-left:0;border-bottom:0}
 .encyclopedia-bond .frame i:nth-child(3){left:-3px;bottom:-3px;border-right:0;border-top:0}
 .encyclopedia-bond .frame i:nth-child(4){right:-3px;bottom:-3px;border-left:0;border-top:0}
-.encyclopedia-bond .notch{position:absolute;left:50%;top:12px;width:300px;height:14px;margin-left:-150px;background:color-mix(in srgb,var(--c) 85%,#fff);
+.encyclopedia-bond .notch{position:absolute;left:50%;top:12px;width:300px;height:14px;margin-left:-150px;background:var(--c-mix-fff-85);
  clip-path:polygon(0 0,100% 0,calc(100% - 16px) 100%,16px 100%);filter:drop-shadow(0 0 8px var(--c))}
 .encyclopedia-bond .mark{position:absolute;right:44px;top:34px;font-size:128px;font-weight:700;line-height:1;letter-spacing:2px;color:transparent;
- -webkit-text-stroke:1.5px color-mix(in srgb,var(--c) 30%,transparent)}
+ -webkit-text-stroke:1.5px rgba(var(--c-rgb),0.3)}
 .encyclopedia-bond .head{position:relative;display:flex;align-items:center;gap:34px;margin-top:6px}
 .encyclopedia-bond .ret{position:relative;flex:none;width:184px;height:184px}
 .encyclopedia-bond .ret:before{content:"";position:absolute;inset:0;border-radius:50%;filter:drop-shadow(0 0 6px var(--c));
  background:conic-gradient(var(--c) 0 78deg,transparent 0 104deg,var(--c) 0 196deg,transparent 0 228deg,var(--c) 0 322deg,transparent 0);
  -webkit-mask:radial-gradient(closest-side,transparent calc(100% - 6px),#000 calc(100% - 5px))}
-.encyclopedia-bond .ret:after{content:"";position:absolute;inset:11px;border-radius:50%;border:1px dashed color-mix(in srgb,var(--c) 70%,transparent)}
+.encyclopedia-bond .ret:after{content:"";position:absolute;inset:11px;border-radius:50%;border:1px dashed rgba(var(--c-rgb),0.7)}
 .encyclopedia-bond .ret img{position:absolute;inset:22px;width:140px;height:140px;border-radius:50%;object-fit:cover;box-shadow:0 0 0 3px #05070a,0 0 0 5px var(--c),0 0 26px var(--c)}
 .encyclopedia-bond .tag{font-size:17px;letter-spacing:6px;color:var(--c)}
 .encyclopedia-bond .name{margin:2px 0 10px;font-size:58px;font-weight:800;letter-spacing:5px;line-height:1.15;text-shadow:0 0 20px var(--c),0 0 3px #fff}
@@ -40,26 +44,26 @@
 .encyclopedia-bond .meta img{width:40px;height:42px;vertical-align:-10px;margin-right:8px;filter:drop-shadow(0 0 5px var(--c))}
 .encyclopedia-bond .h{position:relative;display:flex;align-items:center;gap:12px;margin:34px 0 14px;font-size:23px;font-weight:700;letter-spacing:2px}
 .encyclopedia-bond .h:before{content:"";width:12px;height:12px;background:var(--c);transform:rotate(45deg);box-shadow:0 0 10px var(--c)}
-.encyclopedia-bond .h:after{content:"";flex:1;height:2px;background:linear-gradient(90deg,color-mix(in srgb,var(--c) 70%,transparent),transparent)}
-.encyclopedia-bond .h small{font-size:16px;font-weight:400;letter-spacing:1px;color:color-mix(in srgb,var(--c) 60%,#9aa)}
+.encyclopedia-bond .h:after{content:"";flex:1;height:2px;background:linear-gradient(90deg,rgba(var(--c-rgb),0.7),transparent)}
+.encyclopedia-bond .h small{font-size:16px;font-weight:400;letter-spacing:1px;color:var(--c-mix-9aa-60)}
 .encyclopedia-bond .stats{position:relative;display:grid;grid-template-columns:1fr 1fr;gap:18px}
 .encyclopedia-bond .stat{display:flex;align-items:baseline;gap:16px;padding:16px 22px;border-left:4px solid var(--c);
- background:linear-gradient(90deg,color-mix(in srgb,var(--c) 16%,transparent),transparent);clip-path:polygon(0 0,calc(100% - 18px) 0,100% 18px,100% 100%,0 100%)}
+ background:linear-gradient(90deg,rgba(var(--c-rgb),0.16),transparent);clip-path:polygon(0 0,calc(100% - 18px) 0,100% 18px,100% 100%,0 100%)}
 .encyclopedia-bond .stat span{font-size:21px;color:#b8c8c4}
 .encyclopedia-bond .stat b{font-size:38px}
 .encyclopedia-bond .stat em{font-style:normal;font-size:22px;color:var(--c)}
-.encyclopedia-bond .stat b.max{color:var(--c);text-shadow:0 0 12px color-mix(in srgb,var(--c) 60%,transparent)}
-.encyclopedia-bond .box{position:relative;padding:20px 24px;border:1px solid color-mix(in srgb,var(--c) 42%,transparent);background:color-mix(in srgb,var(--c) 6%,transparent);
+.encyclopedia-bond .stat b.max{color:var(--c);text-shadow:0 0 12px rgba(var(--c-rgb),0.6)}
+.encyclopedia-bond .box{position:relative;padding:20px 24px;border:1px solid rgba(var(--c-rgb),0.42);background:rgba(var(--c-rgb),0.06);
  font-size:24px;line-height:1.75}
-.encyclopedia-bond .v{color:var(--c);font-weight:700;text-shadow:0 0 10px color-mix(in srgb,var(--c) 55%,transparent)}
+.encyclopedia-bond .v{color:var(--c);font-weight:700;text-shadow:0 0 10px rgba(var(--c-rgb),0.55)}
 .encyclopedia-bond .ladder{position:relative;display:grid;grid-template-columns:repeat(11,1fr);gap:5px;margin-top:14px}
-.encyclopedia-bond .step{padding:7px 0 8px;text-align:center;border-top:3px solid color-mix(in srgb,var(--c) calc(28% + var(--k) * 7%),transparent);
- background:color-mix(in srgb,var(--c) calc(4% + var(--k) * 1.6%),transparent)}
+.encyclopedia-bond .step{padding:7px 0 8px;text-align:center;border-top:3px solid rgba(var(--c-rgb),calc(0.28 + var(--k) * 0.07));
+ background:rgba(var(--c-rgb),calc(0.04 + var(--k) * 0.016))}
 .encyclopedia-bond .step i{display:block;font-style:normal;font-size:14px;color:#8fa29d}
 .encyclopedia-bond .step b{display:block;font-size:19px;font-family:"Bahnschrift","Segoe UI",sans-serif}
 .encyclopedia-bond .story{position:relative;font-size:21px;line-height:1.8;color:#a9bab6}
 .encyclopedia-bond .foot{position:relative;margin-top:34px;padding-top:16px;display:flex;justify-content:space-between;font-size:17px;color:#b8c8c4;
- border-top:2px dashed color-mix(in srgb,var(--c) 55%,transparent)}
+ border-top:2px dashed rgba(var(--c-rgb),0.55)}
 .encyclopedia-bond .foot b{color:var(--c)}
 .encyclopedia-bond .shards{position:relative;flex:none;width:230px;height:230px;margin:-4px -4px -34px -12px}
 .encyclopedia-bond .shards.wide{margin-right:34px}
@@ -174,7 +178,7 @@
 .encyclopedia-bond .stat b{display:flex;align-items:center;height:42px;line-height:1;transform:translateY(3px)}
 .encyclopedia-bond .stat em{display:flex;align-items:center;justify-content:center;width:16px;height:42px;line-height:1;font-size:0;flex:none}
 .encyclopedia-bond .stat em:before{content:"";width:7px;height:9px;background:var(--c);clip-path:polygon(0 0,100% 50%,0 100%)}
-.encyclopedia-bond .stat img{width:34px;height:34px;object-fit:contain;flex:none;filter:drop-shadow(0 0 4px color-mix(in srgb,var(--c) 35%,transparent))}
+.encyclopedia-bond .stat img{width:34px;height:34px;object-fit:contain;flex:none;filter:drop-shadow(0 0 4px rgba(var(--c-rgb),0.35))}
 .encyclopedia-bond .status-highlight{font-weight:800}
 .encyclopedia-bond .character-skill__statuses{position:relative;margin-top:12px}
 .encyclopedia-bond .character-status{grid-template-columns:48px minmax(0,1fr);gap:12px;padding:10px 14px 10px 10px}
@@ -183,7 +187,7 @@
 .encyclopedia-bond .character-status__description{font-size:18px;line-height:1.5}
 .encyclopedia-bond .credits{position:relative;display:flow-root;color:#eef5f3}
 .encyclopedia-bond .credits-heading{display:flex;align-items:center;gap:14px;margin:34px 0 14px;font-size:23px;font-weight:700;letter-spacing:2px}
-.encyclopedia-bond .credits-heading__line{flex:1;height:2px;background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--c) 70%,transparent))}
+.encyclopedia-bond .credits-heading__line{flex:1;height:2px;background:linear-gradient(90deg,transparent,rgba(var(--c-rgb),0.7))}
 .encyclopedia-bond .credits-heading__line:last-child{transform:scaleX(-1)}
 .encyclopedia-bond .credits-heading__diamond{flex:none;width:8px;height:8px;background:var(--c);transform:rotate(45deg);box-shadow:0 0 8px var(--c)}
 .encyclopedia-bond .credits-grid{display:grid;grid-template-columns:minmax(0,1fr) 250px;gap:2px 28px;align-items:start;font-size:18px;line-height:1.45}
@@ -193,7 +197,7 @@
 .encyclopedia-bond .community-value{white-space:nowrap;font-family:"Segoe UI","Microsoft YaHei UI",sans-serif}
 .encyclopedia-bond .community-value a{color:inherit;text-decoration:none}
 .encyclopedia-bond .community-value a:hover{text-decoration:underline;text-underline-offset:4px}
-.encyclopedia-bond .character-skill__scaling{position:relative;margin-top:18px;padding:16px 24px;border-left:3px solid var(--c);background:color-mix(in srgb,var(--c) 4%,transparent);font-size:22px;line-height:1.5}
+.encyclopedia-bond .character-skill__scaling{position:relative;margin-top:18px;padding:16px 24px;border-left:3px solid var(--c);background:rgba(var(--c-rgb),0.04);font-size:22px;line-height:1.5}
 .encyclopedia-bond .character-skill__scaling h3{margin:0 0 8px;color:var(--c);font-size:23px}
 .encyclopedia-bond .scaling-group{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:start;margin-top:5px;line-height:1.5}
 .encyclopedia-bond .scaling-label{white-space:nowrap;margin:0;font:inherit;font-weight:600;color:var(--c)}
@@ -213,3 +217,5 @@
 .encyclopedia-bond .name{white-space:nowrap}
 .encyclopedia-bond .box,.encyclopedia-bond .story,.encyclopedia-bond .character-status__description{white-space:pre-line}
 .encyclopedia-bond .source-gap{font-style:italic;opacity:.7}
+/* Keep the row center when Android falls back to its system number font. */
+.encyclopedia-bond .stat b{transform:none}

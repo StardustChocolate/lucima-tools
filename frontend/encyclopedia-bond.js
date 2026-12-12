@@ -26,6 +26,7 @@
     host.innerHTML = window.LucimaBondTemplate;
     const card = host.querySelector(".encyclopedia-bond");
     const [primary, secondary] = themes[data.Star] || themes[3];
+    card.dataset.star = themes[data.Star] ? String(data.Star) : "3";
     card.style.setProperty("--c", primary);
     card.style.setProperty("--c2", secondary);
     const find = selector => card.querySelector(selector);
