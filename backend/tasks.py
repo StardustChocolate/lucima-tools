@@ -22,6 +22,7 @@ from typing import Callable
 
 from .game_client import GameClient, GameError, GameMessage, TaskDeferred
 from .voting import status as voting_status, task as task_activity_vote
+from .anniversary import status as anniversary_status, task as task_anniversary
 from .activity_store import status as activity_store_status, task as task_activity_store
 
 
@@ -2559,8 +2560,8 @@ def task_abyss_auto(c: GameClient, params: dict | None = None) -> dict:
 
 # ============ 每日免费招募（常规招募的免费额度） ============
 # 常规招募档 = StoreRecordContainer 里 Store=="Summon" 且 StaticID=="NormalSummon"。
-# 该档有独立的 `FreeBuyCount`（与花契约的 `BuyCount` 分开计数）：实抓一次免费招募后
-# FreeBuyCount 0→1，且响应**没有 CostItems**（真的没花任何东西）。
+# 基础免费额度加上仍有效的 SummonTimes 状态，再减去 FreeBuyCount。
+# 免费批量请求每批最多 10 次；必须确认整批计数和零消耗才能继续。
 # ⚠️ 服务器不会因为"免费额度已用"而拒绝请求——额度用完再调同一个 route 就变成花
 # 招募契约抽。所以"是否免费"完全靠本地严格判定，判错就是直接扣道具。
 SUMMON_STORE_ID = "Summon"
@@ -2574,74 +2575,99 @@ def _summon_record(state: dict):
     return None
 
 
-def _fmt_roles(items: list) -> list:
-    """招募掉落里的团员（Drop.Items[].RoleData）-> ["3★ 某某", ...]。"""
-    out = []
-    for entry in items or []:
-        role = entry.get("RoleData")
-        if not isinstance(role, dict):
-            continue
-        sid = str(role.get("StaticID", ""))
-        star = role.get("Star")
-        out.append(f"{star}★ {item_name(sid)}" if star else item_name(sid))
-    return out
-
-
-def task_free_summon(c: GameClient) -> dict:
-    """每日免费招募：只在"免费额度未用"时抽一次，绝不动用招募契约。
-
-    严格判定链（任一不满足就不发请求）：
-      1. 快照里有 NormalSummon 档（查不到就报错暴露，不猜）
-      2. 该档 FreeBuyCount == 0
-    抽完由 game_client._apply_commodity_record 把响应的 CommodityRecord 回写缓存，
-    同一会话内 FreeBuyCount 立刻变 1，后台巡检不会再抽第二次。
-    """
-    state = c.account_state or {}
+def free_summon_status(state: dict, runtime: dict | None = None, *, now_ms=None) -> dict:
+    from . import gacha
+    entry = {"nextMs": None, "ready": False}
+    if (runtime or {}).get("pendingSnapshot") == id(state):
+        return {**entry, "blocked": "等待登录同步刷新", "waiting": "等待登录同步刷新"}
     rec = _summon_record(state)
     if rec is None:
-        return {
-            "ok": False,
-            "detail": "账号快照里找不到常规招募档位（Store=Summon / StaticID=NormalSummon），"
-                      "无法判断免费额度是否可用，已中止——请点刷新重新登录后再试",
-        }
-
-    free_used = int(rec.get("FreeBuyCount") or 0)
-    if free_used > 0:
-        return {
-            "ok": True, "skipped": True,
-            "lines": [f"今日免费招募已用（{free_used} 次），跳过"],
-            "detail": f"今日免费招募已用（{free_used} 次）",
-        }
-
-    # SelcetCostItemID：官方客户端的招募请求独有此字段（原文拼写如此，商店购买请求里
-    # 没有），照抄以与真实客户端对齐。空串 = 不指定用哪种货币结算。
-    payload = _buy_payload(c, rec, 1, {"SelcetCostItemID": ""})
+        return {**entry, "blocked": "账号快照里没有常规招募档位，请刷新后再试"}
     try:
-        res = c.call("StoreHandler.BuyCommodity", payload)
-    except GameMessage as m:
-        return {"ok": False, "detail": f"免费招募失败：{m.msg}", "raw": m.msg}
+        if not rec.get("_id") or isinstance(rec["_id"], dict) and not rec["_id"].get("$oid"):
+            raise GameError("常规招募记录标识未确认，请重新登录同步")
+        if "FreeBuyCount" not in rec:
+            raise GameError("免费招募已用次数未确认，请重新登录同步")
+        pool = gacha.catalog().get("pools", {}).get(NORMAL_SUMMON_SID)
+        if not pool:
+            raise GameError("常规招募资料缺失，请更新游戏数据")
+        quota = gacha.free_quota(state, pool, now_ms=now_ms)
+    except GameError as error:
+        return {**entry, "blocked": str(error)}
+    note = (f"免费招募 {quota['used']}/{quota['total']}，剩余 {quota['remaining']} 次"
+            if quota["remaining"] else f"今日免费额度已用尽（{quota['used']} 次）")
+    return {**entry, "ready": quota["remaining"] > 0, "note": note, **quota}
 
-    items = (res.get("Drop", {}) or {}).get("Items", [])
-    counter: dict = {}
-    _collect_items(items, counter)
-    parts = _fmt_roles(items)
-    if counter:
-        parts.append(_fmt_items(counter))
-    line = "免费招募：获得 " + ("、".join(parts) if parts else "（无掉落）")
 
-    mileage = (res.get("CommodityRecord") or {}).get("GuaranteedCount")
-    if mileage is not None:
-        line += f"，保底计数 {mileage}"
-
-    # 兜底告警：真免费时响应不该有 CostItems。有就说明判定链被绕过、真花了东西，
-    # 必须显著报出来（而不是当成正常成功），好让用户立刻发现并停用开关。
-    cost = res.get("CostItems") or []
-    if cost:
-        spent: dict = {}
-        _collect_items(cost, spent)
-        line += f" ⚠ 本次并非免费，消耗了 {_fmt_items(spent)}，请关闭该开关并反馈"
-        return {"ok": False, "lines": [line], "detail": line, "raw": res}
-    return {"ok": True, "lines": [line], "detail": line, "raw": res}
+def task_free_summon(c: GameClient, params=None, runtime: dict | None = None) -> dict:
+    """Use only confirmed free draws, in batches of at most ten."""
+    from . import config, gacha
+    if runtime is None:
+        runtime = getattr(c, "_free_summon_runtime", None)
+        if runtime is None:
+            runtime = c._free_summon_runtime = {}
+    lines, responses, completed = [], [], 0
+    while True:
+        state = c.account_state or {}
+        view = free_summon_status(state, runtime, now_ms=game_clock.now_ms(c))
+        if view.get("blocked"):
+            return {"ok": bool(view.get("waiting")), "skipped": bool(view.get("waiting")) and not completed,
+                    "detail": view["blocked"], "lines": lines, "raw": responses, "retryManaged": True}
+        if not view["ready"]:
+            detail = (lines[-1] if len(lines) == 1 else f"免费招募完成：共抽取 {completed} 次") if completed else view["note"]
+            return {"ok": True, "skipped": completed == 0, "detail": detail,
+                    "lines": lines, "raw": responses, "count": completed}
+        if completed:
+            delay = config.get_request_delay_config()
+            seconds = delay.get("ms", 0) / 1000 if delay.get("enabled") else 0
+            seconds *= random.uniform(1 - delay.get("jitter", 0) / 100, 1 + delay.get("jitter", 0) / 100)
+            if seconds:
+                time.sleep(seconds)
+                # A bonus may have expired while respecting request pacing.
+                view = free_summon_status(state, runtime, now_ms=game_clock.now_ms(c))
+                if not view["ready"]:
+                    continue
+        rec = deepcopy(_summon_record(state))
+        count = min(10, view["remaining"])
+        pool = gacha.catalog()["pools"][NORMAL_SUMMON_SID]
+        # The official spelling is SelcetCostItemID; an empty value leaves
+        # settlement to the server, so Count must never exceed the free quota.
+        payload = _buy_payload(c, rec, count, {"SelcetCostItemID": ""})
+        runtime["pendingSnapshot"] = id(state)
+        try:
+            res = c.call("StoreHandler.BuyCommodity", payload)
+        except (GameMessage, TaskDeferred) as error:
+            runtime.pop("pendingSnapshot", None)
+            if isinstance(error, TaskDeferred):
+                if not completed:
+                    raise
+                return {"ok": True, "deferred": True, "detail": f"已免费招募 {completed} 次，{error}",
+                        "lines": lines, "raw": responses}
+            return {"ok": False, "detail": f"免费招募失败：{error.msg}", "lines": lines,
+                    "raw": [*responses, error.msg]}
+        except Exception as error:
+            return {"ok": False, "detail": f"免费招募结果未确认：{error}，等待登录同步刷新",
+                    "lines": lines, "raw": responses, "retryManaged": True}
+        responses.append(res)
+        try:
+            found = gacha.settle_free(res, pool, rec, count)
+        except gacha.Unconfirmed as error:
+            return {"ok": False, "detail": f"{error}，等待登录同步刷新",
+                    "lines": lines, "raw": responses, "retryManaged": True}
+        c._apply_commodity_record(res)
+        game_clock.sync(c, res)
+        runtime.pop("pendingSnapshot", None)
+        completed += count
+        parts = [f"{row['star']}★ {('团员' if row['kind'] == 'role' else '羁绊')}·{row['name']}" for row in found]
+        counter = {}
+        _collect_items((res.get("Drop") or {}).get("Items", []), counter)
+        if counter:
+            parts.append(_fmt_items(counter))
+        line = f"免费招募（{count} 次）：获得 " + "、".join(parts)
+        mileage = res["CommodityRecord"].get("GuaranteedCount")
+        if mileage is not None:
+            line += f"，保底计数 {mileage}"
+        lines.append(line)
 
 
 # ============ 讨伐扫荡 ============
@@ -3851,7 +3877,7 @@ TASKS: dict[str, dict] = {
     },
     "free_summon": {
         "name": "每日免费招募", "desc": "每日常规招募的免费额度，只在确认免费时抽取",
-        "fn": task_free_summon, "kind": "toggle", "needsFreshState": True,
+        "fn": task_free_summon, "kind": "toggle", "needsFreshState": True, "wantsRuntime": True,
     },
     # 唯一"开关 + 展开页"的 toggle 任务(其余带 ui 的都是 manual)：展开页里勾选要打的
     # NPC。wantsRuntime=True 让 run_toggle_tasks 把该账号的退避状态传给 fn 第三参。
@@ -3867,6 +3893,11 @@ TASKS: dict[str, dict] = {
     "activity_vote": {
         "name": "活动投票", "desc": "自动领取已完成的活动奖励，将选票投给选定团员",
         "fn": task_activity_vote, "kind": "toggle", "ui": "voting",
+        "wantsRuntime": True, "streamsResults": True, "needsFreshState": True,
+    },
+    "anniversary": {
+        "name": "周年挑战", "desc": "自动领取每日任务与累计积分奖励",
+        "fn": task_anniversary, "kind": "toggle", "ui": "anniversary",
         "wantsRuntime": True, "streamsResults": True, "needsFreshState": True,
     },
     "activity_store": {
@@ -4048,6 +4079,11 @@ def next_claim_times(state: dict, params: dict | None = None, *,
                                          (runtime or {}).get('activity_vote'), now_ms=now_ms)
     if out['activity_vote']['nextMs'] is not None:
         out['activity_vote']['nextMs'] += offset
+    out['anniversary'] = anniversary_status(state, (params or {}).get('anniversary'),
+                                           (runtime or {}).get('anniversary'), now_ms=now_ms)
+    out['anniversary']['localNowMs'] = now_ms + offset
+    if out['anniversary']['nextMs'] is not None:
+        out['anniversary']['nextMs'] += offset
     out['activity_store'] = activity_store_status(state, (params or {}).get('activity_store'),
                                                  (runtime or {}).get('activity_store'), now_ms=now_ms)
     if out['activity_store']['nextMs'] is not None:
@@ -4122,17 +4158,5 @@ def next_claim_times(state: dict, params: dict | None = None, *,
         out["abyss_sweep"] = {"nextMs": None, "ready": prog["sync"] > 0,
                               "note": floor_txt}
 
-    # 每日免费招募：读常规招募档的 FreeBuyCount（与任务的判定同源）
-    rec = _summon_record(state)
-    if rec is None:
-        out["free_summon"] = {
-            "nextMs": None, "ready": False,
-            "blocked": "账号快照里没有常规招募档位，请刷新后再试",
-        }
-    else:
-        used = int(rec.get("FreeBuyCount") or 0)
-        out["free_summon"] = {
-            "nextMs": None, "ready": used == 0,
-            "note": "免费额度可用" if used == 0 else f"今日免费额度已用（{used} 次）",
-        }
+    out["free_summon"] = free_summon_status(state, (runtime or {}).get("free_summon"), now_ms=now_ms)
     return out

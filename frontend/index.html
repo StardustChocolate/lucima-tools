@@ -5,8 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>LucimaTools · 璐茜玛的深层幻影</title>
   <link rel="icon" type="image/png" href="/assets/app-icon.png?v=77">
-  <link rel="stylesheet" href="/static/style.css?v=268">
+  <link rel="stylesheet" href="/static/style.css?v=271">
   <link rel="stylesheet" href="/static/encyclopedia-card.css?v=7">
+  <link rel="stylesheet" href="/static/encyclopedia-bond.css?v=1">
 </head>
 <body>
   <!-- Lucide interface icons (ISC): local sprite, colored through currentColor. -->
@@ -393,7 +394,7 @@
                     <div class="guild-weekly-heading">个人任务</div>
                     <div id="guildWeeklyTasks" class="guild-weekly-tasks"></div>
                     <div class="guild-weekly-heading">全团积分 <span id="guildWeeklyScore">—</span></div>
-                    <div id="guildWeeklyTiers" class="guild-weekly-tiers"></div>
+                    <div id="guildWeeklyTiers"></div>
                   </div>
                 </div>
               </div>
@@ -441,7 +442,7 @@
               </button>
               <button class="tool-tile" type="button" data-tool="encyclopedia">
                 <span class="tool-icon" aria-hidden="true"><img class="task-icon-light-invert" src="/assets/ui/hero-illustrated.png" alt=""></span>
-                <span class="tool-tile-copy"><strong>图鉴查询</strong><small>按属性与职业浏览团员</small></span>
+                <span class="tool-tile-copy"><strong>图鉴查询</strong><small>浏览角色与羁绊资料</small></span>
                 <span class="tool-arrow" aria-hidden="true">→</span>
               </button>
               <button class="tool-tile" type="button" data-tool="gacha">
@@ -597,6 +598,10 @@
               <div class="tool-page-title"><span class="tool-icon small" aria-hidden="true"><img class="task-icon-light-invert" src="/assets/ui/hero-illustrated.png" alt=""></span><h2>图鉴查询</h2></div>
             </div>
 
+            <div class="encyclopedia-collection seg" id="encyclopediaCollection" role="group" aria-label="图鉴类型">
+              <button type="button" data-encyclopedia-collection="characters" class="active" aria-pressed="true">角色查询</button>
+              <button type="button" data-encyclopedia-collection="bonds" aria-pressed="false">羁绊查询</button>
+            </div>
             <div class="encyclopedia-filter-panel" aria-label="图鉴筛选器">
               <div class="encyclopedia-search-row">
                 <div class="encyclopedia-search">
@@ -1063,18 +1068,22 @@
   </div>
 
   <script src="/static/encyclopedia-scaling.js?v=1"></script>
-  <script src="/static/encyclopedia-data.js?v=1"></script>
+  <script src="/static/encyclopedia-data.js?v=2"></script>
+  <script src="/static/encyclopedia-bond-template.js?v=1"></script>
+  <script src="/static/encyclopedia-bond.js?v=1"></script>
   <script src="/static/encyclopedia-palette.js?v=1"></script>
   <script src="/static/encyclopedia-card.js?v=6"></script>
   <script src="/static/encyclopedia-framing.js?v=2"></script>
   <script src="/static/encyclopedia-player.js?v=7"></script>
   <script src="/static/encyclopedia-media.js?v=4"></script>
-  <script src="/static/encyclopedia-export.js?v=5"></script>
+  <script src="/static/encyclopedia-export.js?v=6"></script>
   <script src="/static/voting.js?v=2"></script>
+  <script src="/static/reward-track.js?v=1"></script>
+  <script src="/static/anniversary.js?v=2"></script>
   <script src="/static/activity-store.js?v=3"></script>
   <script src="/static/gacha.js?v=9"></script>
-  <script src="/static/app.js?v=284"></script>
-  <script src="/static/guild.js?v=13"></script>
+  <script src="/static/app.js?v=286"></script>
+  <script src="/static/guild.js?v=14"></script>
   <script src="/static/guild-store.js?v=5"></script>
 </body>
 </html>

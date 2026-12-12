@@ -162,6 +162,7 @@ class Account:
         self.client.before_game_request = self._before_game_request
         self.client.vote_enabled = lambda: bool(self.toggles.get('activity_vote')) and not self._stop.is_set()
         self.client.vote_params = lambda: self.params.get('activity_vote')
+        self.client.anniversary_enabled = lambda: bool(self.toggles.get('anniversary')) and not self._stop.is_set()
         self.client.activity_store_enabled = lambda: (
             bool(self.toggles.get('activity_store')) and not self._stop.is_set()
             and self.client.is_connected())
@@ -965,7 +966,7 @@ class Account:
     def _on_quest_updates(self):
         self._quest_update_revision += 1
         self._guild_revision += 1
-        if self.toggles.get('activity_vote'):
+        if self.toggles.get('activity_vote') or self.toggles.get('anniversary'):
             self._wake.set()
         if self.toggles.get("guild_auto_weekly"):
             self._wake.set()
@@ -989,7 +990,7 @@ class Account:
                 continue
             if now_ms < self._retry_at_ms(tid):
                 continue
-            if tid in {"send_meal", "month_signin"}:
+            if tid in {"send_meal", "month_signin", "free_summon"}:
                 if (claims.get(tid) or {}).get("ready"):
                     ids.append(tid)
                 continue
@@ -1005,7 +1006,7 @@ class Account:
                     continue
                 ids.append(tid)
                 continue
-            if tid in {'activity_vote', 'activity_store'}:
+            if tid in {'activity_vote', 'activity_store', 'anniversary'}:
                 if (claims.get(tid) or {}).get('ready'):
                     ids.append(tid)
                 continue
@@ -1144,7 +1145,7 @@ class Account:
             if self._stop.is_set() or not self.daily_state_current():
                 return []
             ids = [task_id for task_id in ids
-                   if task_id not in {"daily_achievement", "redeem_code", "send_meal", "month_signin", "activity_vote", "activity_store"}
+                   if task_id not in {"daily_achievement", "redeem_code", "send_meal", "month_signin", "activity_vote", "activity_store", "anniversary"}
                    or self.toggles.get(task_id)]
             # 排队等锁期间可能已有另一轮失败；拿到锁后再次检查退避。
             now_ms = int(time.time() * 1000)
@@ -1343,7 +1344,7 @@ class Account:
                          self._quest_update_revision > self._quest_checked_revision)):
                     cands.append(max(0.0, (self._retry_at_ms(tid) - now_ms) / 1000))
                 continue
-            if tid in {'activity_vote', 'activity_store'}:
+            if tid in {'activity_vote', 'activity_store', 'anniversary'}:
                 entry = nc.get(tid) or {}
                 if entry.get('ready'):
                     cands.append(max(0.0, (self._retry_at_ms(tid) - now_ms) / 1000))
@@ -1409,7 +1410,7 @@ class Account:
             # catalogue change rather than by a clock deadline.
             if task_id in {"redeem_code", "daily_achievement", "activity_vote"}:
                 continue
-            if task_id == 'activity_store':
+            if task_id in {'activity_store', 'anniversary'}:
                 entry = claim_times.get(task_id) or {}
                 if entry.get('ready'):
                     candidates.append(now)

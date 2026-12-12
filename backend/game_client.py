@@ -913,7 +913,7 @@ class GameClient:
         必须做，不是优化：账号状态只在 bootstrap 时刷新，后台调度线程 5 分钟一轮却
         复用同一份缓存。若不回写，`BuyCount`/`FreeBuyCount` 会一直是买之前的值——
         "每日免费招募"就会因为缓存里 FreeBuyCount 仍是 0 而每轮重复购买，第二次起
-        不再免费，直接开始扣招募契约。回写后同一会话内只会买一次。
+        不再免费，直接开始扣招募契约。回写后不会重复使用已消耗的免费额度。
         """
         rec = body.get("CommodityRecord")
         if not isinstance(rec, dict) or not self.account_state:

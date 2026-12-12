@@ -333,6 +333,10 @@ class ResourceUpdates:
                     log.info("[resources] %s 数据已准备，等待游戏维护结束", catalog)
                 else:
                     self.registry.activate(prepared)
+                    # New rules can unblock tasks that waited for data at login.
+                    from .accounts import all_accounts
+                    for account in all_accounts():
+                        account._wake.set()
                     phase = "ready"
                     log.info("[resources] 已启用官方数据 %s：%s", catalog, prepared.manifest.get("report"))
                 self._finish_check(phase=phase, checkedAt=self.clock(), availableVersion=catalog, error=None)

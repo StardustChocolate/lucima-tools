@@ -888,16 +888,32 @@ h1 span { color: var(--accent); margin-left: 3px; }
 .guild-weekly-progress > span { display: block; height: 100%; background: var(--text-dim); border-radius: inherit; }
 .guild-weekly-task.ready .guild-weekly-task-state, .guild-weekly-task.claimed .guild-weekly-task-state { color: var(--accent); }
 .guild-weekly-task.ready .guild-weekly-progress > span, .guild-weekly-task.claimed .guild-weekly-progress > span { background: var(--accent); }
-.guild-weekly-tiers { display: grid; grid-template-columns: repeat(auto-fit, minmax(82px, 1fr)); gap: 8px; }
-.guild-weekly-tier { display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 9px 4px; min-width: 0; border: 1px solid var(--border); border-radius: 8px; background: var(--elev); font-size: 11px; color: var(--text-dim); }
-.guild-weekly-tier-target { font-family: var(--mono); }
-.guild-weekly-reward { display: flex; flex-direction: column; align-items: center; gap: 2px; }
-.guild-weekly-reward img { width: 32px; height: 32px; object-fit: contain; }
-.guild-weekly-tier.progress .guild-weekly-reward, .guild-weekly-tier.unknown .guild-weekly-reward { opacity: .45; }
-.guild-weekly-tier.ready { border-color: var(--accent); color: var(--accent); }
-.guild-weekly-tier.claimed .guild-weekly-tier-state { color: var(--accent); }
-.guild-weekly-tier-state { display: flex; align-items: center; gap: 3px; }
-.guild-weekly-tier-state svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.reward-track { max-width: 100%; overflow-x: auto; margin: 12px 0 18px; padding: 0 0 4px; }
+.reward-road { position: relative; height: 104px; margin: 0 32px; min-width: var(--reward-track-width); }
+.reward-path { position: absolute; left: 0; right: 0; top: 66px; height: 3px; background: var(--border); border-radius: 3px; overflow: hidden; }
+.reward-path > span { display: block; height: 100%; background: var(--accent); }
+.reward-tier { position: absolute; top: 0; width: 56px; height: 100px; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; color: var(--text-dim); border-radius: 6px; }
+.reward-tier-icons { height: 54px; display: flex; justify-content: center; align-items: center; gap: 2px; }
+.reward-icon { display: inline-flex; align-items: center; gap: 2px; color: var(--text-dim); font-size: 10px; white-space: nowrap; }
+.reward-tier-icons .reward-icon { flex-direction: column; }
+.reward-icon img { width: 32px; height: 32px; object-fit: contain; }
+.reward-tier.progress .reward-tier-icons, .reward-tier.unknown .reward-tier-icons, .reward-tier.uncertain .reward-tier-icons { opacity: .5; }
+.reward-node { display: grid; place-items: center; width: 16px; height: 16px; flex-shrink: 0; margin-top: 6px; border: 2px solid var(--border-strong); border-radius: 50%; background: var(--panel); z-index: 1; }
+.reward-node svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.reward-tier.ready .reward-node { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(var(--accent-rgb), .12); }
+.reward-tier.claimed .reward-node { border-color: var(--accent); background: var(--accent); color: var(--panel); }
+.reward-target { margin-top: 8px; font: 11px var(--mono); }
+.reward-tier.claimed .reward-target, .reward-tier.ready .reward-target { color: var(--accent); }
+#guildWeeklyTiers { min-width: 0; }
+#guildWeeklyTiers .reward-track { margin-block: 0; }
+.anniversary-wrap { min-width: 0; }
+.anniversary-activity + .anniversary-activity { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
+.anniversary-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; font-size: 13px; }
+.anniversary-score { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; color: var(--text-dim); font: 12px var(--mono); }
+.anniversary-score img { width: 23px; height: 23px; object-fit: contain; }
+.anniversary-score b { color: var(--accent); font-size: 14px; }
+.anniversary-quest-rewards { display: inline-flex; gap: 8px; margin-left: 8px; vertical-align: middle; }
+.anniversary-quest-rewards .reward-icon img { width: 17px; height: 17px; }
 @media (max-width: 600px) {
   #guildStoreRow .auto-head, #guildCaptainStoreRow .auto-head, #guildManualStoreRow .auto-head { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px 12px; }
   #guildStoreRow .tinfo, #guildCaptainStoreRow .tinfo, #guildManualStoreRow .tinfo { display: contents; }
@@ -2783,6 +2799,10 @@ button.tool-tile:hover { transform: translateY(-3px); border-color: var(--border
 .encyclopedia-preview:hover, .encyclopedia-preview:focus-visible { border-color: rgba(var(--accent-rgb), .42); background: rgba(var(--accent-rgb), .08); transform: translateY(-2px); box-shadow: 0 8px 20px rgba(0,0,0,.18); outline: none; }
 .encyclopedia-preview-avatar { width: 50px; height: 50px; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; background: var(--elev); box-shadow: 0 3px 12px rgba(0,0,0,.2); }
 .encyclopedia-preview-avatar img { width: 100%; height: 100%; display: block; object-fit: cover; }
+.encyclopedia-collection { width: max-content; margin-bottom: 12px; }
+.encyclopedia-collection button { min-width: 90px; }
+.encyclopedia-grid--bonds .encyclopedia-preview-avatar img { object-fit: contain; }
+.encyclopedia-bond-placeholder { display: grid; place-items: center; width: 100%; height: 100%; color: var(--accent); font-size: 32px; background: linear-gradient(140deg, var(--elev), transparent); }
 .encyclopedia-preview-name { width: 100%; height: 26px; overflow: hidden; color: var(--text); font-size: 11px; line-height: 13px; font-weight: 650; text-align: center; overflow-wrap: anywhere; white-space: normal; }
 .encyclopedia-preview-id { color: var(--text-dim); font: 9px var(--mono); }
 .encyclopedia-empty { min-height: 160px; display: grid; place-items: center; color: var(--text-dim); font-size: 13px; }

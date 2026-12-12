@@ -1,0 +1,215 @@
+/* Approved bond card skin; source SHA256: 0d666d060f0c1e7fa02ce802ee0108cf04c922553422b440d75c219924d73830 */
+.encyclopedia-bond *{box-sizing:border-box}
+.encyclopedia-bond{width:1000px;position:relative;overflow:hidden;font-family:"Microsoft YaHei UI","Microsoft YaHei","PingFang SC",sans-serif}
+.encyclopedia-bond .star{width:1em;height:1em;fill:currentColor;vertical-align:-.12em}
+.encyclopedia-bond .num{font-family:"Bahnschrift","Segoe UI",sans-serif}
+.encyclopedia-bond{--c:#ffc861;--c2:#ff9a3d;padding:50px 56px 30px;color:#eef5f3;
+ background:radial-gradient(820px 460px at 88% -6%,color-mix(in srgb,var(--c) 26%,transparent),transparent 70%),
+ radial-gradient(600px 420px at 0% 100%,color-mix(in srgb,var(--c2) 14%,transparent),transparent 70%),
+ linear-gradient(180deg,color-mix(in srgb,var(--c) 8%,#070a0c),#05070a)}
+.encyclopedia-bond:before{content:"";position:absolute;inset:0;opacity:.07;
+ background:repeating-linear-gradient(0deg,var(--c) 0 1px,transparent 1px 40px),repeating-linear-gradient(90deg,var(--c) 0 1px,transparent 1px 40px)}
+.encyclopedia-bond .frame{position:absolute;inset:14px;border:2px solid color-mix(in srgb,var(--c) 78%,#fff);border-radius:4px;
+ box-shadow:0 0 22px color-mix(in srgb,var(--c) 75%,transparent),inset 0 0 26px color-mix(in srgb,var(--c) 38%,transparent)}
+.encyclopedia-bond .frame:before{content:"";position:absolute;inset:9px;border:1px solid color-mix(in srgb,var(--c) 34%,transparent)}
+.encyclopedia-bond .frame i{position:absolute;width:44px;height:44px;border:4px solid #fff;filter:drop-shadow(0 0 6px var(--c))}
+.encyclopedia-bond .frame i:nth-child(1){left:-3px;top:-3px;border-right:0;border-bottom:0}
+.encyclopedia-bond .frame i:nth-child(2){right:-3px;top:-3px;border-left:0;border-bottom:0}
+.encyclopedia-bond .frame i:nth-child(3){left:-3px;bottom:-3px;border-right:0;border-top:0}
+.encyclopedia-bond .frame i:nth-child(4){right:-3px;bottom:-3px;border-left:0;border-top:0}
+.encyclopedia-bond .notch{position:absolute;left:50%;top:12px;width:300px;height:14px;margin-left:-150px;background:color-mix(in srgb,var(--c) 85%,#fff);
+ clip-path:polygon(0 0,100% 0,calc(100% - 16px) 100%,16px 100%);filter:drop-shadow(0 0 8px var(--c))}
+.encyclopedia-bond .mark{position:absolute;right:44px;top:34px;font-size:128px;font-weight:700;line-height:1;letter-spacing:2px;color:transparent;
+ -webkit-text-stroke:1.5px color-mix(in srgb,var(--c) 30%,transparent)}
+.encyclopedia-bond .head{position:relative;display:flex;align-items:center;gap:34px;margin-top:6px}
+.encyclopedia-bond .ret{position:relative;flex:none;width:184px;height:184px}
+.encyclopedia-bond .ret:before{content:"";position:absolute;inset:0;border-radius:50%;filter:drop-shadow(0 0 6px var(--c));
+ background:conic-gradient(var(--c) 0 78deg,transparent 0 104deg,var(--c) 0 196deg,transparent 0 228deg,var(--c) 0 322deg,transparent 0);
+ -webkit-mask:radial-gradient(closest-side,transparent calc(100% - 6px),#000 calc(100% - 5px))}
+.encyclopedia-bond .ret:after{content:"";position:absolute;inset:11px;border-radius:50%;border:1px dashed color-mix(in srgb,var(--c) 70%,transparent)}
+.encyclopedia-bond .ret img{position:absolute;inset:22px;width:140px;height:140px;border-radius:50%;object-fit:cover;box-shadow:0 0 0 3px #05070a,0 0 0 5px var(--c),0 0 26px var(--c)}
+.encyclopedia-bond .tag{font-size:17px;letter-spacing:6px;color:var(--c)}
+.encyclopedia-bond .name{margin:2px 0 10px;font-size:58px;font-weight:800;letter-spacing:5px;line-height:1.15;text-shadow:0 0 20px var(--c),0 0 3px #fff}
+.encyclopedia-bond .bond-aliases,.encyclopedia-bond .bond-e7{font-size:20px;font-weight:400;line-height:1.45;overflow-wrap:anywhere}
+.encyclopedia-bond .bond-aliases{margin:0 0 4px;color:#eef5f3;letter-spacing:1px}
+.encyclopedia-bond .bond-aliases:last-child{margin-bottom:12px}
+.encyclopedia-bond .bond-e7{margin:0 0 12px;color:#eef5f3}
+.encyclopedia-bond .bond-aliases__label,.encyclopedia-bond .bond-e7__label{color:var(--c)}
+.encyclopedia-bond .meta{display:flex;align-items:center;gap:22px;font-size:26px;font-weight:700}
+.encyclopedia-bond .meta .stars{color:#fff;font-size:30px;letter-spacing:4px;filter:drop-shadow(0 0 6px var(--c))}
+.encyclopedia-bond .meta img{width:40px;height:42px;vertical-align:-10px;margin-right:8px;filter:drop-shadow(0 0 5px var(--c))}
+.encyclopedia-bond .h{position:relative;display:flex;align-items:center;gap:12px;margin:34px 0 14px;font-size:23px;font-weight:700;letter-spacing:2px}
+.encyclopedia-bond .h:before{content:"";width:12px;height:12px;background:var(--c);transform:rotate(45deg);box-shadow:0 0 10px var(--c)}
+.encyclopedia-bond .h:after{content:"";flex:1;height:2px;background:linear-gradient(90deg,color-mix(in srgb,var(--c) 70%,transparent),transparent)}
+.encyclopedia-bond .h small{font-size:16px;font-weight:400;letter-spacing:1px;color:color-mix(in srgb,var(--c) 60%,#9aa)}
+.encyclopedia-bond .stats{position:relative;display:grid;grid-template-columns:1fr 1fr;gap:18px}
+.encyclopedia-bond .stat{display:flex;align-items:baseline;gap:16px;padding:16px 22px;border-left:4px solid var(--c);
+ background:linear-gradient(90deg,color-mix(in srgb,var(--c) 16%,transparent),transparent);clip-path:polygon(0 0,calc(100% - 18px) 0,100% 18px,100% 100%,0 100%)}
+.encyclopedia-bond .stat span{font-size:21px;color:#b8c8c4}
+.encyclopedia-bond .stat b{font-size:38px}
+.encyclopedia-bond .stat em{font-style:normal;font-size:22px;color:var(--c)}
+.encyclopedia-bond .stat b.max{color:var(--c);text-shadow:0 0 12px color-mix(in srgb,var(--c) 60%,transparent)}
+.encyclopedia-bond .box{position:relative;padding:20px 24px;border:1px solid color-mix(in srgb,var(--c) 42%,transparent);background:color-mix(in srgb,var(--c) 6%,transparent);
+ font-size:24px;line-height:1.75}
+.encyclopedia-bond .v{color:var(--c);font-weight:700;text-shadow:0 0 10px color-mix(in srgb,var(--c) 55%,transparent)}
+.encyclopedia-bond .ladder{position:relative;display:grid;grid-template-columns:repeat(11,1fr);gap:5px;margin-top:14px}
+.encyclopedia-bond .step{padding:7px 0 8px;text-align:center;border-top:3px solid color-mix(in srgb,var(--c) calc(28% + var(--k) * 7%),transparent);
+ background:color-mix(in srgb,var(--c) calc(4% + var(--k) * 1.6%),transparent)}
+.encyclopedia-bond .step i{display:block;font-style:normal;font-size:14px;color:#8fa29d}
+.encyclopedia-bond .step b{display:block;font-size:19px;font-family:"Bahnschrift","Segoe UI",sans-serif}
+.encyclopedia-bond .story{position:relative;font-size:21px;line-height:1.8;color:#a9bab6}
+.encyclopedia-bond .foot{position:relative;margin-top:34px;padding-top:16px;display:flex;justify-content:space-between;font-size:17px;color:#b8c8c4;
+ border-top:2px dashed color-mix(in srgb,var(--c) 55%,transparent)}
+.encyclopedia-bond .foot b{color:var(--c)}
+.encyclopedia-bond .shards{position:relative;flex:none;width:230px;height:230px;margin:-4px -4px -34px -12px}
+.encyclopedia-bond .shards.wide{margin-right:34px}
+.encyclopedia-bond .shards svg{position:absolute;inset:0;overflow:visible}
+.encyclopedia-bond .head>div:last-child{position:relative}
+.encyclopedia-bond .shards.burst{margin:-4px -2px -19px -10px}
+.encyclopedia-bond{margin:0 auto 30px}
+.encyclopedia-bond .character-skill__status-highlight{
+  font-weight: 800;
+}
+.encyclopedia-bond .character-skill__status-highlight--buff,.encyclopedia-bond .character-status--buff{
+  --status-color: rgb(79 211 164);
+  --status-white-40: var(--buff-white-40);
+  --status-white-55: var(--buff-white-55);
+  --status-white-62: var(--buff-white-62);
+  --status-transparent-8: var(--buff-transparent-8);
+  --status-transparent-10: var(--buff-transparent-10);
+  --status-transparent-18: var(--buff-transparent-18);
+  --status-transparent-32: var(--buff-transparent-32);
+  --status-transparent-38: var(--buff-transparent-38);
+  --status-transparent-60: var(--buff-transparent-60);
+}
+.encyclopedia-bond .character-skill__status-highlight--debuff,.encyclopedia-bond .character-status--debuff{
+  --status-color: rgb(244 104 115);
+  --status-white-40: var(--debuff-white-40);
+  --status-white-55: var(--debuff-white-55);
+  --status-white-62: var(--debuff-white-62);
+  --status-transparent-8: var(--debuff-transparent-8);
+  --status-transparent-10: var(--debuff-transparent-10);
+  --status-transparent-18: var(--debuff-transparent-18);
+  --status-transparent-32: var(--debuff-transparent-32);
+  --status-transparent-38: var(--debuff-transparent-38);
+  --status-transparent-60: var(--debuff-transparent-60);
+}
+.encyclopedia-bond .character-skill__status-highlight--neutral,.encyclopedia-bond .character-status--neutral{
+  --status-color: rgb(190 146 76);
+  --status-white-40: var(--neutral-white-40);
+  --status-white-55: var(--neutral-white-55);
+  --status-white-62: var(--neutral-white-62);
+  --status-transparent-8: var(--neutral-transparent-8);
+  --status-transparent-10: var(--neutral-transparent-10);
+  --status-transparent-18: var(--neutral-transparent-18);
+  --status-transparent-32: var(--neutral-transparent-32);
+  --status-transparent-38: var(--neutral-transparent-38);
+  --status-transparent-60: var(--neutral-transparent-60);
+}
+.encyclopedia-bond .character-skill__status-highlight--buff{
+  color: var(--status-white-55);
+}
+.encyclopedia-bond .character-skill__status-highlight--debuff{
+  color: var(--status-white-55);
+}
+.encyclopedia-bond .character-skill__status-highlight--neutral{
+  color: var(--status-white-62);
+  text-shadow: 0 0 5px var(--status-transparent-32);
+}
+.encyclopedia-bond .character-skill__statuses{
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+}
+.encyclopedia-bond .character-status{
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 8px 6px 6px;
+  border: 1px solid var(--status-transparent-60);
+  border-left: 3px solid var(--status-color);
+  border-radius: 8px;
+  background: linear-gradient(105deg, var(--status-transparent-18), rgb(8 15 20 / 58%));
+  box-shadow: inset 0 0 16px var(--status-transparent-8), 0 0 10px var(--status-transparent-10);
+}
+.encyclopedia-bond .character-status__icon{
+  display: block;
+  width: 38px;
+  height: 38px;
+  object-fit: contain;
+  filter: drop-shadow(0 0 5px var(--status-transparent-38));
+}
+.encyclopedia-bond .character-status__icon--empty{
+  visibility: hidden;
+}
+.encyclopedia-bond .character-status__body{
+  min-width: 0;
+}
+.encyclopedia-bond .character-status__name{
+  margin: 0;
+  color: var(--status-white-40);
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1.2;
+}
+.encyclopedia-bond .character-status__description{
+  margin: 2px 0 0;
+  color: rgb(218 227 229);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+.encyclopedia-bond{--buff-rgb:79, 211, 164;--buff-white-55:rgb(168.93291, 231.683055, 204.324105);--buff-white-62:rgb(157.0392, 228.560835, 197.984805);--buff-transparent-32:rgba(79.000275, 211.000005, 163.999935, 0.32);--buff-transparent-60:rgba(79.00002, 211.000005, 163.999935, 0.6);--buff-transparent-18:rgba(79.000275, 211.000005, 163.999935, 0.18);--buff-transparent-8:rgba(79.000275, 211.000005, 163.999935, 0.08);--buff-transparent-10:rgba(79.000275, 211.000005, 163.999935, 0.1);--buff-transparent-38:rgba(79.000275, 211.000005, 163.999935, 0.38);--buff-white-40:rgb(193.40271, 238.25721, 217.993125);--debuff-rgb:244, 104, 115;--debuff-white-55:rgb(255, 174.949125, 176.500035);--debuff-white-62:rgb(254.291355, 164.4954, 166.78479);--debuff-transparent-32:rgba(244.000065, 103.999965, 114.9999, 0.32);--debuff-transparent-60:rgba(244.000065, 103.999965, 114.9999, 0.6);--debuff-transparent-18:rgba(244.000065, 103.999965, 114.9999, 0.18);--debuff-transparent-8:rgba(244.000065, 103.999965, 114.9999, 0.08);--debuff-transparent-10:rgba(244.000065, 103.999965, 114.9999, 0.1);--debuff-transparent-38:rgba(244.000065, 103.999965, 114.9999, 0.38);--debuff-white-40:rgb(255, 197.04105, 197.525805);--neutral-rgb:190, 146, 76;--neutral-white-55:rgb(219.633285, 194.67414, 158.0949);--neutral-white-62:rgb(215.072355, 187.0731, 145.804155);--neutral-transparent-32:rgba(189.99999, 145.999995, 75.999945, 0.32);--neutral-transparent-60:rgba(189.99999, 145.999995, 75.999945, 0.6);--neutral-transparent-18:rgba(189.99999, 145.999995, 75.999945, 0.18);--neutral-transparent-8:rgba(189.99999, 145.999995, 75.999945, 0.08);--neutral-transparent-10:rgba(189.99999, 145.999995, 75.999945, 0.1);--neutral-transparent-38:rgba(189.99999, 145.999995, 75.999945, 0.38);--neutral-white-40:rgb(229.35567, 211.01556, 184.36296)}
+.encyclopedia-bond .status-highlight--buff{color:rgb(168.93291, 231.683055, 204.324105);}
+.encyclopedia-bond .status-highlight--debuff{color:rgb(255, 174.949125, 176.500035);}
+.encyclopedia-bond .status-highlight--neutral{color:rgb(215.072355, 187.0731, 145.804155);}
+.encyclopedia-bond{margin:0}
+.encyclopedia-bond .mark{font-size:100px}
+.encyclopedia-bond .h small{font-size:20px}
+.encyclopedia-bond .stat{align-items:center;gap:12px;padding:16px 18px}
+.encyclopedia-bond .stat span{font-size:24px;line-height:1.75;font-weight:700;color:#eef5f3;margin-right:24px}
+.encyclopedia-bond .story{font-size:24px;line-height:1.75;color:#eef5f3}
+.encyclopedia-bond .stat b{display:flex;align-items:center;height:42px;line-height:1;transform:translateY(3px)}
+.encyclopedia-bond .stat em{display:flex;align-items:center;justify-content:center;width:16px;height:42px;line-height:1;font-size:0;flex:none}
+.encyclopedia-bond .stat em:before{content:"";width:7px;height:9px;background:var(--c);clip-path:polygon(0 0,100% 50%,0 100%)}
+.encyclopedia-bond .stat img{width:34px;height:34px;object-fit:contain;flex:none;filter:drop-shadow(0 0 4px color-mix(in srgb,var(--c) 35%,transparent))}
+.encyclopedia-bond .status-highlight{font-weight:800}
+.encyclopedia-bond .character-skill__statuses{position:relative;margin-top:12px}
+.encyclopedia-bond .character-status{grid-template-columns:48px minmax(0,1fr);gap:12px;padding:10px 14px 10px 10px}
+.encyclopedia-bond .character-status__icon{width:48px;height:48px}
+.encyclopedia-bond .character-status__name{font-size:20px}
+.encyclopedia-bond .character-status__description{font-size:18px;line-height:1.5}
+.encyclopedia-bond .credits{position:relative;display:flow-root;color:#eef5f3}
+.encyclopedia-bond .credits-heading{display:flex;align-items:center;gap:14px;margin:34px 0 14px;font-size:23px;font-weight:700;letter-spacing:2px}
+.encyclopedia-bond .credits-heading__line{flex:1;height:2px;background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--c) 70%,transparent))}
+.encyclopedia-bond .credits-heading__line:last-child{transform:scaleX(-1)}
+.encyclopedia-bond .credits-heading__diamond{flex:none;width:8px;height:8px;background:var(--c);transform:rotate(45deg);box-shadow:0 0 8px var(--c)}
+.encyclopedia-bond .credits-grid{display:grid;grid-template-columns:minmax(0,1fr) 250px;gap:2px 28px;align-items:start;font-size:18px;line-height:1.45}
+.encyclopedia-bond .credit-field{display:flex;align-items:baseline;gap:4px;min-width:0}
+.encyclopedia-bond .credit-label{flex:none;font-weight:700;white-space:nowrap;color:var(--c)}
+.encyclopedia-bond .credit-value{min-width:0;white-space:nowrap}
+.encyclopedia-bond .community-value{white-space:nowrap;font-family:"Segoe UI","Microsoft YaHei UI",sans-serif}
+.encyclopedia-bond .community-value a{color:inherit;text-decoration:none}
+.encyclopedia-bond .community-value a:hover{text-decoration:underline;text-underline-offset:4px}
+.encyclopedia-bond .character-skill__scaling{position:relative;margin-top:18px;padding:16px 24px;border-left:3px solid var(--c);background:color-mix(in srgb,var(--c) 4%,transparent);font-size:22px;line-height:1.5}
+.encyclopedia-bond .character-skill__scaling h3{margin:0 0 8px;color:var(--c);font-size:23px}
+.encyclopedia-bond .scaling-group{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:start;margin-top:5px;line-height:1.5}
+.encyclopedia-bond .scaling-label{white-space:nowrap;margin:0;font:inherit;font-weight:600;color:var(--c)}
+.encyclopedia-bond .scaling-value{min-width:0;color:#eef5f3;font-weight:500;overflow-wrap:anywhere}
+.encyclopedia-bond .scaling-group--branching,.encyclopedia-bond .scaling-group--property-rate{display:block}
+.encyclopedia-bond .scaling-group--branching>.scaling-label,.encyclopedia-bond .scaling-group--property-rate>.scaling-label{display:block;margin-bottom:2px}
+.encyclopedia-bond .scaling-property-label{display:inline;margin:0;color:var(--c);font:inherit;font-weight:600}
+.encyclopedia-bond .scaling-addition{position:relative;display:block}
+.encyclopedia-bond .scaling-operator{position:absolute;right:100%;white-space:pre}
+.encyclopedia-bond .scaling-condition{font:inherit;color:inherit}
+.encyclopedia-bond .scaling-condition-header{color:var(--c);font-weight:600}
+.encyclopedia-bond .scaling-module{margin-top:8px}
+
+.encyclopedia-bond{margin:0;box-sizing:border-box;text-align:left;line-height:normal;isolation:isolate}
+.encyclopedia-bond *{box-sizing:border-box}
+.encyclopedia-bond .head>div:last-child{min-width:0;flex:1}
+.encyclopedia-bond .name{white-space:nowrap}
+.encyclopedia-bond .box,.encyclopedia-bond .story,.encyclopedia-bond .character-status__description{white-space:pre-line}
+.encyclopedia-bond .source-gap{font-style:italic;opacity:.7}

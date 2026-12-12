@@ -171,15 +171,15 @@ function applyGuildSnapshot(account, value) {
     const taskHTML = content + note || '<div class="guild-weekly-note">暂无本周任务资料</div>';
     if ($('guildWeeklyTasks').innerHTML !== taskHTML) $('guildWeeklyTasks').innerHTML = taskHTML;
     $('guildWeeklyScore').textContent = Number.isFinite(weekly.score) ? weekly.score.toLocaleString() : '—';
-    const tierHTML = tiers.map(row => {
-      const state = labels[row.state] ? row.state : 'unknown';
-      const rewards = (row.rewards || []).map(reward => `<span class="guild-weekly-reward" title="${filterEscape(reward.name)} ×${reward.count}"><img src="/assets/items/${encodeURIComponent(reward.item)}.png" alt="${filterEscape(reward.name)}"><span>×${reward.count}</span></span>`).join('');
-      return `<div class="guild-weekly-tier ${state}" aria-label="${row.target} 积分，${labels[state]}">
-        <span class="guild-weekly-tier-target">${Number(row.target).toLocaleString()}</span>${rewards}
-        <span class="guild-weekly-tier-state">${state === 'claimed' ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>' : ''}${state === 'progress' ? '未达成' : labels[state]}</span>
-      </div>`;
-    }).join('');
-    if ($('guildWeeklyTiers').innerHTML !== tierHTML) $('guildWeeklyTiers').innerHTML = tierHTML;
+    const holder = $('guildWeeklyTiers');
+    const track = holder.querySelector('.reward-track');
+    const previous = states.get(holder.dataset.account);
+    if (track?.getClientRects().length && previous) previous.weeklyScrollLeft = track.scrollLeft;
+    const tierHTML = rewardTrackHTML(tiers, weekly.score, { label: '全团积分', key: 'guild-weekly' });
+    if (holder.innerHTML !== tierHTML) holder.innerHTML = tierHTML;
+    holder.dataset.account = activeAccount;
+    const current = holder.querySelector('.reward-track');
+    if (current) current.scrollLeft = st.weeklyScrollLeft || 0;
   }
   function paint() {
     const account = activeAccount;

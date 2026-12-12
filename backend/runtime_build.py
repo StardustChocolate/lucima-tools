@@ -14,8 +14,9 @@ from .gacha import build_catalog as build_gacha_catalog
 from .resource_recovery import build_intervals
 from .activity_store import build_catalog as build_activity_stores
 from .activity_rewards import build_catalog as build_activity_rewards
+from .anniversary import build_catalog as build_anniversary_catalog
 
-BUILD_VERSION = 6
+BUILD_VERSION = 8
 
 SLOTS = {"Weapon": "weapon", "Head": "helmet", "Body": "armor", "Necklace": "necklace", "Ring": "ring", "Shoes": "boots"}
 SKILL_FIELDS = ("ID", "TargetTypeFun", "SkillType", "TargetType", "TargetCamp", "NoSelf",
@@ -135,11 +136,15 @@ def compile_data(source: Path, version: str, previous):
         table(source, 'Quest'), loc)
     config['gacha'] = build_gacha_catalog(
         commodities, table(source, 'Activity'), table(source, 'Drop', ('DropID',)),
-        names, ranks, loc, 'catalog_' + version)
+        names, ranks, loc, 'catalog_' + version,
+        server_statuses=table(source, 'ServerStatus', ('ID', 'Type', 'Value', 'ConditionValue')))
     config['activityStores'] = build_activity_stores(
         table(source, 'Store'), commodities, table(source, 'Activity'), names, loc, 'catalog_' + version)
     config['activityRewards'] = build_activity_rewards(
         table(source, 'Quest'), table(source, 'QuestGroup'), table(source, 'Activity'), loc, 'catalog_' + version)
+    config['anniversary'] = build_anniversary_catalog(
+        table(source, 'Quest'), table(source, 'Activity'), table(source, 'Drop', ('DropID',)),
+        names, loc, 'catalog_' + version)
     if int(config["tables"]["PublicVariable"].get("GuildWarLessLV", {}).get("VALUE", 0)) <= 0:
         raise ValueError("佣兵团公共参数无效")
     result = {"assets/abyss_battle_static.json": battle, "assets/ark2_skill_static.json": static,

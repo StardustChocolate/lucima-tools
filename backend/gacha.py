@@ -17,7 +17,19 @@ from .game_data import activity_open
 from .logutil import log
 
 
-def build_catalog(commodities, activities, drops, names, ranks, loc, catalog=""):
+def build_free_bonuses(statuses):
+    bonuses = {}
+    for row in statuses:
+        if row.get('Type') != 'SummonTimes':
+            continue
+        value = row.get('Value', '')
+        if not re.fullmatch(r'[0-9]+', value) or not row.get('ConditionValue'):
+            raise ValueError(f'免费招募加成 {row["ID"]} 配置无效')
+        bonuses[row['ID']] = {'pool': row['ConditionValue'], 'count': int(value)}
+    return bonuses
+
+
+def build_catalog(commodities, activities, drops, names, ranks, loc, catalog="", *, server_statuses=()):
     activities = {row['ID']: row for row in activities}
     drops_by_id = {}
     for row in drops:
@@ -61,7 +73,7 @@ def build_catalog(commodities, activities, drops, names, ranks, loc, catalog="")
                            'image': f'/assets/gacha/artifacts/{artifact}.webp'}] if artifact else [],
         }
     used = {aid for pool in pools.values() for aid in pool['activities']}
-    return {'schema': 1, 'catalog': catalog, 'pools': pools,
+    return {'schema': 1, 'catalog': catalog, 'pools': pools, 'freeBonuses': build_free_bonuses(server_statuses),
             'activities': {aid: {'IsUnlimitTime': activities.get(aid, {}).get('IsUnlimitTime', '')}
                            for aid in used}}
 
@@ -96,6 +108,36 @@ def record(state, pool_id):
                  if row.get('Store') == 'Summon' and row.get('StaticID') == pool_id), None)
 
 
+def free_quota(state, pool, *, now_ms=None):
+    """Match CommodityRecord.GetAllFreeBuyCount using live server-status bonuses."""
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    total = pool['freeCount']
+    saved = record(state, pool['id']) or {}
+    used = saved.get('FreeBuyCount', 0)
+    if any(type(value) is not int or value < 0 for value in (total, used)):
+        raise GameError('免费招募次数无效，请重新登录同步')
+    bonuses = catalog().get('freeBonuses')
+    if not isinstance(bonuses, dict):
+        raise GameError('免费招募加成资料尚未更新，请等待游戏数据更新')
+    statuses = (state.get('StatusContainer') or {}).get('List') or []
+    if not isinstance(statuses, list):
+        raise GameError('免费招募加成状态无效，请重新登录同步')
+    for status in statuses:
+        if not isinstance(status, dict):
+            raise GameError('免费招募加成状态无效，请重新登录同步')
+        bonus = bonuses.get(status.get('StaticID'))
+        if not bonus or bonus['pool'] != pool['id']:
+            continue
+        end = status.get('EndTime')
+        end = end.get('$date') if isinstance(end, dict) else end
+        if type(end) is not int or end < 0:
+            raise GameError('免费招募加成到期时间未确认，请重新登录同步')
+        # Do not start a request with a bonus about to expire in transit.
+        if end > now_ms + game_clock.TASK_BOUNDARY_GRACE_MS:
+            total += bonus['count']
+    return {'total': total, 'used': used, 'remaining': max(0, total - used)}
+
+
 def pool_open(pool, state, now=None):
     return all(activity_open(aid, state, now=time.time() if now is None else now,
                              tables={'Activity': catalog().get('activities', {})})
@@ -112,7 +154,11 @@ def options(state, *, now=None):
         row = deepcopy(definition)
         saved = record(state, row['id']) or {}
         row['prices'] = [{**price, 'balance': balance(state, price['item'])} for price in contract_prices(row)]
-        row['freeRemaining'] = max(0, row['freeCount'] - int(saved.get('FreeBuyCount') or 0))
+        try:
+            quota = free_quota(state, row, now_ms=None if now is None else int(now * 1000))
+            row.update(freeCount=quota['total'], freeRemaining=quota['remaining'])
+        except GameError as error:
+            row.update(freeRemaining=0, freeError=str(error))
         row['guaranteedCount'] = int(saved.get('GuaranteedCount') or 0)
         row['order'] = min((int(settings.get(aid, {}).get('Order') or 0) for aid in row['activities']), default=999)
         result.append(row)
@@ -173,14 +219,15 @@ def results(response):
 
 
 def settle(response, pool, currency, previous, free):
+    if free:
+        return settle_free(response, pool, previous, 1)[0], 0
     if not isinstance(response, dict):
         raise Unconfirmed('未收到有效的抽卡响应')
     found = results(response)
     saved = response.get('CommodityRecord') or {}
     if len(found) != 1 or not isinstance(saved, dict) or saved.get('StaticID') != pool['id'] or saved.get('Store') != 'Summon':
         raise Unconfirmed('抽卡结果或卡池记录不完整')
-    key = 'FreeBuyCount' if free else 'BuyCount'
-    if saved.get(key) != int(previous.get(key) or 0) + 1:
+    if saved.get('BuyCount') != int(previous.get('BuyCount') or 0) + 1:
         raise Unconfirmed('抽卡计数未能确认')
     costs = response.get('CostItems') or []
     if not isinstance(costs, list):
@@ -193,14 +240,42 @@ def settle(response, pool, currency, previous, free):
         sid = item.get('StaticID')
         spent[sid] = spent.get(sid, 0) + item['Count']
     price = next(price['count'] for price in pool['prices'] if price['item'] == currency)
-    if spent != ({} if free else {currency: price}):
+    if spent != {currency: price}:
         raise Unconfirmed('实际抽卡消耗与所选契约不一致')
-    if not free:
-        now_item = next((entry.get('NowItem') for entry in costs
-                         if (entry.get('NowItem') or {}).get('StaticID') == currency), None)
-        if not now_item or not isinstance(now_item.get('Count'), int) or now_item['Count'] < 0:
-            raise Unconfirmed('抽后契约余额未能确认')
-    return found[0], 0 if free else price
+    now_item = next((entry.get('NowItem') for entry in costs
+                     if (entry.get('NowItem') or {}).get('StaticID') == currency), None)
+    if not now_item or not isinstance(now_item.get('Count'), int) or now_item['Count'] < 0:
+        raise Unconfirmed('抽后契约余额未能确认')
+    return found[0], price
+
+
+def settle_free(response, pool, previous, count):
+    """Confirm the entire free batch before allowing another request."""
+    if not isinstance(response, dict):
+        raise Unconfirmed('未收到有效的免费招募响应')
+    costs = response.get('CostItems')
+    if costs is not None and (not isinstance(costs, list) or costs):
+        raise Unconfirmed('本次并非免费或消耗未确认，已暂停免费招募')
+    saved = response.get('CommodityRecord')
+    if (not isinstance(saved, dict) or saved.get('StaticID') != pool['id']
+            or saved.get('Store') != 'Summon'):
+        raise Unconfirmed('免费招募卡池记录不完整')
+    def identity(row):
+        value = row.get('_id')
+        return value.get('$oid') if isinstance(value, dict) else value
+    saved_id, previous_id = identity(saved), identity(previous)
+    if not isinstance(saved_id, str) or not saved_id or previous_id and saved_id != previous_id:
+        raise Unconfirmed('免费招募卡池记录标识未能确认')
+    used = saved.get('FreeBuyCount')
+    if type(used) is not int or used != previous['FreeBuyCount'] + count:
+        raise Unconfirmed('免费招募计数未能确认')
+    try:
+        found = results(response)
+    except (TypeError, ValueError, KeyError) as error:
+        raise Unconfirmed('免费招募掉落格式无效') from error
+    if len(found) != count:
+        raise Unconfirmed('免费招募掉落数量未能确认')
+    return found
 
 
 class JobManager:
@@ -333,7 +408,7 @@ class JobManager:
                             raise GameError('卡池资料已变化，抽卡已停止，请重新确认设置')
                         state = acc.client.account_state or {}
                         saved = deepcopy(record(state, pool['id']) or _synth_record(pool['id'], 'Summon'))
-                        free = int(saved.get('FreeBuyCount') or 0) < pool['freeCount']
+                        free = free_quota(state, pool, now_ms=game_clock.now_ms(acc.client))['remaining'] > 0
                         price = contract_prices(pool)[0] if free else next(
                             (p for p in contract_prices(pool, params['preferExclusive'])
                              if balance(state, p['item']) >= p['count']), None)
@@ -358,7 +433,8 @@ class JobManager:
                             job['revision'] += 1
                             job['spent'] += spent
                             job['guaranteedCount'] = int(response['CommodityRecord'].get('GuaranteedCount') or 0)
-                            job['freeRemaining'] = max(0, pool['freeCount'] - int(response['CommodityRecord'].get('FreeBuyCount') or 0))
+                            job['freeRemaining'] = free_quota(
+                                state, pool, now_ms=game_clock.now_ms(acc.client))['remaining']
                             result.update(number=job['completed'], cost=spent, currency='' if free else currency)
                             job['results'].append(result)
                             del job['results'][:-100]

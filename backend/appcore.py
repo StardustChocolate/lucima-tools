@@ -763,6 +763,17 @@ def voting_options(account: str) -> dict:
                       now_ms=game_clock.now_ms(acc.client), candidates=True)
 
 
+def anniversary_options(account: str) -> dict:
+    """Read anniversary progress from the login and incremental quest cache."""
+    from .anniversary import status
+    acc = _require(account, allow_disconnected=True)
+    with resources.pin():
+        data = status(acc.client.account_state, runtime=acc.task_runtime.get('anniversary'),
+                      now_ms=game_clock.now_ms(acc.client))
+        data['localNowMs'] = int(time.time() * 1000)
+        return data
+
+
 def activity_store_options(account: str) -> dict:
     """Read event-shop shelves from cached account and official game data."""
     from .activity_store import status

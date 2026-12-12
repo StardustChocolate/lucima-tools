@@ -20,7 +20,7 @@ from . import appcore
 from . import config
 from . import redeem_codes
 from .encyclopedia_resources import resource_config as encyclopedia_resource_config
-from .encyclopedia import EncyclopediaError, service as encyclopedia_service
+from .encyclopedia import EncyclopediaError, service as encyclopedia_service, bond_service as bond_encyclopedia_service
 from .updater import UpdateError, service as update_service
 from .resource_update import service as resource_service
 from . import runtime_data as resources
@@ -60,6 +60,8 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
     if method == "POST":
         if path == "/api/encyclopedia/check":
             return encyclopedia_service.check(force=body.get("force") is True)
+        if path == "/api/encyclopedia/bonds/check":
+            return bond_encyclopedia_service.check(force=body.get("force") is True)
         if path == "/api/resources/check":
             return resource_service.request_check()
         if path == "/api/login":
@@ -236,6 +238,8 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return appcore.arena_options(query.get("account"))
         if path == '/api/voting/options':
             return appcore.voting_options(query.get('account'))
+        if path == '/api/anniversary/options':
+            return appcore.anniversary_options(query.get('account'))
         if path == '/api/activity-store/options':
             return appcore.activity_store_options(query.get('account'))
         if path == '/api/gacha/options':
@@ -265,6 +269,10 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return encyclopedia_resource_config()
         if path == "/api/encyclopedia/catalog":
             return encyclopedia_service.catalog()
+        if path == "/api/encyclopedia/bonds/catalog":
+            return bond_encyclopedia_service.catalog()
+        if path == "/api/encyclopedia/bonds/detail":
+            return bond_encyclopedia_service.detail(query.get("version"), query.get("id"))
         if path == "/api/encyclopedia/detail":
             return encyclopedia_service.detail(query.get("version"), query.get("id"))
         if path == "/api/logs":
@@ -345,6 +353,13 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self, method: str):
         parsed = urlparse(self.path)
         path = parsed.path
+        if method == "GET" and path.startswith("/api/encyclopedia/bonds/objects/"):
+            try:
+                data, ctype = bond_encyclopedia_service.object(path.removeprefix("/api/encyclopedia/bonds/objects/"))
+                self._send_bytes(data, ctype, immutable=True)
+            except EncyclopediaError as error:
+                self._send_json({"detail": str(error)}, 503)
+            return
         if method == "GET" and path.startswith("/api/encyclopedia/objects/"):
             try:
                 data, ctype = encyclopedia_service.object(path.removeprefix("/api/encyclopedia/objects/"))

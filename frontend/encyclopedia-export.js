@@ -32,9 +32,9 @@
     return libraryPromise;
   }
 
-  function cardStyles() {
+  function cardStyles(bond = false) {
     const sheet = [...document.styleSheets].find((item) => item.href
-      && new URL(item.href).pathname.endsWith("/encyclopedia-card.css"));
+      && new URL(item.href).pathname.endsWith(bond ? "/encyclopedia-bond.css" : "/encyclopedia-card.css"));
     if (!sheet) throw new Error("图鉴样式尚未加载");
     return [...sheet.cssRules].map((rule) => rule.cssText).join("\n");
   }
@@ -112,9 +112,10 @@
     }
   }
 
-  async function render({ entry, data, translations = {}, config = {}, version = config.version, fetchResource }) {
+  async function render({ entry, data, translations = {}, config = {}, version = config.version, fetchResource, collection = "characters" }) {
     const library = await loadLibrary();
-    const css = cardStyles();
+    const bond = collection === "bonds";
+    const css = cardStyles(bond);
     const host = document.createElement("div");
     host.setAttribute("aria-hidden", "true");
     host.inert = true;
@@ -124,7 +125,7 @@
     let media = null;
     let canvas = null;
     try {
-      renderer = window.LucimaEncyclopediaCard.mount({ host, data, translations, staticMode: true, version });
+      renderer = (bond ? window.LucimaBondCard : window.LucimaEncyclopediaCard).mount({ host, data, translations, staticMode: true, version, fetchResource });
       // Reuse the app's persistent resource cache. A missing or timed-out
       // portrait/icon remains empty, just as it does in the on-screen card.
       const boundedFetch = async (url) => {
@@ -138,7 +139,7 @@
           ]);
         } finally { clearTimeout(timer); }
       };
-      media = window.LucimaEncyclopediaMedia.mount({
+      media = bond ? { ready: renderer.ready, dispose() {} } : window.LucimaEncyclopediaMedia.mount({
         renderer, entry, data, config, fetchResource: boundedFetch,
       });
       await Promise.all([media.ready, document.fonts?.ready]);
@@ -158,7 +159,7 @@
         if (node.namespaceURI === XHTML) node.style.fontSize = getComputedStyle(node).fontSize;
       }
       const width = card.offsetWidth;
-      const height = card.offsetHeight;
+      const height = bond ? Math.ceil(card.getBoundingClientRect().height) : card.offsetHeight;
       // Use the natural card size while bounding canvas allocation on mobile.
       const ratio = Math.min(1, 16384 / width, 16384 / height, Math.sqrt(16000000 / (width * height)));
       const uri = await library.toSvg(card, {

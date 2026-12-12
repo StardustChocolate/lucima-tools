@@ -1217,7 +1217,7 @@ const TASK_ICON_IMG = {
   send_meal: "3", reactor: "2", sf_potion: "103", sf_starforce: "106",
   sf_tesseract: "34", dispatch: "26", shop_free: "1",
   shop_diamond: "2", abyss_sweep: "25", free_summon: "5", store_buy: "26",
-  arena_npc: "4", star_source_shop: "109", activity_vote: "T03",
+  arena_npc: "4", star_source_shop: "109", activity_vote: "T03", anniversary: "Carnival03",
 };
 const TASK_ICON_UI = {
   month_signin: "UI05_Icon_Monthly.png",
@@ -1452,6 +1452,7 @@ function renderNextClaims() {
     if (el.querySelector(".arena-row")) renderArenaList(el.dataset.id);
     if (el.dataset.id === 'activity_vote') renderVotingProgress(el.dataset.id);
     if (el.dataset.id === 'activity_store') renderActivityStoreProgress(el.dataset.id);
+    if (el.dataset.id === 'anniversary') renderAnniversaryProgress(el.dataset.id);
   });
 }
 
@@ -1586,21 +1587,22 @@ function renderAutoPanel(toggle) {
       // 带展开页的开关：外层必须是 div 而不是 label
       // ——<button>（"选项 ▸"）不能放在 <label> 里，点它会连带触发开关。
       // 开关本体单独包一层 <label> 保持点击区。
-      if (["arena", "achievement", "redeem_code", "voting", "activity_store"].includes(t.ui)) {
+      if (["arena", "achievement", "redeem_code", "voting", "activity_store", "anniversary"].includes(t.ui)) {
         const achievement = t.ui === "achievement";
         const redeemCode = t.ui === "redeem_code";
         const voting = t.ui === 'voting';
         const activityStore = t.ui === 'activity_store';
+        const anniversary = t.ui === 'anniversary';
         return `<div class="auto-item has-body ${on ? "on" : ""}" data-id="${t.id}" id="auto-${t.id}">
           <div class="auto-head">
             ${inner}
-            <button type="button" class="mini ${activityStore ? 'activity-store-toggle' : voting ? 'voting-toggle' : achievement ? "achievement-toggle" : (redeemCode ? "redeem-code-toggle" : "arena-toggle")}">选项 ▸</button>
+            <button type="button" class="mini ${anniversary ? 'anniversary-toggle' : activityStore ? 'activity-store-toggle' : voting ? 'voting-toggle' : achievement ? "achievement-toggle" : (redeemCode ? "redeem-code-toggle" : "arena-toggle")}">选项 ▸</button>
             <label class="switch-wrap">
               <input type="checkbox" class="switch-in" ${on ? "checked" : ""}>
               <div class="switch"></div>
             </label>
           </div>
-          <div class="auto-body hidden">${activityStore ? renderActivityStoreOptions() : voting ? renderVotingOptions() : achievement ? renderAchievementOptions() : (redeemCode ? renderRedeemCodeOptions() : renderArenaBody(t))}</div>
+          <div class="auto-body hidden">${anniversary ? renderAnniversaryOptions() : activityStore ? renderActivityStoreOptions() : voting ? renderVotingOptions() : achievement ? renderAchievementOptions() : (redeemCode ? renderRedeemCodeOptions() : renderArenaBody(t))}</div>
         </div>`;
       }
       if (t.wantsBuyTargets) {
@@ -1640,6 +1642,7 @@ function renderAutoPanel(toggle) {
   toggle.forEach((t) => { if (t.ui === "redeem_code") bindRedeemCodeOptions(t.id); });
   toggle.forEach((t) => { if (t.ui === 'voting') bindVotingOptions(t.id); });
   toggle.forEach((t) => { if (t.ui === 'activity_store') bindActivityStoreOptions(t.id); });
+  toggle.forEach((t) => { if (t.ui === 'anniversary') bindAnniversaryOptions(t.id); });
   toggle.forEach((t) => { if (t.wantsBuyTargets) bindShopFreeOptions(t.id); });
   renderNextClaims();
 }
@@ -2087,7 +2090,7 @@ function toggleParams(ids) {
 async function runToggleTasks(ids, prefix = "自动·", quiet = false) {
   if (!ids || !ids.length) return;
   // 竞技场和兑换码由后端逐项写日志，运行期间持续拉取已完成的结果。
-  const streamsResults = ids.includes("arena_npc") || ids.includes("redeem_code") || ids.includes('activity_vote') || ids.includes('activity_store');
+  const streamsResults = ids.includes("arena_npc") || ids.includes("redeem_code") || ids.includes('activity_vote') || ids.includes('activity_store') || ids.includes('anniversary');
   const liveLogTimer = streamsResults ? setInterval(pollAutoLogs, 700) : null;
   try {
     const { results } = await api("/api/tasks/auto", { taskIds: ids, params: toggleParams(ids) });
@@ -4288,7 +4291,7 @@ function abyssEnsurePicker() {
     if (event.target.closest("[data-abyss-filter-retry]")) return void loadAbyssPickerFilters(context);
     const status = event.target.closest("[data-abyss-status-filter]");
     if (status && !status.disabled) {
-      openCharacterStatusFilter({ trigger: status, statuses: context.filters.statuses, onApply: (statuses) => {
+      openCharacterStatusFilter({ trigger: status, ui: context.ui, statuses: context.filters.statuses, onApply: (statuses) => {
         if (abyssPickerState !== context || context.account !== activeAccount) return;
         context.filters.statuses = statuses;
         renderAbyssPicker();
@@ -4377,7 +4380,8 @@ function abyssEnsurePicker() {
 function openAbyssPicker(id, wave, index) {
   const modal = abyssEnsurePicker();
   if (!abyssPickerFilters.has(activeAccount)) abyssPickerFilters.set(activeAccount, { element: "ALL", job: "ALL", statuses: [] });
-  const context = abyssPickerState = { id, wave, index, originWave: wave, originIndex: index, account: activeAccount, filters: abyssPickerFilters.get(activeAccount), returnFocus: document.activeElement, loading: !ENCYCLOPEDIA_STATE.index, metadata: new Map((ENCYCLOPEDIA_STATE.index || []).map((entry) => [entry.id, entry])) };
+  const catalog = encyclopediaCharacterState();
+  const context = abyssPickerState = { id, wave, index, originWave: wave, originIndex: index, account: activeAccount, filters: abyssPickerFilters.get(activeAccount), returnFocus: document.activeElement, ui: catalog.ui || {}, loading: !catalog.index, metadata: new Map((catalog.index || []).map((entry) => [entry.id, entry])) };
   renderAbyssPicker();
   modal.classList.remove("hidden");
   document.body.classList.add("abyss-picker-open");
@@ -4401,7 +4405,8 @@ async function loadAbyssPickerFilters(context) {
   context.error = false;
   renderAbyssPicker();
   try {
-    const index = await loadEncyclopediaIndex({ resources: false });
+    const index = await loadEncyclopediaIndex({ collection: "characters" });
+    context.ui = encyclopediaCharacterState().ui || {};
     context.metadata = new Map(index.map((entry) => [entry.id, entry]));
   } catch (error) {
     context.error = true;
@@ -4427,11 +4432,11 @@ function renderAbyssPicker() {
     host.innerHTML = options.map((option) => encyclopediaFilterButtonHTML(option, type, filters[type] === option.id, "abyss")).join("");
     host.querySelectorAll("button").forEach((button) => { button.disabled = context.loading || context.error; });
   }
-  const statusButton = modal.querySelector("[data-abyss-status-filter]"), statusOptions = encyclopediaStatusOptions();
+  const statusButton = modal.querySelector("[data-abyss-status-filter]"), statusOptions = encyclopediaStatusOptions(context.ui);
   statusButton.disabled = context.loading || context.error || !(statusOptions.buff.length + statusOptions.debuff.length);
   statusButton.classList.toggle("active", filters.statuses.length > 0);
   statusButton.setAttribute("aria-label", filters.statuses.length ? `状态筛选，已选 ${filters.statuses.length} 种状态` : "选择状态，不限状态");
-  modal.querySelector("[data-abyss-status-icons]").innerHTML = characterStatusIconsHTML(filters.statuses);
+  modal.querySelector("[data-abyss-status-icons]").innerHTML = characterStatusIconsHTML(filters.statuses, context.ui);
   const filtered = context.loading || context.error ? roles : roles.filter((role) => characterMatchesFilters(metadata.get(role.staticId || role.StaticID || role.id) || role, filters));
   modal.querySelector(".abyss-picker-list").innerHTML = filtered.length
     ? filtered.map((role) => abyssRoleCard(role, positions.has(abyssRoleId(role)), context.index == null && !positions.has(abyssRoleId(role)), positions.get(abyssRoleId(role)))).join("")
@@ -7499,6 +7504,7 @@ const ENCYCLOPEDIA_STARS = [
   { id: "2", label: "2星" },
 ];
 const ENCYCLOPEDIA_STATE = {
+  collection: "characters",
   index: null,
   ui: null,
   version: "",
@@ -7539,6 +7545,52 @@ let encyclopediaIndexPending = null;
 let encyclopediaCheckPending = null;
 let encyclopediaCheckTimer = null;
 let encyclopediaSearchTimer = null;
+const encyclopediaCollections = new Map();
+
+function encyclopediaData(collection = ENCYCLOPEDIA_STATE.collection) {
+  return window.LucimaEncyclopediaData.forCollection?.(collection) || window.LucimaEncyclopediaData;
+}
+
+function encyclopediaCharacterState() {
+  return ENCYCLOPEDIA_STATE.collection === "characters" ? ENCYCLOPEDIA_STATE : encyclopediaCollections.get("characters") || {};
+}
+
+function rememberEncyclopediaCatalog(collection, catalog) {
+  const saved = encyclopediaCollections.get(collection) || { filters: { element: [], job: [], star: [], statuses: [] }, searchQuery: "" };
+  Object.assign(saved, { index: catalog.characters, ui: catalog.ui, version: catalog.version, search: catalog.search, pendingCatalog: null });
+  encyclopediaCollections.set(collection, saved);
+  if (collection === ENCYCLOPEDIA_STATE.collection) applyEncyclopediaCatalog(catalog);
+}
+
+async function switchEncyclopediaCollection(collection) {
+  if (!["characters", "bonds"].includes(collection) || collection === ENCYCLOPEDIA_STATE.collection || ENCYCLOPEDIA_STATE.savingImage) return;
+  closeEncyclopediaStatusFilter();
+  const fields = ["index", "ui", "version", "search", "searchQuery", "pendingCatalog", "filters"];
+  encyclopediaCollections.set(ENCYCLOPEDIA_STATE.collection, Object.fromEntries(fields.map(key => [key, ENCYCLOPEDIA_STATE[key]])));
+  Object.assign(ENCYCLOPEDIA_STATE, { collection, index: null, ui: null, version: "", search: null,
+    searchQuery: "", pendingCatalog: null, filters: { element: [], job: [], star: [], statuses: [] } }, encyclopediaCollections.get(collection));
+  ENCYCLOPEDIA_STATE.detailGeneration++;
+  encyclopediaIndexPending = null;
+  encyclopediaCheckPending = null;
+  window.clearTimeout(encyclopediaCheckTimer);
+  window.clearTimeout(encyclopediaSearchTimer);
+  document.querySelectorAll("[data-encyclopedia-collection]").forEach(button => {
+    const active = button.dataset.encyclopediaCollection === collection;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+  const input = $("encyclopediaSearchInput");
+  if (input) {
+    input.value = ENCYCLOPEDIA_STATE.searchQuery;
+    input.placeholder = collection === "bonds" ? "搜索羁绊名、别名、ID 或拼音" : "搜索角色名、别名、ID 或拼音";
+    input.setAttribute("aria-label", collection === "bonds" ? "搜索图鉴羁绊" : "搜索图鉴角色");
+  }
+  if ($("encyclopediaSearchClear")) $("encyclopediaSearchClear").hidden = !ENCYCLOPEDIA_STATE.searchQuery;
+  renderEncyclopediaFilters();
+  renderEncyclopediaGrid();
+  try { await loadEncyclopediaIndex({ force: true }); }
+  catch { /* The loader displays the error only when no cached catalog exists. */ }
+}
 
 function encyclopediaEscape(value) {
   return String(value ?? "").replace(/[&<>"']/g, (character) => ({
@@ -7582,9 +7634,11 @@ function applyEncyclopediaCatalog(catalog) {
 
 async function checkEncyclopediaUpdate(force = false) {
   if (encyclopediaCheckPending) return encyclopediaCheckPending;
-  encyclopediaCheckPending = (async () => {
+  const collection = ENCYCLOPEDIA_STATE.collection;
+  const work = Promise.resolve().then(async () => {
     try {
-      const catalog = await window.LucimaEncyclopediaData.check(force);
+      const catalog = await encyclopediaData(collection).check(force);
+      if (collection !== ENCYCLOPEDIA_STATE.collection) return catalog;
       if (catalog.version !== ENCYCLOPEDIA_STATE.version || ENCYCLOPEDIA_STATE.pendingCatalog) applyEncyclopediaCatalog(catalog);
       window.clearTimeout(encyclopediaCheckTimer);
       encyclopediaCheckTimer = window.setTimeout(() => {
@@ -7595,42 +7649,65 @@ async function checkEncyclopediaUpdate(force = false) {
       if (!catalog.available) throw new Error(catalog.error || "暂时无法获取图鉴资料，请联网后重试");
       return catalog;
     } catch (error) {
-      if (!ENCYCLOPEDIA_STATE.index) {
+      if (collection === ENCYCLOPEDIA_STATE.collection && !ENCYCLOPEDIA_STATE.index) {
         const empty = $("encyclopediaEmpty");
         if (empty) { empty.textContent = error.message; empty.classList.remove("hidden"); }
       }
       throw error;
-    } finally { encyclopediaCheckPending = null; }
-  })();
+    } finally { if (encyclopediaCheckPending === work) encyclopediaCheckPending = null; }
+  });
+  encyclopediaCheckPending = work;
   return encyclopediaCheckPending;
 }
 
-async function loadEncyclopediaIndex({ force = false } = {}) {
+async function loadEncyclopediaIndex({ force = false, collection = ENCYCLOPEDIA_STATE.collection } = {}) {
+  // Team pickers always consume character metadata, independently of the tab.
+  if (collection !== ENCYCLOPEDIA_STATE.collection) {
+    const client = encyclopediaData(collection);
+    let catalog = await client.catalog();
+    if (!catalog.available) catalog = await client.check(force);
+    if (!catalog.available) throw new Error(catalog.error || "暂时无法获取图鉴资料，请联网后重试");
+    rememberEncyclopediaCatalog(collection, catalog);
+    return catalog.characters;
+  }
   if (ENCYCLOPEDIA_STATE.index && ENCYCLOPEDIA_STATE.ui) {
     void checkEncyclopediaUpdate(force).catch(() => {});
     return ENCYCLOPEDIA_STATE.index;
   }
-  if (!encyclopediaIndexPending) encyclopediaIndexPending = (async () => {
-    const cached = await window.LucimaEncyclopediaData.catalog();
-    if (cached.available) {
-      applyEncyclopediaCatalog(cached);
-      void checkEncyclopediaUpdate(force).catch(() => {});
-    } else {
-      const empty = $("encyclopediaEmpty");
-      if (empty) { empty.textContent = "正在获取图鉴资料…"; empty.classList.remove("hidden"); }
-      const catalog = await checkEncyclopediaUpdate(force);
-      applyEncyclopediaCatalog(catalog);
-    }
-    return ENCYCLOPEDIA_STATE.index;
-  })().finally(() => { encyclopediaIndexPending = null; });
+  if (!encyclopediaIndexPending) {
+    const work = Promise.resolve().then(async () => {
+      const client = encyclopediaData(collection);
+      const cached = await client.catalog();
+      if (collection !== ENCYCLOPEDIA_STATE.collection) {
+        const catalog = cached.available ? cached : await client.check(force);
+        if (!catalog.available) throw new Error(catalog.error || "暂时无法获取图鉴资料，请联网后重试");
+        rememberEncyclopediaCatalog(collection, catalog);
+        return catalog.characters;
+      }
+      let result = cached;
+      if (cached.available) {
+        applyEncyclopediaCatalog(cached);
+        void checkEncyclopediaUpdate(force).catch(() => {});
+      } else {
+        const empty = $("encyclopediaEmpty");
+        if (empty) { empty.textContent = "正在获取图鉴资料…"; empty.classList.remove("hidden"); }
+        const catalog = await checkEncyclopediaUpdate(force);
+        result = catalog;
+        if (collection === ENCYCLOPEDIA_STATE.collection) applyEncyclopediaCatalog(catalog);
+      }
+      return result.characters;
+    }).finally(() => { if (encyclopediaIndexPending === work) encyclopediaIndexPending = null; });
+    encyclopediaIndexPending = work;
+  }
   return encyclopediaIndexPending;
 }
 
 async function loadEncyclopediaResourceConfig(entry) {
   const selected = entry || ENCYCLOPEDIA_STATE.index?.find(row => row.id === ENCYCLOPEDIA_STATE.activeId);
   if (!selected) return {};
-  const envelope = await window.LucimaEncyclopediaData.detail(ENCYCLOPEDIA_STATE.version, selected);
-  return window.LucimaEncyclopediaData.config(envelope);
+  const client = encyclopediaData();
+  const envelope = await client.detail(ENCYCLOPEDIA_STATE.version, selected);
+  return client.config(envelope);
 }
 
 function characterMatchesFilter(value, selection) {
@@ -7690,11 +7767,11 @@ function bindEncyclopediaSearch() {
   });
 }
 
-function characterStatusIconsHTML(statuses) {
-  const options = encyclopediaStatusOptions();
+function characterStatusIconsHTML(statuses, ui = ENCYCLOPEDIA_STATE.ui) {
+  const options = encyclopediaStatusOptions(ui);
   const names = new Map([...options.buff, ...options.debuff].map((option) => [option.id, option.name]));
   return statuses.map((id) => {
-    const icon = ENCYCLOPEDIA_STATE.ui?.status_icons?.[id];
+    const icon = ui?.status_icons?.[id];
     if (!icon) return "";
     const name = names.get(id) || id;
     return `<span class="encyclopedia-status-selected-icon" role="listitem" data-encyclopedia-selected-status="${encyclopediaEscape(id)}" title="${encyclopediaEscape(name)}"><img src="${encyclopediaEscape(icon)}" alt="${encyclopediaEscape(name)}"></span>`;
@@ -7716,14 +7793,18 @@ function renderEncyclopediaFilters() {
   const jobHost = $("encyclopediaJobFilters");
   const starHost = $("encyclopediaStarFilters");
   const { element, job, star } = ENCYCLOPEDIA_STATE.filters;
+  const bond = ENCYCLOPEDIA_STATE.collection === "bonds";
+  elementHost?.closest(".encyclopedia-filter-group")?.classList.toggle("hidden", bond);
+  const jobs = bond ? [...ENCYCLOPEDIA_JOBS, { id: "Other", label: "通用", icon: "/assets/jobs/Other.png" }] : ENCYCLOPEDIA_JOBS;
+  const stars = bond ? ENCYCLOPEDIA_STARS.filter(option => option.id !== "2") : ENCYCLOPEDIA_STARS;
   if (elementHost) elementHost.innerHTML = ENCYCLOPEDIA_ELEMENTS.map((option) => encyclopediaFilterButtonHTML(option, "element", option.id === "ALL" ? !element.length : element.includes(option.id))).join("");
-  if (jobHost) jobHost.innerHTML = ENCYCLOPEDIA_JOBS.map((option) => encyclopediaFilterButtonHTML(option, "job", option.id === "ALL" ? !job.length : job.includes(option.id))).join("");
-  if (starHost) starHost.innerHTML = ENCYCLOPEDIA_STARS.map((option) => encyclopediaFilterButtonHTML(option, "star", option.id === "ALL" ? !star.length : star.includes(option.id))).join("");
+  if (jobHost) jobHost.innerHTML = jobs.map((option) => encyclopediaFilterButtonHTML(option, "job", option.id === "ALL" ? !job.length : job.includes(option.id))).join("");
+  if (starHost) starHost.innerHTML = stars.map((option) => encyclopediaFilterButtonHTML(option, "star", option.id === "ALL" ? !star.length : star.includes(option.id))).join("");
   updateEncyclopediaStatusFilterButton();
 }
 
-function encyclopediaStatusOptions() {
-  const options = ENCYCLOPEDIA_STATE.ui?.status_filters || {};
+function encyclopediaStatusOptions(ui = ENCYCLOPEDIA_STATE.ui) {
+  const options = ui?.status_filters || {};
   return {
     buff: Array.isArray(options.buff) ? options.buff : [],
     debuff: Array.isArray(options.debuff) ? options.debuff : [],
@@ -7743,14 +7824,15 @@ function updateEncyclopediaStatusFilterButton() {
 }
 
 function renderEncyclopediaStatusOptions() {
-  const options = encyclopediaStatusOptions();
+  const ui = ENCYCLOPEDIA_STATE.statusContext?.ui || ENCYCLOPEDIA_STATE.ui;
+  const options = encyclopediaStatusOptions(ui);
   const draft = ENCYCLOPEDIA_STATE.statusDraft;
   for (const [tone, hostId] of [["buff", "encyclopediaStatusBuffOptions"], ["debuff", "encyclopediaStatusDebuffOptions"]]) {
     const host = $(hostId);
     if (!host) continue;
     host.innerHTML = options[tone].map((option) => {
       const checked = draft?.has(option.id) || false;
-      const icon = ENCYCLOPEDIA_STATE.ui?.status_icons?.[option.id];
+      const icon = ui?.status_icons?.[option.id];
       return `<button type="button" class="encyclopedia-status-option${checked ? " selected" : ""}" data-encyclopedia-status="${encyclopediaEscape(option.id)}" title="${encyclopediaEscape(option.name)}" aria-label="${encyclopediaEscape(option.name)}" aria-pressed="${checked}">
         <img src="${encyclopediaEscape(icon || "")}" alt="">
       </button>`;
@@ -7826,10 +7908,12 @@ function renderEncyclopediaGrid() {
   const grid = $("encyclopediaGrid");
   const empty = $("encyclopediaEmpty");
   if (!grid) return;
+  const bond = ENCYCLOPEDIA_STATE.collection === "bonds";
+  grid.classList.toggle("encyclopedia-grid--bonds", bond);
   const entries = encyclopediaFilteredIndex();
-  if (empty) empty.textContent = "没有符合条件的团员";
+  if (empty) empty.textContent = bond ? "没有符合条件的羁绊" : "没有符合条件的团员";
   grid.innerHTML = entries.map((entry) => `<button class="encyclopedia-preview" type="button" data-encyclopedia-character="${encyclopediaEscape(entry.id)}" aria-label="查看 ${encyclopediaEscape(entry.name || entry.id)} 图鉴">
-    <span class="encyclopedia-preview-avatar"><img src="${encyclopediaEscape(entry.avatar || "/assets/ui/hero-all.png")}" alt="" loading="lazy"></span>
+    <span class="encyclopedia-preview-avatar">${bond && !entry.avatar ? '<span class="encyclopedia-bond-placeholder" aria-hidden="true">◇</span>' : `<img src="${encyclopediaEscape(entry.avatar || "/assets/ui/hero-all.png")}" alt="" loading="lazy">`}</span>
     <span class="encyclopedia-preview-name">${encyclopediaEscape(entry.name || entry.id)}</span>
   </button>`).join("");
   empty?.classList.toggle("hidden", entries.length > 0);
@@ -7854,7 +7938,7 @@ function setEncyclopediaMode(mode, rerender = true) {
 }
 
 async function loadEncyclopediaDetail(entry) {
-  const envelope = await window.LucimaEncyclopediaData.detail(ENCYCLOPEDIA_STATE.version, entry);
+  const envelope = await encyclopediaData().detail(ENCYCLOPEDIA_STATE.version, entry);
   return envelope.character;
 }
 
@@ -7912,7 +7996,8 @@ function positionEncyclopediaArchiveViewport(preserveAnchor = false, anchor = nu
   const oldAnchorY = preserveAnchor && oldStageHeight > viewport.clientHeight
     ? oldCenterY / oldStageHeight : 0;
 
-  const naturalHeight = Math.max(1200, card.offsetHeight || 0, card.scrollHeight || 0);
+  const minimumHeight = card.classList.contains("encyclopedia-bond") ? Math.ceil(parseFloat(getComputedStyle(card).height) || 1) : 1200;
+  const naturalHeight = Math.max(minimumHeight, card.offsetHeight || 0, card.scrollHeight || 0);
   const availableWidth = Math.max(1, viewport.clientWidth);
   const fitScale = Math.min(1, availableWidth / 1000);
   const zoomFactor = encyclopediaArchiveClamp(Number(view.zoomFactor) || 1, 0.8, 3);
@@ -8114,6 +8199,17 @@ function renderEncyclopediaCard(entry, detail) {
   $("encyclopediaCardTitle").textContent = detail.NAME || entry.name || entry.id;
   $("encyclopediaCardNameEn").textContent = detail.NAME_EN || entry.nameEn || "";
   body.innerHTML = `<div class="encyclopedia-archive-viewport"><div class="encyclopedia-archive-stage"><div class="encyclopedia-archive-shell"><div class="encyclopedia-archive-scale"></div></div></div></div>`;
+  if (ENCYCLOPEDIA_STATE.collection === "bonds") {
+    const renderer = window.LucimaBondCard.mount({ host: body.querySelector(".encyclopedia-archive-scale"),
+      data: detail, version: ENCYCLOPEDIA_STATE.version, fetchResource: encyclopediaFetch });
+    initEncyclopediaArchiveViewport(body.querySelector(".encyclopedia-archive-viewport"));
+    encyclopediaArchiveViewState().renderer = renderer;
+    void renderer.ready.then(() => {
+      if (encyclopediaArchiveViewState().renderer === renderer) positionEncyclopediaArchiveViewport(true);
+    });
+    updateEncyclopediaSaveButton();
+    return;
+  }
   const renderer = window.LucimaEncyclopediaCard.mount({
     host: body.querySelector(".encyclopedia-archive-scale"),
     data: detail,
@@ -8151,6 +8247,9 @@ async function openEncyclopediaCard(id) {
   $("toolboxHome")?.classList.add("hidden");
   listPage?.classList.add("hidden");
   detailPage.classList.remove("hidden");
+  const bond = ENCYCLOPEDIA_STATE.collection === "bonds";
+  detailPage.querySelector(".tool-page-title h2").textContent = bond ? "羁绊图鉴" : "角色图鉴";
+  detailPage.querySelector(".encyclopedia-mode")?.classList.toggle("hidden", bond);
   $("content")?.scrollTo({ top: 0, behavior: "auto" });
   document.body.classList.add("encyclopedia-detail-open");
   body.innerHTML = `<div class="encyclopedia-card-loading">加载 ${encyclopediaEscape(entry.name || entry.id)}…</div>`;
@@ -8185,9 +8284,10 @@ function updateEncyclopediaSaveButton() {
   const button = $("encyclopediaSaveImage");
   if (!button) return;
   button.disabled = ENCYCLOPEDIA_STATE.savingImage || !ENCYCLOPEDIA_STATE.activeId
-    || !$("encyclopediaCardBody")?.querySelector(".encyclopedia-ark2");
+    || !$("encyclopediaCardBody")?.querySelector(".encyclopedia-ark2, .encyclopedia-bond");
   button.setAttribute("aria-busy", String(ENCYCLOPEDIA_STATE.savingImage));
   button.querySelector("span").textContent = ENCYCLOPEDIA_STATE.savingImage ? "保存中…" : "保存图片";
+  document.querySelectorAll("[data-encyclopedia-collection]").forEach(item => { item.disabled = ENCYCLOPEDIA_STATE.savingImage; });
 }
 
 async function saveEncyclopediaImageAndroid(filename, pngBase64) {
@@ -8233,6 +8333,7 @@ async function saveEncyclopediaImage() {
     const { pngBase64 } = await window.LucimaEncyclopediaExport.render({
       entry, data, translations: ENCYCLOPEDIA_STATE.ui || {}, config,
       version: ENCYCLOPEDIA_STATE.version, fetchResource: encyclopediaFetch,
+      collection: ENCYCLOPEDIA_STATE.collection,
     });
     const name = data.NAME || entry.name || entry.id;
     const result = runtimePlatform === "android"
@@ -8301,12 +8402,19 @@ function bindCharacterStatusFilter() {
 }
 
 async function initEncyclopedia() {
+  const collection = ENCYCLOPEDIA_STATE.collection;
   if (ENCYCLOPEDIA_STATE.initialized) {
     if (ENCYCLOPEDIA_STATE.pendingCatalog && !ENCYCLOPEDIA_STATE.activeId) applyEncyclopediaCatalog(ENCYCLOPEDIA_STATE.pendingCatalog);
-    void loadEncyclopediaIndex({ force: true }).then(renderEncyclopediaGrid).catch(() => {});
+    void loadEncyclopediaIndex({ force: true }).then(() => {
+      if (collection === ENCYCLOPEDIA_STATE.collection) renderEncyclopediaGrid();
+    }).catch(() => {});
     return;
   }
   ENCYCLOPEDIA_STATE.initialized = true;
+  $("encyclopediaCollection")?.addEventListener("click", event => {
+    const button = event.target.closest("[data-encyclopedia-collection]");
+    if (button) void switchEncyclopediaCollection(button.dataset.encyclopediaCollection);
+  });
   ENCYCLOPEDIA_STATE.mode = frontendStorageGet("encyclopedia_portrait_mode") === "dynamic" ? "dynamic" : "static";
   renderEncyclopediaFilters();
   setEncyclopediaMode(ENCYCLOPEDIA_STATE.mode, false);
@@ -8348,9 +8456,11 @@ async function initEncyclopedia() {
   });
   try {
     await loadEncyclopediaIndex({ force: true });
+    if (collection !== ENCYCLOPEDIA_STATE.collection) return;
     updateEncyclopediaStatusFilterButton();
     renderEncyclopediaGrid();
   } catch (error) {
+    if (collection !== ENCYCLOPEDIA_STATE.collection) return;
     console.error("图鉴索引加载失败：", error);
     const empty = $("encyclopediaEmpty");
     if (empty) {
