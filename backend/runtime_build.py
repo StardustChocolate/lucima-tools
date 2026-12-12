@@ -15,8 +15,9 @@ from .resource_recovery import build_intervals
 from .activity_store import build_catalog as build_activity_stores
 from .activity_rewards import build_catalog as build_activity_rewards
 from .anniversary import build_catalog as build_anniversary_catalog
+from .gacha_milestones import build_catalog as build_gacha_milestones
 
-BUILD_VERSION = 18
+BUILD_VERSION = 31
 
 SLOTS = {"Weapon": "weapon", "Head": "helmet", "Body": "armor", "Necklace": "necklace", "Ring": "ring", "Shoes": "boots"}
 SKILL_FIELDS = ("ID", "TargetTypeFun", "SkillType", "TargetType", "TargetCamp", "NoSelf",
@@ -42,6 +43,10 @@ def keyed(source, name, required=("ID",)):
     if len(result) != len(rows) or "" in result or not result:
         raise ValueError(f"数据表 {name} 的 ID 无效或重复")
     return result
+
+
+def mail_message_keys(source):
+    return {sid: row["Message"] for sid, row in keyed(source, "Mail", ("ID", "Message")).items()}
 
 
 def plain(value):
@@ -130,8 +135,12 @@ def compile_data(source: Path, version: str, previous):
             family = key[len(prefix):]
             activities["BH" + family[1:] if family.startswith("H") else family] = plain(value)
     config = {"schema": 1, "tables": {key: battle["tables"][key] for key in ("Activity", "PublicVariable")}}
+    config["mailMessageKeys"] = mail_message_keys(source)
     from .equipment_sale import build_catalog as sale_catalog
     config["equipmentSale"] = sale_catalog(equipment, items, table(source, "EquipStrengthenCost", ("StrengthenLV",)))
+    from .inventory_sale import build_catalog as inventory_sale_catalog
+    config["inventorySale"] = inventory_sale_catalog(
+        roles, table(source, "Artifact", ("ID", "Star", "CanSell", "IsActivity")), items)
     config["itemRecoverySeconds"] = build_intervals(items.values())
     config["sweepEnergy"] = build_sweep_energy(source)
     config['voting'] = build_voting_catalog(
@@ -152,6 +161,8 @@ def compile_data(source: Path, version: str, previous):
     config['anniversary'] = build_anniversary_catalog(
         table(source, 'Quest'), table(source, 'Activity'), drops,
         names, loc, 'catalog_' + version)
+    config['gachaMilestones'] = build_gacha_milestones(
+        table(source, 'Quest'), table(source, 'Activity'), drops, names, 'catalog_' + version)
     if int(config["tables"]["PublicVariable"].get("GuildWarLessLV", {}).get("VALUE", 0)) <= 0:
         raise ValueError("佣兵团公共参数无效")
     result = {"assets/abyss_battle_static.json": battle, "assets/ark2_skill_static.json": static,

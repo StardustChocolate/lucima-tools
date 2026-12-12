@@ -358,10 +358,10 @@ class GuildWeekSyncTests(unittest.TestCase):
         self.enterContext(patch('time.time', side_effect=lambda: self.now / 1000))
         self.enterContext(patch.object(config, 'load_accounts', return_value={}))
         self.enterContext(patch('httpx.Client.request', side_effect=AssertionError('No live requests')))
+        self.client.account_state['GuildData'] = self.client.full()
         self.acc = accounts.Account('weekly-boundary@example.invalid', self.client, None)
         self.service = GuildService(self.client, self.acc.guild_runtime)
         self.weekly = GuildWeeklyService(self.service)
-        self.client.account_state['GuildData'] = self.client.full()
 
     def response(self):
         own = copy.deepcopy(self.client.own)
@@ -396,15 +396,84 @@ class GuildWeekSyncTests(unittest.TestCase):
         response = self.response()
         response['PlayerGuildQuestList']['Quests'] = []
         self.service._cache(response, 'GuildHandler.GuildMemberCheckIn')
-        self.assertEqual(self.weekly.snapshot()['week'], self.client.week + 1)
-        self.assertFalse(self.weekly.snapshot()['personalKnown'])
+        status = self.weekly.snapshot()
+        self.assertEqual(status['week'], self.client.week + 1)
+        self.assertFalse(status['personalKnown'])
+        self.assertEqual([row['count'] for row in status['personal']], [1, None, None])
+        self.client._apply_quest_updates({'Quests': [quest('GuildGetRing', 10, 10)]})
+        self.assertEqual([row['state'] for row in self.weekly.snapshot()['personal']],
+                         ['progress', 'unknown', 'ready'])
 
-    def test_enter_stops_before_donation_if_new_member_week_has_no_new_personal_list(self):
+    def test_new_week_guild_query_keeps_old_personal_tasks_unknown_and_allows_aid(self):
         self.client.week += 1
         self.client.own['NowGuildQuestWeek'] = self.client.week
-        with self.assertRaisesRegex(GameError, '周任务尚未同步'):
-            self.service.enter()
-        self.assertNotIn('enteredRevision', self.acc.guild_runtime)
+        self.acc.toggles.update(guild_auto_weekly=True, guild_auto_aid=True)
+        self.acc.params['guild_auto_aid'] = {'request': True, 'item': 'CR54'}
+
+        self.acc._run_guild_if_due()
+
+        self.assertIsNone(self.acc.automation_wait_reason(guild_task=True))
+        self.assertEqual([row['state'] for row in self.weekly.snapshot()['personal']],
+                         ['unknown'] * len(self.client.ids))
+        self.assertEqual(self.client.routes('RewardQuest'), [])
+        self.assertEqual(len(self.client.routes('RequestGuildAid')), 1)
+        self.now += 300_000
+        self.client.now = self.now
+        self.acc._run_guild_if_due()
+        self.assertEqual(len(self.client.routes('QueryFullGuildData')), 1)
+
+    def test_member_still_in_previous_week_skips_both_rewards_and_finishes_guild_entry(self):
+        self.client.week += 1
+        self.client.score = 500
+        self.client.personal = [quest('GuildCheckIn', 5, 5), quest('GuildDonatedCourage', 0, 10),
+                                quest('GuildGetRing', 0, 10)]
+        self.client.account_state.update(GuildData=self.client.full(),
+                                         QuestContainer={'Quests': copy.deepcopy(self.client.personal)})
+        self.acc.note_state_refreshed()
+        self.acc.toggles['guild_auto_weekly'] = True
+
+        self.acc._run_guild_if_due()
+
+        self.assertIsNone(self.acc.automation_wait_reason(guild_task=True))
+        self.assertEqual(self.weekly.snapshot()['score'], 500)
+        self.assertEqual(self.client.routes('RewardQuest'), [])
+        self.assertEqual(self.client.routes('RewardGuildQuest'), [])
+        self.assertGreater(self.acc._guild_due_delay(), 0)
+
+    def test_new_week_login_with_lagging_member_week_preserves_tasks_and_applies_checkin_delta(self):
+        self.client.week += 1
+        self.client.ids = ['GuildCheckIn', 'GuildDonatedGold', 'GuildGetWeapon',
+                           'GuildRewardPotion', 'GuildGetArmor', 'GuildPassArena']
+        self.client.personal = [quest(identifier, 0, 1) for identifier in self.client.ids]
+        self.client.own['LastCheckInTime'] = {'$date': self.now - DAY}
+        self.client.account_state.update(
+            GuildData=self.client.full(), PlayerGuildInfo=copy.deepcopy(self.client.own),
+            QuestContainer={'Quests': copy.deepcopy(self.client.personal)})
+        self.acc.note_state_refreshed()
+
+        self.client.own['NowGuildQuestWeek'] = self.client.week
+        self.acc.toggles['guild_auto_weekly'] = True
+        call = self.client.call
+
+        def call_with_checkin_delta(route, data=None):
+            result = call(route, data)
+            if route == 'GuildHandler.GuildMemberCheckIn':
+                result.update(PlayerGuildQuestList={}, Quests=[quest('GuildCheckIn', 1, 5)])
+                self.client._apply_quest_updates(result)
+            return result
+
+        with patch.object(self.client, 'call', side_effect=call_with_checkin_delta), patch.object(
+                self.client, 'bootstrap') as login:
+            self.acc._run_guild_if_due()
+
+        login.assert_not_called()
+        self.assertIsNone(self.acc.automation_wait_reason(guild_task=True))
+        status = self.weekly.snapshot()
+        self.assertEqual(status['week'], self.client.week)
+        self.assertEqual([row['id'] for row in status['personal']], self.client.ids)
+        self.assertEqual([row['count'] for row in status['personal']], [1, 0, 0, 0, 0, 0])
+        self.assertEqual(len(self.client.routes('GuildMemberCheckIn')), 1)
+        self.assertEqual(self.client.routes('RewardQuest'), [])
 
     def test_unsent_weekly_reward_does_not_lock_the_quest(self):
         self.acc.guild_runtime['enteredRevision'] = self.acc.state_revision

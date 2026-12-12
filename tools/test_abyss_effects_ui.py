@@ -6,7 +6,7 @@ from pathlib import Path
 import unittest
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 from backend.tasks import abyss_scenes, abyss_scene_effects
 
@@ -134,6 +134,158 @@ class AbyssEffectsUITests(unittest.TestCase):
         self.pending.fulfill(content_type="application/json", body=json.dumps(self.responses["first"]))
         self.assertIn("护盾", self.page.locator(".abyss-effects .bonuses").first.inner_text())
         self.assertNotIn("不屈", self.page.locator(".abyss-effects").inner_text())
+
+    def test_repeat_teams_picker_and_run_are_separate_from_challenge(self):
+        p = self.page
+        p.set_viewport_size({"width": 390, "height": 844})
+        p.evaluate("setDrawer(false)")
+        roles = [{"roleId": f"role{i}", "staticId": f"H{i:03}", "name": f"团员{i}",
+                  "avatar": f"/assets/avatars/H{i:03}.png", "level": 60 if i in (1, 5) else 10,
+                  "initialStar": 3, "intimacy": {"level": 2, "points": 18, "next": 45}}
+                 for i in range(1, 9)]
+        self.responses["first"]["roles"] = roles
+        self.responses["first"]["config"] = {"sceneId": "MysteriousRealm_7", "waves": {
+            "upper": ["role2"], "lower": ["role8"]}}
+        p.evaluate("""roles => {
+            ENCYCLOPEDIA_STATE.index = roles.map(r => ({id:r.staticId, name:r.name, star:r.initialStar}));
+            ENCYCLOPEDIA_STATE.ui = {};
+            loadEncyclopediaIndex = async () => ENCYCLOPEDIA_STATE.index;
+        }""", roles)
+        self.open_options()
+        p.get_by_role("tab", name="重复战斗").click()
+        count = p.get_by_role("spinbutton", name="重复次数")
+        stop = p.get_by_role("switch", name="亲密满后自动停止")
+        self.assertEqual(count.input_value(), "1500")
+        self.assertTrue(stop.is_checked())
+        self.assertEqual(p.locator(".abyss-repeat-intro").inner_text(), "重复挑战第一关，提升团员亲密度。")
+        count.fill("17")
+        count.press("Tab")
+        stop.press("Space")
+        self.assertFalse(stop.is_checked())
+        self.assertFalse(p.locator(".abyss-scene-slot").is_visible())
+        self.assertEqual(p.locator(".abyss-training-slot .filled").count(), 0)
+        start_log = p.locator("#log").get_by_text("[深渊重复战斗] 开始挑战第一关，最多 17 场，亲密满后自动停止已关闭", exact=True)
+        p.get_by_role("button", name="开始重复战斗").click()
+        p.get_by_text("请为上半和下半各选择 1 位主力和 3 位培养团员").wait_for()
+        expect(start_log).to_have_count(0)
+        p.locator(".abyss-training-slot .abyss-slot").first.click()
+        modal = p.locator("#abyssRolePicker")
+        self.assertEqual(modal.locator(".abyss-role-name").count(), 8)
+        self.assertEqual(modal.get_by_role("meter").first.get_attribute("aria-valuenow"), "40")
+        for role in roles:
+            modal.locator(f'[data-role-id="{role["roleId"]}"]').click()
+        modal.get_by_role("button", name="完成", exact=True).click()
+        preview = p.locator(".abyss-team-grid")
+        self.assertEqual(preview.get_by_role("meter").count(), 8)
+        self.assertEqual(preview.get_by_role("meter").first.get_attribute("aria-valuenow"), "40")
+        p.get_by_role("tab", name="关卡挑战").click()
+        self.assertEqual(p.locator(".abyss-scene").get_attribute("data-val"), "MysteriousRealm_7")
+        self.assertEqual(p.locator(".abyss-slot.filled").count(), 2)
+        self.assertEqual(preview.get_by_role("meter").count(), 0)
+        self.assertFalse(count.is_visible())
+        self.assertFalse(stop.is_visible())
+        p.get_by_role("tab", name="重复战斗").click()
+        p.evaluate("renderManualPanel([effectTask])")
+        self.open_options()
+        self.assertEqual(p.locator(".abyss-slot.filled").count(), 8)
+        self.assertEqual(count.input_value(), "17")
+        self.assertFalse(stop.is_checked())
+
+        runs, cancels = [], []
+        p.route("**/api/abyss/run", lambda route: runs.append(route))
+        def cancel(route):
+            cancels.append(route.request.post_data_json)
+            route.fulfill(json={"running": True})
+        p.route("**/api/abyss/cancel", cancel)
+        with p.expect_request("**/api/abyss/run"):
+            p.get_by_role("button", name="开始重复战斗").click()
+        expect(start_log).to_have_count(1)
+        self.assertEqual(runs[0].request.post_data_json["sceneId"], "MysteriousRealm_1")
+        self.assertEqual(runs[0].request.post_data_json["mode"], "repeat")
+        self.assertEqual(runs[0].request.post_data_json["repeatCount"], 17)
+        self.assertIs(runs[0].request.post_data_json["stopWhenAffinityMaxed"], False)
+        self.assertEqual(runs[0].request.post_data_json["waves"],
+                         {"upper": [r["roleId"] for r in roles[:4]], "lower": [r["roleId"] for r in roles[4:]]})
+        status = p.locator(".abyss-repeat-status")
+        p.evaluate("""applyAbyssBattle('first',{running:true,mode:'repeat',completed:0,avgBattleSeconds:null})""")
+        self.assertEqual(status.inner_text(), "已完成 0/17 场")
+        p.evaluate("""applyAbyssBattle('first',{running:true,mode:'repeat',completed:1,maxedTargets:1,avgBattleSeconds:45,
+            members:[{roleId:'role2',level:60,intimacy:{level:10,points:0,next:0}}]})""")
+        self.assertIn("已完成 1/17 场", status.inner_text())
+        self.assertIn("亲密已满 1/6 人", status.inner_text())
+        self.assertIn("场均耗时 45秒", status.inner_text())
+        self.assertTrue(count.is_disabled())
+        self.assertTrue(stop.is_disabled())
+        changed = preview.locator(".abyss-training-slot").nth(1)
+        self.assertEqual(changed.get_by_role("meter").get_attribute("aria-valuenow"), "100")
+        self.assertEqual(changed.locator(".hero-lv").inner_text(), "60")
+        p.evaluate("""applyAbyssBattle('first',{running:true,mode:'repeat',completed:2,maxedTargets:1,avgBattleSeconds:65})""")
+        self.assertIn("场均耗时 1分05秒", status.inner_text())
+        self.assertTrue(p.get_by_role("tab", name="关卡挑战").is_disabled())
+        p.get_by_role("button", name="中止挑战").click()
+        self.assertEqual(cancels, [{"account": "first"}])
+        runs[0].fulfill(json={"ok": False, "detail": "重复战斗已中止", "result": {"completed": 2, "avgBattleSeconds": 65}})
+        summary = p.locator(".abyss-summary")
+        expect(summary).to_contain_text("重复战斗已中止")
+        expect(summary).to_contain_text("场均耗时 1分05秒")
+        expect(p.locator("#log")).to_contain_text("场均耗时 1分05秒")
+        expect(start_log).to_have_count(1)
+        self.assertTrue(p.get_by_role("button", name="开始重复战斗").is_enabled())
+
+    def test_repeat_options_restore_saved_settings(self):
+        self.responses["first"]["repeatConfig"] = {"repeatCount": 2048, "stopWhenAffinityMaxed": False}
+        self.open_options()
+        self.page.get_by_role("tab", name="重复战斗").click()
+        self.assertEqual(self.page.get_by_role("spinbutton", name="重复次数").input_value(), "2048")
+        self.assertFalse(self.page.get_by_role("switch", name="亲密满后自动停止").is_checked())
+
+    def test_repeat_autofill_ranks_owned_roles_and_only_replaces_training_slots(self):
+        p = self.page
+        roles = []
+        for instance, hero, level, points in [
+            ("leader-a", "A", 9, 399), ("leader-b", "B", 9, 398), ("leader-copy", "A", 9, 399),
+            ("fresh", "C", 1, 0), ("done", "D", 10, 0), ("fourth", "E", 5, 30),
+            ("second", "F", 8, 200), ("second-copy", "F", 8, 200), ("third", "G", 8, 100),
+            ("first", "H", 9, 20), ("sixth", "I", 2, 3), ("fifth", "J", 4, 40),
+        ]:
+            next_level = {1: 5, 2: 45, 4: 100, 5: 150, 8: 300, 9: 400, 10: 0}[level]
+            roles.append({"roleId": instance, "staticId": hero, "name": hero,
+                          "intimacy": {"level": level, "points": points, "next": next_level}})
+        roles.append({"roleId": "unknown", "staticId": "K", "name": "K"})
+        data = self.responses["first"]
+        data["roles"] = roles
+        data["config"] = {"sceneId": "MysteriousRealm_7", "waves": {"upper": ["fresh"], "lower": ["done"]}}
+        data["repeatConfig"] = {"waves": {"upper": ["leader-a", "done"], "lower": ["leader-b", "fresh"]}}
+        self.open_options()
+        fill = p.get_by_role("button", name="自动填入", exact=True)
+        self.assertFalse(fill.is_visible())
+        p.get_by_role("tab", name="重复战斗").click()
+        fill.click()
+        slots = p.locator(".abyss-team-grid .abyss-slot")
+        expect(slots.nth(1)).to_have_attribute("data-role-id", "first")
+        read_slots = "slots => slots.map(s => s.dataset.roleId)"
+        filled = slots.evaluate_all(read_slots)
+        hero_by_instance = {role["roleId"]: role["staticId"] for role in roles}
+        self.assertEqual([filled[0], filled[4]], ["leader-a", "leader-b"])
+        self.assertEqual([hero_by_instance[role] for role in filled], ["A", "H", "F", "G", "B", "E", "J", "I"])
+        p.evaluate("renderManualPanel([effectTask])")
+        self.open_options()
+        self.assertEqual(slots.evaluate_all(read_slots), filled)
+
+        self.fail_options = True
+        with p.expect_response(lambda res: "/api/abyss/options" in res.url and res.status == 500):
+            fill.click()
+        self.assertEqual(slots.evaluate_all(read_slots), filled)
+        self.fail_options = False
+        for role in roles:
+            if role["staticId"] not in ("C", "I", "K"):
+                role["intimacy"] = {"level": 10, "points": 0, "next": 0}
+        fill.click()
+        expect(slots.nth(1)).to_have_attribute("data-role-id", "sixth")
+        self.assertEqual(slots.evaluate_all(read_slots), ["leader-a", "sixth", "fresh", "", "leader-b", "", "", ""])
+        p.get_by_role("tab", name="关卡挑战").click()
+        self.assertEqual(slots.evaluate_all(read_slots), ["fresh", "", "", "", "done", "", "", ""])
+        self.assertEqual(p.locator(".abyss-scene").get_attribute("data-val"), "MysteriousRealm_7")
 
     def test_missing_empty_and_failed_effects_never_leave_stale_text(self):
         first = self.responses["first"]["scenes"][0]

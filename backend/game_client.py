@@ -73,14 +73,14 @@ _LOGIN_ROUTES = frozenset({
 })
 
 
-def _log_game_response(route: str, status: int, body: Any, *, is_json: bool = True) -> None:
-    """Keep redacted game responses, including login snapshots and parse failures."""
-    log.info("[game<-] %s HTTP %s %s%s", route, status,
-             "" if is_json else "[non-JSON] ", format_payload(body))
-
-
 class GameError(Exception):
     """游戏后端返回的业务错误。"""
+
+
+class InventorySaleError(GameError):
+    def __init__(self, message: str, confirmed_count: int = 0):
+        super().__init__(message)
+        self.confirmed_count = confirmed_count
 
 
 class TaskDeferred(GameError):
@@ -111,6 +111,25 @@ def is_duplicate_login_message(value: Any) -> bool:
     """Return whether a game response carries the duplicate-login marker."""
     normalized = " ".join(str(value or "").split()).casefold()
     return "duplicate login" in normalized
+
+
+def _object_id(value):
+    if isinstance(value, dict):
+        value = value.get("$oid")
+    return value if isinstance(value, str) and value else None
+
+
+def _instance_id(row):
+    return _object_id(row.get("_id")) if isinstance(row, dict) else None
+
+
+def _instance_costs(settlement, kind):
+    ids = {_instance_id(entry.get(kind)) for entry in settlement.get("CostItems") or []
+           if isinstance(entry, dict)}
+    if kind == "RoleData":
+        ids.update(_object_id(value) for value in settlement.get("RemoveRoleIDs") or [])
+    ids.discard(None)
+    return ids
 
 
 def login_version(bulletin: Any, current: str) -> str:
@@ -425,6 +444,63 @@ class GameClient:
                 guard(route)
             return self._call_serial(route, data)
 
+    def _exchange(self, route, body, request_log, history_id):
+        """Write one outcome for each HTTP attempt, including a retry without the proxy."""
+        request_id = uuid.uuid4().hex
+        attempt = 1
+        while True:
+            prefix = f"request_id={request_id} attempt={attempt}"
+            started = time.monotonic()
+            log.info("%s [game->] %s %s", prefix, route, request_log)
+            status = None
+            stage = "transport"
+            try:
+                if attempt == 2:
+                    self._proxy = ""
+                    self._client = self._build_client("")
+                resp = self._request_http("PUT", config.GAME_ROUTER, game_route=route, content=body)
+                status = resp.status_code
+                stage = "decode"
+                raw = resp.content
+                was_gzip = raw.startswith(b"\x1f\x8b")
+                if was_gzip:
+                    raw = gzip.decompress(raw)
+                text = raw.decode("utf-8", "replace")
+                try:
+                    response = json.loads(text)
+                    is_json = True
+                except json.JSONDecodeError:
+                    # The game also returns plain-text business messages.
+                    response = text
+                    is_json = False
+                response_log = format_payload(response)
+            except Exception as error:
+                retry_direct = (attempt == 1 and bool(getattr(self, "_proxy", ""))
+                                and isinstance(error, (httpx.ProxyError, httpx.ConnectError)))
+                if isinstance(error, httpx.DecodingError):
+                    stage = "decode"
+                elif isinstance(error, (GameError, GameMessage)):
+                    stage = "guard"
+                error_type = type(error).__name__
+                detail = format_payload(str(error))
+                # Proxy errors can include a URL with credentials in its authority.
+                detail = re.sub(r"(://)[^/\s?#@]+@", r"\1[REDACTED]@", detail)
+                log.warning("%s elapsed_ms=%d [game!] %s%s stage=%s error_type=%s%s %s",
+                            prefix, (time.monotonic() - started) * 1000, route,
+                            f" HTTP {status}" if status is not None else "", stage, error_type,
+                            " retry=direct" if retry_direct else "", detail)
+                if retry_direct:
+                    attempt += 1
+                    continue
+                self.update_request_history(history_id, status=status, error=detail or error_type)
+                raise
+            log.info("%s elapsed_ms=%d [game<-] %s HTTP %s %s%s",
+                     prefix, (time.monotonic() - started) * 1000, route, status,
+                     "" if is_json else "[non-JSON] ", response_log)
+            self.update_request_history(history_id, response=response, response_text=text,
+                                        status=status, is_json=is_json, gzip=was_gzip)
+            return resp, text, response, is_json
+
     def _call_serial(self, route: str, data: dict | None = None) -> dict:
         from .maintenance import service as maintenance_service
         self._ensure_connection_state()
@@ -449,72 +525,13 @@ class GameClient:
             )
         else:
             self.record_route(route)
-        if login:
-            log.info("[game->] %s request body suppressed (login)", route)
-        else:
-            log.info("[game->] %s %s", route, format_payload(payload))
+        request_log = "request body suppressed (login)" if login else format_payload(payload)
         bulletin_token = maintenance_service.observation_token()
-        try:
-            resp = self._request_http("PUT", config.GAME_ROUTER, game_route=route, content=body)
-        except (httpx.ProxyError, httpx.ConnectError) as e:
-            # 代理连不上（用户关了代理软件，系统设置/短期缓存尚未更新）。
-            # 游戏后端登录后可直连，故自动改直连重试一次——同浏览器的容错表现。
-            if not self._proxy:
-                self.update_request_history(history_id, error=str(e))
-                raise  # 本来就是直连还失败，说明是真的网络问题
-            self._proxy = ""
-            self._client = self._build_client("")
-            try:
-                resp = self._request_http("PUT", config.GAME_ROUTER, game_route=route, content=body)
-            except Exception as retry_error:
-                self.update_request_history(history_id, error=str(retry_error))
-                raise
-        except Exception as error:
-            self.update_request_history(history_id, error=str(error))
-            raise
-        raw = resp.content
-        was_gzip = raw[:2] == b"\x1f\x8b"
-        if was_gzip:
-            raw = gzip.decompress(raw)
-        text = raw.decode("utf-8", "replace")
+        resp, text, body, is_json = self._exchange(route, body, request_log, history_id)
         # The game normally returns this marker as plain text, but a gateway
         # may wrap it in a JSON string/object. Inspect the raw body first so
         # every response shape disconnects the local session consistently.
         duplicate_login = is_duplicate_login_message(text)
-        try:
-            body = json.loads(text)
-        except json.JSONDecodeError:
-            # 游戏后端对业务状态用明文 'Msg_Msg'(重复) 返回。去重成单条。
-            msg = text.strip()
-            half = len(msg) // 2
-            if len(msg) % 2 == 1 and msg[:half] == msg[half + 1:] and msg[half] == "_":
-                msg = msg[:half]
-            self.update_request_history(
-                history_id,
-                response_text=text,
-                status=resp.status_code,
-                is_json=False,
-                gzip=was_gzip,
-            )
-            _log_game_response(route, resp.status_code, text, is_json=False)
-            if maintenance_service.observe_response(text):
-                self._mark_disconnected("maintenance")
-                raise MaintenanceError("游戏维护中，任务已停止，等待维护结束后自动重登")
-            if duplicate_login or is_duplicate_login_message(msg):
-                self._mark_disconnected("duplicate_login")
-                log.warning("[game] %s returned Duplicate Login; connection marked disconnected", route)
-                raise DuplicateLoginError("Duplicate Login")
-            resp.raise_for_status()
-            raise GameMessage(msg)
-        self.update_request_history(
-            history_id,
-            response=body,
-            response_text=text,
-            status=resp.status_code,
-            is_json=True,
-            gzip=was_gzip,
-        )
-        _log_game_response(route, resp.status_code, body)
         if maintenance_service.observe_response(body):
             self._mark_disconnected("maintenance")
             raise MaintenanceError("游戏维护中，任务已停止，等待维护结束后自动重登")
@@ -523,6 +540,13 @@ class GameClient:
             log.warning("[game] %s returned Duplicate Login; connection marked disconnected", route)
             raise DuplicateLoginError("Duplicate Login")
         resp.raise_for_status()
+        if not is_json:
+            # The server may duplicate a business message as 'Msg_Msg'.
+            msg = text.strip()
+            half = len(msg) // 2
+            if len(msg) % 2 == 1 and msg[:half] == msg[half + 1:] and msg[half] == "_":
+                msg = msg[:half]
+            raise GameMessage(msg)
         # 增量维护本地货币/背包：几乎每个操作响应的 Drop.Items[] 和 CostItems[] 都带
         # NowItem（该物品操作后的绝对新余额）。把它写回缓存 ItemContainer，状态栏就能
         # 零额外请求地反映工具自己领取/购买/花费的结果（游戏没有单独查背包的接口）。
@@ -532,11 +556,29 @@ class GameClient:
                 from .resource_update import service as resource_service
                 resource_service.observe(body, token=bulletin_token)
             self._apply_now_items(body)
+            if route == "TeamSettingHandler.SaveTeamSetting":
+                self._apply_saved_team(body)
             self._apply_commodity_record(body)
             self._apply_store_records(body)
             self._apply_quest_updates(body)
             self._apply_account_status_updates(body)
+            if route != "MailHandler.QueryNewestMails":
+                self._observe_mail_hint(body)
         return body
+
+    def _observe_mail_hint(self, body: dict):
+        results = body.get("Results")
+        if body.get("HasMail") is not True and not (
+                isinstance(results, list)
+                and any(isinstance(row, dict) and row.get("HasMail") is True for row in results)):
+            return
+        hint = getattr(self, "_mail_hint", None)
+        # Preserve the first deadline while making a signal during a query
+        # distinguishable from the one that started it.
+        self._mail_hint = (hint[0] if hint else int(time.time() * 1000) + 2000,)
+        callback = getattr(self, "mail_update_callback", None)
+        if callable(callback):
+            callback()
 
     def apply_scene_reward(self, body: dict):
         """Merge confirmed WebSocket settlement using the HTTP inventory rules.
@@ -548,19 +590,18 @@ class GameClient:
         if not isinstance(state, dict) or not isinstance(body, dict):
             return
         game_clock.sync(self, body)
-        self._apply_now_items(body)
+        self._ensure_request_transport()
+        with self._call_serial_lock:
+            self._apply_now_items(body)
         self._apply_quest_updates(body)
         self._apply_account_status_updates(body)
+        self._observe_mail_hint(body)
         for source, target in (("AccountInfo", "Info"), ("AccountSaveData", "AccountSaveData")):
             if isinstance(body.get(source), dict):
                 state.setdefault(target, {}).update(deepcopy(body[source]))
         for key in ("GotStars", "HasMail"):
             if key in body:
                 state[key] = body[key]
-
-        def identifier(row):
-            value = row.get("_id")
-            return value.get("$oid") if isinstance(value, dict) else value
 
         def merge(container, field, updates, key):
             if not isinstance(updates, list):
@@ -578,26 +619,28 @@ class GameClient:
                 else:
                     current.update(deepcopy(update))
 
-        merge("RoleDataContainer", "Roles", body.get("Roles"), identifier)
         scene = body.get("SceneData")
         merge("SceneDataContainer", "Scenes", [scene] if isinstance(scene, dict) else [], lambda row: row.get("StaticID"))
         merge("BattlePassDataContainer", "BattlePassDataList", body.get("BattlePassList"), lambda row: row.get("ActivityID"))
+
+    def _apply_line_role_updates(self, updates):
         # Line-role identity is nested in Info, unlike combat role instances.
-        if isinstance(body.get("LineRoleDatas"), list):
-            rows = state.setdefault("LineRoleDataContainer", {}).setdefault("RoleList", [])
-            by_id = {row.get("Info", {}).get("StaticID"): row for row in rows if isinstance(row, dict)}
-            for update in body["LineRoleDatas"]:
-                sid = (update.get("Info") or {}).get("StaticID") if isinstance(update, dict) else None
-                if not sid:
-                    continue
-                current = by_id.get(sid)
-                if current is None:
-                    current = deepcopy(update)
-                    rows.append(current)
-                    by_id[sid] = current
-                else:
-                    current.setdefault("Info", {}).update(deepcopy(update["Info"]))
-                    current.update({key: deepcopy(value) for key, value in update.items() if key != "Info"})
+        if not isinstance(updates, list) or not updates:
+            return
+        rows = self.account_state.setdefault("LineRoleDataContainer", {}).setdefault("RoleList", [])
+        by_id = {row.get("Info", {}).get("StaticID"): row for row in rows if isinstance(row, dict)}
+        for update in updates:
+            sid = (update.get("Info") or {}).get("StaticID") if isinstance(update, dict) else None
+            if not sid:
+                continue
+            current = by_id.get(sid)
+            if current is None:
+                current = deepcopy(update)
+                rows.append(current)
+                by_id[sid] = current
+            else:
+                current.setdefault("Info", {}).update(deepcopy(update["Info"]))
+                current.update({key: deepcopy(value) for key, value in update.items() if key != "Info"})
 
     def _apply_account_status_updates(self, body: dict):
         """Merge partial server-status updates without removing login-only states."""
@@ -765,8 +808,13 @@ class GameClient:
         self._ensure_inventory_state()
         with self._inventory_lock:
             self.account_state = state
+            self._mail_hint = None
+            self._mail_query_due_ms = 0
+            self._mail_recovery_ids = set()
+            self._mail_revision = getattr(self, "_mail_revision", 0) + 1
             self._activity_pending = None
             self._equipment_sale_pending = set()
+            self._inventory_sale_pending = set()
             self._reset_inventory_locked(state)
             game_clock.sync(self, state, reset=True)
 
@@ -844,6 +892,60 @@ class GameClient:
                 "removed": [],
             }
 
+    def _merge_instance_updates(self, container, field, removed, updates):
+        updates = [row for row in updates if _instance_id(row)]
+        if not removed and not updates:
+            return
+        data = self.account_state.setdefault(container, {})
+        rows = [row for row in data.get(field) or [] if _instance_id(row) not in removed]
+        by_id = {_instance_id(row): row for row in rows if _instance_id(row)}
+        for update in updates:
+            key = _instance_id(update)
+            if key in removed:
+                continue
+            current = by_id.get(key)
+            if current is None:
+                current = deepcopy(update)
+                by_id[key] = current
+                rows.append(current)
+            else:
+                current.update(deepcopy(update))
+        data[field] = rows
+
+    def _apply_saved_team(self, settlement):
+        team = (settlement.get("Request") or {}).get("Team")
+        if not isinstance(team, dict) or not isinstance(team.get("TeamSetting"), dict):
+            return
+        team_id = team.get("ID")
+        if not team_id or not isinstance(team["TeamSetting"].get("RolePosMap"), dict):
+            return
+        teams = self.account_state.setdefault("Teams", {})
+        if team_id == "PVPDefence":
+            teams["PVPDefendTeam"] = deepcopy(team)
+            return
+        rows = teams.setdefault("Settings", [])
+        for i, saved in enumerate(rows):
+            if saved.get("ID") == team_id:
+                rows[i] = deepcopy(team)
+                return
+        rows.append(deepcopy(team))
+
+    def _apply_character_inventory(self, settlement):
+        # Only Drop contains newly owned instances. VirtualDrop may describe a
+        # duplicate the server already converted into materials during a draw.
+        entries = (settlement.get("Drop") or {}).get("Items") or []
+        roles = [entry.get("RoleData") for entry in entries if isinstance(entry, dict)]
+        roles.extend(settlement.get("Roles") or [])
+        self._merge_instance_updates("RoleDataContainer", "Roles", _instance_costs(settlement, "RoleData"), roles)
+        self._apply_line_role_updates(settlement.get("LineRoleDatas"))
+        artifacts = [entry.get("Artifact") for entry in entries if isinstance(entry, dict)]
+        artifacts.extend((settlement.get("Artifact"), settlement.get("NewArtifact")))
+        self._merge_instance_updates("Artifacts", "Datas", _instance_costs(settlement, "Artifact"), artifacts)
+        # Existing equipment can move between roles; its current owner also
+        # participates in deciding whether a role can be sold.
+        equips = [*(settlement.get("NewEquips") or []), settlement.get("Equip")]
+        self._merge_instance_updates("EquipmentContainer", "Datas", (), equips)
+
     def _apply_now_items(self, body: dict):
         """Merge confirmed balances only, once per response, including batch rewards."""
         if not isinstance(body, dict) or not isinstance(getattr(self, "account_state", None), dict):
@@ -855,7 +957,11 @@ class GameClient:
                                 if isinstance(results, list) else [])
         from .equipment_sale import merge_settlement
         for settlement in settlements:
-            merge_settlement(self.account_state, settlement)
+            equipment_dropped = merge_settlement(self.account_state, settlement)
+            self._apply_character_inventory(settlement)
+            on_equipment = getattr(self, 'equipment_drop_callback', None)
+            if equipment_dropped and callable(on_equipment):
+                on_equipment()
             self._update_collect_book(settlement)
             drop = settlement.get("Drop")
             record = settlement.get("CommodityRecord")
@@ -968,6 +1074,59 @@ class GameClient:
         if extra:
             d.update(extra)
         return d
+
+    def sell_roles(self, ids: list[str]) -> dict:
+        """Transmit one reviewed batch from RoleSellPanel (at most 12)."""
+        return self._sell_instances("RoleData", ids)
+
+    def sell_artifacts(self, ids: list[str]) -> dict:
+        return self._sell_instances("Artifact", ids)
+
+    def _sell_instances(self, kind: str, ids: list[str]) -> dict:
+        if not ids or any(not isinstance(key, str) or not key for key in ids) or len(set(ids)) != len(ids):
+            raise InventorySaleError("分解清单无效，请重新预览")
+        if kind == "RoleData" and len(ids) > 12:
+            raise InventorySaleError("每批最多传送 12 名团员")
+        self._ensure_request_transport()
+        with self._call_serial_lock:
+            state = self.account_state or {}
+            requested = set(ids)
+            if not hasattr(self, "_inventory_sale_pending"):
+                self._inventory_sale_pending = set()
+            pending = self._inventory_sale_pending
+            if not requested.isdisjoint(pending):
+                raise InventorySaleError("上次分解结果待重新登录同步")
+            if kind == "RoleData":
+                rows = (state.get("RoleDataContainer") or {}).get("Roles") or []
+                route = "RoleHandler.SellRoles"
+            else:
+                rows = (state.get("Artifacts") or {}).get("Datas") or []
+                route = "ArtifactHandler.SellArtifacts"
+            inventory = {_instance_id(row): row for row in rows}
+            if not requested.issubset(inventory):
+                raise InventorySaleError("库存已变化，请重新预览")
+            if kind == "RoleData":
+                payload = {"RoleIDs": ids}
+            else:
+                from .tasks import _to_send_format
+                payload = {"CostItems": [{"DropID": "", "DropIndex": 0,
+                                          "Artifact": _to_send_format(inventory[key])} for key in ids]}
+            data = self._auth_data(payload)
+            pending.update(requested)
+            try:
+                result = self.call(route, data)
+            except (DuplicateLoginError, MaintenanceError):
+                raise  # The connection was closed; login installs a fresh baseline.
+            except (GameMessage, TaskDeferred) as error:
+                pending.difference_update(requested)
+                raise InventorySaleError(str(error)) from error
+            except Exception as error:
+                raise InventorySaleError(f"本批分解结果待重新登录同步：{error}") from error
+            confirmed = requested & _instance_costs(result, kind) if isinstance(result, dict) else set()
+            pending.difference_update(confirmed)
+            if confirmed != requested:
+                raise InventorySaleError("部分实例缺少分解回执，待重新登录同步", len(confirmed))
+            return result
 
     # ---- 登录握手 ----
     def bootstrap(self) -> dict:

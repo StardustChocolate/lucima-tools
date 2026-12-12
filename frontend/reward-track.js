@@ -40,13 +40,13 @@ function renderRewardTracks(host, html, scope) {
   }
 }
 
-function rewardItemsHTML(rewards) {
+function rewardItemsHTML(rewards, icon = itemIcon) {
   return (rewards || []).map(reward => `<span class="reward-icon" title="${filterEscape(reward.name)} ×${reward.count}">
-    <img src="${itemIcon(filterEscape(reward.item))}" alt="${filterEscape(reward.name)}" loading="lazy"><span>×${reward.count}</span>
+    <img src="${filterEscape(icon(reward.item))}" alt="${filterEscape(reward.name)}" loading="lazy"><span>×${reward.count}</span>
   </span>`).join('');
 }
 
-function rewardTrackHTML(tiers, points, { label = '累计积分', key = '' } = {}) {
+function rewardTrackHTML(tiers, points, { label = '累计积分', key = '', icon = itemIcon } = {}) {
   if (!tiers.length) return '';
   const first = tiers[0].target, total = tiers[tiers.length - 1].target;
   const span = total - first;
@@ -66,7 +66,7 @@ function rewardTrackHTML(tiers, points, { label = '累计积分', key = '' } = {
         const caption = tier.label || tier.target.toLocaleString();
         const title = `${tier.label || caption + ' 积分'} · ${labels[mode]}：${(tier.rewards || []).map(r => `${r.name} ×${r.count}`).join('、')}`;
         return `<div class="reward-tier ${mode}" style="left:${position}%" tabindex="0" title="${filterEscape(title)}" aria-label="${filterEscape(title)}">
-          <div class="reward-tier-icons">${rewardItemsHTML(tier.rewards)}</div>
+          <div class="reward-tier-icons">${rewardItemsHTML(tier.rewards, icon)}</div>
           <span class="reward-node">${mode === 'claimed' ? '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 8 2.5 2.5L12 5"/></svg>' : ''}</span>
           <span class="reward-target">${filterEscape(caption)}</span>
         </div>`;

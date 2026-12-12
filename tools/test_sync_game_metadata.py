@@ -43,6 +43,7 @@ class GameMetadataTests(unittest.TestCase):
         for name in set(TABLE_FIELDS) - {"Role", "Skill", "Equipment"}:
             self.write_table(name, TABLE_FIELDS[name], [])
         self.write_table("PublicVariable", TABLE_FIELDS["PublicVariable"], [{"ID": "GuildWarLessLV", "VALUE": "6"}])
+        self.write_table("Mail", ("ID", "Message"), [{"ID": "GuildEnergy50", "Message": "T_Mail_Message_GuildEnergy30"}])
         self.write_table("Activity", TABLE_FIELDS["Activity"], [{"ID": "Version_GVG"}])
         self.write_table("AIAction", TABLE_FIELDS["AIAction"], [{"ID": "TestAI", "Priority": "1", "SkillIndex": "0", "TargetSetting1": '{Type:"LessHP"}'}])
         self.write_json(self.source / "文本/本地化/loc_CHS_FINAL.json", {"T_Item_Name_E0391": "<color=#fff>游戏原名</color>"})
@@ -76,6 +77,7 @@ class GameMetadataTests(unittest.TestCase):
     def test_official_level_and_identity_replace_legacy_metadata(self):
         outputs, report = metadata.build_metadata(self.source, previous_root=self.previous)
         self.assertEqual(outputs[metadata.GAME_CONFIG_PATH]["itemRecoverySeconds"], {"3": 300, "4": 3600})
+        self.assertEqual(outputs[metadata.GAME_CONFIG_PATH]["mailMessageKeys"], {"GuildEnergy50": "T_Mail_Message_GuildEnergy30"})
         static = outputs[metadata.STATIC_PATH]
         self.assertEqual(static["version"], "ark2-test-current")
         self.assertEqual(static["skills"]["H105S1"]["SP"], "-20")
@@ -91,6 +93,45 @@ class GameMetadataTests(unittest.TestCase):
         self.assertEqual(equipment["EN0001"]["img"], "")
         self.assertEqual(equipment["EN0001"]["name"], "")
         self.assertIn("EN0001", report["equipment"]["missing_names"])
+
+    def test_anniversary_catalog_is_rebuilt_from_official_quests_and_drop_tables(self):
+        fixture = json.loads((Path(__file__).parent / 'fixtures/anniversary.json').read_text(encoding='utf-8'))
+        source = fixture['source']
+        self.write_table('Quest', tuple(source['quests'][0]), source['quests'])
+        self.write_table('Drop', tuple(source['drops'][0]), source['drops'])
+        activity_fields = tuple(dict.fromkeys((*TABLE_FIELDS['Activity'], 'Type')))
+        self.write_table('Activity', activity_fields, [{'ID': 'Version_GVG'}, *source['activities']])
+        self.write_evidence()
+        outputs, _ = metadata.build_metadata(self.source, previous_root=self.previous)
+        event = outputs[metadata.GAME_CONFIG_PATH]['anniversary']['activities']['Carnival03']
+        self.assertEqual(event['questId'], 'Carnival3')
+        self.assertEqual(len(event['quests']), 5)
+        self.assertEqual([tier['target'] for tier in event['tiers']], list(range(5, 71, 5)))
+        self.assertEqual(event['tiers'][0]['rewards'][0]['item'], 'B056')
+
+    def test_summon_catalog_compiles_official_role_and_artifact_stars(self):
+        roles = metadata.load_table(self.source, 'Role', ('ID',))
+        for role in roles.values():
+            role['InitStar'] = '4' if role['IsHero'] == '1' else ''
+        self.write_table('Role', tuple(next(iter(roles.values()))), list(roles.values()))
+        self.write_table('Artifact', TABLE_FIELDS['Artifact'], [{'ID': 'A0999', 'Star': '3'}])
+        goods = {'ID': 'NewPool', 'Store': 'Summon', 'ActivityID': 'NewPool', 'Drops': 'NewDrop',
+                 'GuaranteedRoleIDs': 'H105', 'PriceItemID': '5', 'Price': '5'}
+        self.write_table('Commodity', tuple(goods), [goods])
+        self.write_table('Drop', ('DropID', 'TagString'), [{'DropID': 'NewDrop', 'TagString': 'A0999'}])
+        self.write_table('ServerStatus', ('ID', 'Type', 'Value', 'ConditionValue'), [{'ID': 'Other', 'Type': 'Other'}])
+        self.write_table('Activity', (*TABLE_FIELDS['Activity'], 'Type', 'SummonArtifactID'), [
+            {'ID': 'Version_GVG'}, {'ID': 'NewPool', 'Type': 'SummonPickUp', 'SummonArtifactID': 'A0999'}])
+        self.write_evidence()
+        evidence = self.source / "文本/文本提取报告.json"
+        report = json.loads(evidence.read_bytes())
+        self.write_json(evidence, {**report, "catalog": "catalog_123456.json"})
+        outputs, _ = metadata.build_metadata(self.source, previous_root=self.previous)
+        summon = outputs[metadata.GAME_CONFIG_PATH]['gacha']
+        self.assertEqual(summon['catalog'], 'catalog_123456')
+        self.assertEqual(summon['stars'], {'H105': 4, 'A0999': 3})
+        self.assertEqual(summon['pools']['NewPool']['roles'][0]['star'], 4)
+        self.assertEqual(summon['pools']['NewPool']['artifacts'][0]['star'], 3)
 
     def test_activity_scenes_bundle_wave_and_story_team_at_any_stage(self):
         self.write_table("Scene", TABLE_FIELDS["Scene"], [{
@@ -108,6 +149,23 @@ class GameMetadataTests(unittest.TestCase):
         self.assertEqual([wave["Ms"][0]["LV"] for wave in scene["Waves"]], [40, 41, 42])
         self.assertEqual(scene["MyCampTeam"]["Ms"][0]["M"], "H105")
         self.assertEqual(scene["RoleStatusInfo1"]["Conditions"][0]["Value1"], 0)
+
+    def test_main_story_catalog_keeps_main_route_and_chapter_gates(self):
+        self.write_table("Chapter", ("ID", "ActivityIDs"), [{"ID": "2_1", "ActivityIDs": "Version_Chapter11"}])
+        self.write_table("Scene", TABLE_FIELDS["Scene"], [
+            {"ID": "2_1_1", "Chapter": "2_1", "IsStoryMainLine": "TRUE", "PreScene": "1_10_10"},
+            {"ID": "2_1_2", "Chapter": "2_1", "IsStoryMainLine": "TRUE", "PreScene": "2_1_1",
+             "ServerBattle": "TRUE", "WaveInfoJsonString": '{Ms:[{M:"1",Pos:3,LV:40}]}'},
+            {"ID": "2_1_11", "Chapter": "2_1", "PreScene": "2_1_1"},
+        ])
+        self.write_evidence()
+        outputs, _ = metadata.build_metadata(self.source, previous_root=self.previous)
+        story = outputs[metadata.BATTLE_PATH]["tables"]["MainStory"]
+        self.assertEqual(set(story), {"2_1_1", "2_1_2", "2_1_11"})
+        self.assertEqual(story["2_1_1"]["ActivityIDs"], ["Version_Chapter11"])
+        self.assertEqual(story["2_1_2"]["Waves"][0]["Ms"][0]["M"], "1")
+        self.assertFalse(story["2_1_2"]["sideStory"])
+        self.assertTrue(story["2_1_11"]["sideStory"])
 
     def test_shared_config_refreshes_from_source_and_rejects_missing_parameters(self):
         self.write_table("PublicVariable", TABLE_FIELDS["PublicVariable"], [{"ID": "GuildWarLessLV", "VALUE": "7"}])

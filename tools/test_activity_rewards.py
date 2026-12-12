@@ -72,6 +72,9 @@ class ActivityRewardTests(unittest.TestCase):
         self.assertTrue(result['ok'])
         self.assertEqual(result['claimedIds'], ['BranchH806_1', 'BranchH806'])
         self.assertEqual(result['items'], {'2': 100})
+        track, = rewards.status(self.state)['story']['tracks']
+        self.assertEqual(track['progress'], 2)
+        self.assertEqual([tier['state'] for tier in track['tiers']], ['claimed', 'claimed'])
 
     def test_claims_only_unlocked_achievements_and_checks_server_confirmation(self):
         self.client.call = self.respond

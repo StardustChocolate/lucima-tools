@@ -5,13 +5,13 @@ from contextvars import ContextVar
 import hashlib
 
 from . import runtime_data
+from .chip_craft import reserve_counts
 from .game_client import GameError, GameMessage
 
 LEVEL_STARTS = (1, 29, 43, 58, 72, 85, 86)
 ENHANCE_STARTS = (0, 1, 10, 13)
 PRICE_HALVES = (2, 3, 4, 6, 10)
 SALE_BATCH_SIZE = 200
-CHIP_RESERVE = {2: 36, 3: 2}  # 70级 +0 稀有、史诗，跨部位合计。
 POWDER = dict(Weapon='EC14', Head='EC24', Body='EC34', Necklace='EC44', Ring='EC54', Shoes='EC64')
 _active_batch = ContextVar('equipment_drop_batch', default=None)
 
@@ -72,12 +72,13 @@ def merge_settlement(state, settlement):
     drops = {equipment_id(e.get('Equipment')): e['Equipment'] for e in
              (settlement.get('Drop') or {}).get('Items') or [] if isinstance(e, dict) and equipment_id(e.get('Equipment'))}
     if not costs and not drops:
-        return
+        return False
     container = state.setdefault('EquipmentContainer', {})
     inventory = [row for row in container.get('Datas') or [] if equipment_id(row) not in costs]
     existing = {equipment_id(row) for row in inventory}
     inventory.extend(row for key, row in drops.items() if key not in existing)
     container['Datas'] = inventory
+    return bool(drops)
 
 
 def quote(row, data):
@@ -106,7 +107,8 @@ def candidates(client, groups, only=None):
     pending = getattr(client, '_equipment_sale_pending', set())
     reserve_chips = groups.get('reserveChips', False)
     stock = Counter()
-    chip_candidates = {tier: [] for tier in CHIP_RESERVE}
+    reserve = reserve_counts(client.account_state or {}) if reserve_chips else None
+    chip_candidates = {2: [], 3: []}
     result = []
     for row in (client.account_state or {}).get('EquipmentContainer', {}).get('Datas', []):
         key = equipment_id(row)
@@ -118,7 +120,7 @@ def candidates(client, groups, only=None):
         item = quote(row, data)
         if not item:
             continue
-        chip_material = reserve_chips and item['level'] == 70 and item['enhance'] == 0 and item['tier'] in CHIP_RESERVE
+        chip_material = reserve_chips and item['level'] == 70 and item['enhance'] == 0 and item['tier'] in chip_candidates
         if chip_material:
             stock[item['tier']] += 1
         if not in_scope:
@@ -131,7 +133,7 @@ def candidates(client, groups, only=None):
             else:
                 result.append(item)
     for tier, items in chip_candidates.items():
-        surplus = max(0, stock[tier] - CHIP_RESERVE[tier])
+        surplus = max(0, stock[tier] - reserve[tier]) if reserve else 0
         result.extend(sorted(items, key=lambda item: item['id'], reverse=True)[:surplus])
     return sorted(result, key=lambda item: item['id'])
 

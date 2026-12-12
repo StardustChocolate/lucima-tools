@@ -13,8 +13,9 @@ class EncyclopediaSearchUiTests(unittest.TestCase):
         cls.playwright = sync_playwright().start()
         cls.browser = cls.playwright.chromium.launch(headless=True)
         app = (ROOT / "frontend/app.js").read_text(encoding="utf-8")
-        state = app[app.index("const ENCYCLOPEDIA_STATE ="):app.index("let encyclopediaIndexPending =")]
+        state = app[app.index("const ENCYCLOPEDIA_ALL_ICON ="):app.index("let encyclopediaIndexPending =")]
         filters = app[app.index("function characterMatchesFilter("):app.index("function characterStatusIconsHTML(")]
+        controls = app[app.index("function encyclopediaFilterButtonHTML("):app.index("function renderEncyclopediaFilters(")]
         grid = app[app.index("function encyclopediaFilteredIndex()"):app.index("function setEncyclopediaMode(")]
         cls.script = "\n".join((
             "const $ = id => document.getElementById(id);",
@@ -22,6 +23,7 @@ class EncyclopediaSearchUiTests(unittest.TestCase):
             state,
             "let encyclopediaSearchTimer = null;",
             filters,
+            controls,
             grid,
         ))
 
@@ -87,6 +89,28 @@ class EncyclopediaSearchUiTests(unittest.TestCase):
         }""")
         self.assertEqual(result, {"alias": ["H001"], "pinyin": []})
 
+    def test_picker_and_encyclopedia_share_new_filter_groups_and_search(self):
+        result = self.page.evaluate("""() => {
+          CHARACTER_FILTER_GROUPS.push({type:'origin', label:'出身', options:[
+            {id:'ALL', label:'全部', icon:''}, {id:'test', label:'测试', icon:''}
+          ]});
+          const filters = {statuses:[]};
+          const getSelection = scope => {
+            const host = document.createElement('div');
+            renderCharacterFilterGroups(host, filters, scope, 'characters');
+            return host.querySelector(`[data-${scope}-filter="origin"][aria-pressed="true"]`).dataset.value;
+          };
+          const initial = getSelection('abyss');
+          updateCharacterFilter(filters, 'origin', 'test');
+          const matches = characterListMatcher(filters, 'xia ni', ENCYCLOPEDIA_STATE.search);
+          const role = {...ENCYCLOPEDIA_STATE.index[0], origin:'test'};
+          return {initial, picker:getSelection('abyss'), book:getSelection('encyclopedia'),
+            match:matches(role), different:matches({...role, origin:'other'}),
+            unrelatedSearch:matches({...role, id:'H002'})};
+        }""")
+        self.assertEqual(result, {"initial":"ALL", "picker":"test", "book":"test", "match":True,
+                                  "different":False, "unrelatedSearch":False})
+
     def test_search_input_updates_results_and_clear_restores_list(self):
         result = self.page.evaluate("""async () => {
           bindEncyclopediaSearch();
@@ -110,7 +134,7 @@ class EncyclopediaSearchUiTests(unittest.TestCase):
     def test_search_and_counts_share_a_stable_row_on_mobile_and_desktop(self):
         source = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
         start = source.index('<div class="encyclopedia-search-row">')
-        end = source.index('<div class="encyclopedia-filter-group">', start)
+        end = source.index('<div class="encyclopedia-filter-groups"', start)
         header = source[start:end]
         self.page.set_content('<html data-theme="dark"><body><main style="padding:12px">'
                               '<div class="encyclopedia-filter-panel">' + header + '</div></main></body></html>')

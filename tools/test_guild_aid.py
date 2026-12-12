@@ -144,7 +144,7 @@ class GuildAidTests(unittest.TestCase):
         patch("httpx.Client.request", side_effect=AssertionError("No live requests")).start()
         self.client = AidClient()
         self.acc = accounts.Account("aid@example.invalid", self.client, None)
-        self.acc.toggles["guild_auto_aid"] = True
+        self.acc.toggles = {"guild_auto_aid": True}
         self.acc.params["guild_auto_aid"] = {"request": True, "item": "CR54", "hunt": True, "element": True}
         self.aid = GuildAidService(GuildService(self.client, self.acc.guild_runtime))
 

@@ -1,14 +1,53 @@
 """Offline logging regressions: keep login diagnostics without credential values."""
 from copy import deepcopy
 import gzip
+import io
 import json
+import logging
+import re
+import threading
 import unittest
 from unittest.mock import Mock
 
 import httpx
 
 from backend.game_client import DuplicateLoginError, GameClient, GameMessage
-from backend.logutil import REDACTED, format_payload, redact
+from backend.logutil import REDACTED, _ConsoleHandler, format_payload, redact
+
+
+class ConsoleLoggingTests(unittest.TestCase):
+    def test_paused_console_does_not_block_log_producers(self):
+        writing = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def paused_write(_message):
+            writing.set()
+            release.wait(5)
+
+        stream = Mock(write=paused_write)
+        console = _ConsoleHandler(stream)
+        file_output = io.StringIO()
+        logger = logging.Logger('paused-console-test', level=logging.INFO)
+        logger.addHandler(logging.StreamHandler(file_output))
+        logger.addHandler(console)
+
+        def produce_logs():
+            for i in range(300):
+                logger.info('scheduler step %d', i)
+            finished.set()
+
+        producer = threading.Thread(target=produce_logs, daemon=True)
+        try:
+            producer.start()
+            self.assertTrue(writing.wait(1))
+            self.assertTrue(finished.wait(1), 'logging stalled behind the console writer')
+            self.assertEqual(len(file_output.getvalue().splitlines()), 300)
+            self.assertIn('scheduler step 299', file_output.getvalue())
+        finally:
+            console.close()
+            release.set()
+            producer.join(timeout=2)
 
 
 class LoginLoggingTests(unittest.TestCase):
@@ -25,6 +64,19 @@ class LoginLoggingTests(unittest.TestCase):
         self.client._request_http.return_value = httpx.Response(
             status, content=raw, request=httpx.Request('PUT', 'https://example.invalid/router'))
 
+    def assert_trace_pair(self, lines, route, result_marker, attempt=1):
+        self.assertEqual(len(lines), 2, lines)
+        outgoing, result = lines
+        self.assertIn(f'[game->] {route} ', outgoing)
+        self.assertIn(f'{result_marker} {route} ', result)
+        request_id = re.search(r'\brequest_id=(\S+)', outgoing)
+        self.assertIsNotNone(request_id, outgoing)
+        self.assertRegex(result, rf'\brequest_id={re.escape(request_id[1])}(?=\s|$)')
+        for line in lines:
+            self.assertRegex(line, rf'\battempt={attempt}\b')
+        self.assertRegex(result, r'\belapsed_ms=\d+')
+        return request_id[1]
+
     def test_full_login_snapshot_is_logged_and_response_is_unchanged(self):
         body = {
             'AID': 'private-aid', 'SessionID': 'private-session',
@@ -39,6 +91,7 @@ class LoginLoggingTests(unittest.TestCase):
         self.response(body, compressed=True)
         with self.assertLogs('lucima', level='INFO') as trace:
             result = self.client.call('AccountHandler.Login', {'Token': 'private-request'})
+        self.assert_trace_pair(trace.output, 'AccountHandler.Login', '[game<-]')
         response = next(line for line in trace.output if '[game<-]' in line)
         self.assertIn('AccountHandler.Login HTTP 200', response)
         self.assertNotIn('suppressed', response)
@@ -128,10 +181,64 @@ class LoginLoggingTests(unittest.TestCase):
         self.response({'ok': True, 'SessionID': 'private-session'})
         with self.assertLogs('lucima', level='INFO') as trace:
             self.client.call('ServerStatusHandler.Query', {'AID': 'private-aid'})
+        self.assert_trace_pair(trace.output, 'ServerStatusHandler.Query', '[game<-]')
         output = '\n'.join(trace.output)
         self.assertIn('ServerStatusHandler.Query HTTP 200', output)
         self.assertNotIn('private-aid', output)
         self.assertNotIn('private-session', output)
+
+    def test_separate_clients_receive_distinct_ids_and_transport_failures(self):
+        route = 'MailHandler.QueryNewestMails'
+        ids = []
+        for error in (httpx.ReadTimeout(''), httpx.ReadError('Token=private-test-secret; connection reset')):
+            with self.subTest(exception=type(error).__name__):
+                client = GameClient.__new__(GameClient)
+                client._sync_proxy = Mock()
+                client._proxy = ''
+                client._request_http = Mock(side_effect=error)
+                with self.assertLogs('lucima', level='INFO') as trace, self.assertRaises(type(error)) as raised:
+                    client.call(route, {'MailID': 'cursor'})
+                self.assertIs(raised.exception, error)
+                ids.append(self.assert_trace_pair(trace.output, route, '[game!]'))
+                result = trace.output[-1]
+                self.assertIn('stage=transport', result)
+                self.assertIn(f'error_type={type(error).__name__}', result)
+                self.assertNotIn('private-test-secret', result)
+        self.assertNotEqual(ids[0], ids[1])
+
+    def test_proxy_fallback_logs_each_attempt_under_same_request_id(self):
+        route = 'MailHandler.QueryNewestMails'
+        for direct_fails in (False, True):
+            with self.subTest(direct_fails=direct_fails):
+                self.client._proxy = 'http://proxy.invalid'
+                self.client._build_client = Mock()
+                self.response({'Mails': []})
+                direct = httpx.ReadTimeout('') if direct_fails else self.client._request_http.return_value
+                self.client._request_http.side_effect = [httpx.ProxyError('proxy unavailable'), direct]
+                with self.assertLogs('lucima', level='INFO') as trace:
+                    if direct_fails:
+                        with self.assertRaises(httpx.ReadTimeout):
+                            self.client.call(route)
+                    else:
+                        self.assertEqual(self.client.call(route), {'Mails': []})
+                self.assertEqual(len(trace.output), 4, trace.output)
+                first = self.assert_trace_pair(trace.output[:2], route, '[game!]')
+                self.assertIn('error_type=ProxyError', trace.output[1])
+                self.assertIn('retry=direct', trace.output[1])
+                second = self.assert_trace_pair(trace.output[2:], route, '[game!]' if direct_fails else '[game<-]', 2)
+                self.assertEqual(first, second)
+                self.client._build_client.assert_called_once_with('')
+
+    def test_truncated_gzip_logs_decode_failure_and_received_http_status(self):
+        route = 'MailHandler.QueryNewestMails'
+        self.response(gzip.compress(b'{"Token":"private-test-secret"}')[:-5])
+        with self.assertLogs('lucima', level='INFO') as trace, self.assertRaises(EOFError):
+            self.client.call(route)
+        self.assert_trace_pair(trace.output, route, '[game!]')
+        self.assertIn('stage=decode', trace.output[-1])
+        self.assertIn('error_type=EOFError', trace.output[-1])
+        self.assertIn('HTTP 200', trace.output[-1])
+        self.assertNotIn('private-test-secret', trace.output[-1])
 
 
 class TextRedactionTests(unittest.TestCase):

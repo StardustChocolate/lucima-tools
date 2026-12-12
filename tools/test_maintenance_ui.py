@@ -49,7 +49,7 @@ class MaintenanceUITests(unittest.TestCase):
           const starSourceRunning = {alpha:true, beta:true}, starSourceStopRequested = {};
           const customizedEquipRunning = {alpha:true, beta:true}, customizedEquipStopRequested = {};
           const sweepRunning = {alpha:true, beta:true}, sweepStopRequested = {};
-          const actRunning = {alpha:true, beta:true}, actStopRequested = {};
+          const actRunning = {alpha:true, beta:true}, actStopReason = {};
           const DEV_LOOP_STATES = new Map([['alpha', {running:true, wake:() => wakes++}]]);
           const decisions = [], logs = [], toasts = [];
           let wakes = 0;
@@ -74,7 +74,7 @@ class MaintenanceUITests(unittest.TestCase):
     def test_maintenance_stops_loops_and_pending_choices_without_affecting_other_accounts(self):
         self.maintenance()
         self.assertEqual(self.page.evaluate('''[shopStopRequested.alpha, starSourceStopRequested.alpha,
-          customizedEquipStopRequested.alpha, sweepStopRequested.alpha, actStopRequested.alpha,
+          customizedEquipStopRequested.alpha, sweepStopRequested.alpha, actStopReason.alpha === "connection",
           DEV_LOOP_STATES.get('alpha').stopRequested]'''), [True] * 6)
         self.assertFalse(self.page.evaluate('!!shopStopRequested.beta || !!sweepStopRequested.beta'))
         self.assertEqual(self.page.evaluate('decisions.map(item => item.action)'), ['stop', 'stop'])
@@ -90,7 +90,7 @@ class MaintenanceUITests(unittest.TestCase):
         self.assertTrue(self.page.locator('#refreshBtn').is_enabled())
         self.page.evaluate("applyConnectionState('alpha', {connected:true, maintenanceEpoch:1})")
         self.assertEqual(self.page.locator('#connStatus').inner_text(), '已连接')
-        self.assertTrue(self.page.evaluate('shopStopRequested.alpha && sweepStopRequested.alpha && actStopRequested.alpha'))
+        self.assertTrue(self.page.evaluate('shopStopRequested.alpha && sweepStopRequested.alpha && actStopReason.alpha'))
         self.assertEqual(self.page.evaluate('decisions.length'), 2)
 
     def test_browser_resuming_after_a_whole_maintenance_cycle_still_stops_old_loops(self):

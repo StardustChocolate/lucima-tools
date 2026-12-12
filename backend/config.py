@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import secrets
 import threading
 import time
@@ -171,6 +172,12 @@ def get_request_delay_config() -> dict:
     }
 
 
+def request_delay_seconds() -> float:
+    delay = get_request_delay_config()
+    spread = delay["jitter"] / 100
+    return delay["ms"] / 1000 * random.uniform(1 - spread, 1 + spread) if delay["enabled"] else 0
+
+
 def set_request_delay_config(enabled=None, delay_ms=None, jitter_percent=None) -> dict:
     """Update and persist repeated-task pacing settings.
 
@@ -178,21 +185,22 @@ def set_request_delay_config(enabled=None, delay_ms=None, jitter_percent=None) -
     ``/api/config`` remain compatible.
     """
     global REQUEST_DELAY_ENABLED, REQUEST_DELAY_MS, REQUEST_DELAY_JITTER
-    if enabled is not None:
-        REQUEST_DELAY_ENABLED = _as_bool(enabled, REQUEST_DELAY_ENABLED)
-    if delay_ms is not None:
-        REQUEST_DELAY_MS = _bounded_number(delay_ms, REQUEST_DELAY_MS, 0, 60000)
-    if jitter_percent is not None:
-        REQUEST_DELAY_JITTER = _bounded_number(
-            jitter_percent, REQUEST_DELAY_JITTER, 0, 100
-        )
-    settings = _load_settings()
-    settings["request_delay_enabled"] = bool(REQUEST_DELAY_ENABLED)
-    settings["request_delay_ms"] = int(REQUEST_DELAY_MS)
-    settings["request_delay_jitter"] = int(REQUEST_DELAY_JITTER)
-    if not _save_settings(settings):
-        raise RuntimeError("无法保存请求延时设置，请检查数据目录写入权限")
-    return get_request_delay_config()
+    with _SETTINGS_LOCK:
+        if enabled is not None:
+            REQUEST_DELAY_ENABLED = _as_bool(enabled, REQUEST_DELAY_ENABLED)
+        if delay_ms is not None:
+            REQUEST_DELAY_MS = _bounded_number(delay_ms, REQUEST_DELAY_MS, 0, 60000)
+        if jitter_percent is not None:
+            REQUEST_DELAY_JITTER = _bounded_number(
+                jitter_percent, REQUEST_DELAY_JITTER, 0, 100
+            )
+        settings = _load_settings()
+        settings["request_delay_enabled"] = bool(REQUEST_DELAY_ENABLED)
+        settings["request_delay_ms"] = int(REQUEST_DELAY_MS)
+        settings["request_delay_jitter"] = int(REQUEST_DELAY_JITTER)
+        if not _save_settings(settings):
+            raise RuntimeError("无法保存请求延时设置，请检查数据目录写入权限")
+        return get_request_delay_config()
 
 
 def get_auto_relogin_config() -> dict:
@@ -436,10 +444,12 @@ def _unprotect_auth(email: str, ciphertext: str) -> dict:
     return _normalize_auth(value)
 
 
-def load_accounts() -> dict:
-    """返回账号存档；解密后的 ``auth`` 仅供后端使用，不会下发前端。"""
+def load_accounts(only: str | None = None) -> dict:
+    """读取全部或指定账号的存档，只解密本次读取的凭证。"""
     s = _load_settings()
     accs = s.get("accounts") or {}
+    if only is not None:
+        accs = {only: accs[only]} if only in accs else {}
     out = {}
     for email, rec in accs.items():
         rec = dict(rec or {})
@@ -448,7 +458,7 @@ def load_accounts() -> dict:
         blob = str(rec.get("auth_blob") or "")
         rec["auth"] = None
         rec["auth_error"] = False
-        if blob:
+        if blob and not rec.get("auth_rejected"):
             try:
                 rec["auth"] = _unprotect_auth(email, blob)
             except Exception:
@@ -459,7 +469,7 @@ def load_accounts() -> dict:
 
 def save_account(email: str, *, auth: dict | None | object = _AUTH_UNSET,
                  toggles: dict | None = None, params: dict | None = None,
-                 name: str | None = None) -> None:
+                 name: str | None = None, leader_sid: str | None = None) -> None:
     """新增/更新一个账号存档。只更新传入的字段，其余保留。"""
     with _SETTINGS_LOCK:
         s = _load_settings()
@@ -472,6 +482,7 @@ def save_account(email: str, *, auth: dict | None | object = _AUTH_UNSET,
         rec.pop("save_pwd", None)
         rec.pop("password", None)
         if auth is not _AUTH_UNSET:
+            rec.pop("auth_rejected", None)
             if auth:
                 rec["auth_blob"] = _protect_auth(email, auth)
             else:
@@ -482,10 +493,25 @@ def save_account(email: str, *, auth: dict | None | object = _AUTH_UNSET,
             rec["params"] = params
         if name is not None:
             rec["name"] = name
+        if leader_sid is not None:
+            rec["leader_sid"] = leader_sid
         accs[email] = rec
         s["accounts"] = accs
         if not _save_settings(s):
             raise RuntimeError("无法保存账号设置，请检查数据目录写入权限")
+
+
+def mark_auth_rejected(email: str, expected_blob: str) -> bool:
+    """仅标记实际被拒绝的那份存档，保留密文和账号设置。"""
+    with _SETTINGS_LOCK:
+        settings = _load_settings()
+        record = (settings.get("accounts") or {}).get(email)
+        if not expected_blob or not record or record.get("auth_blob") != expected_blob:
+            return False
+        record["auth_rejected"] = True
+        if not _save_settings(settings):
+            raise RuntimeError("无法保存登录凭证状态，请检查数据目录写入权限")
+        return True
 
 
 def load_redeem_codes() -> dict:
@@ -547,20 +573,21 @@ def delete_support_fav(email: str, cuid: str) -> bool:
 
 def _update_support_favs(email: str, op, skip_save=None) -> None:
     """读改写 accounts[email].support_favs。账号存档不存在时自动建一条。"""
-    s = _load_settings()
-    accs = s.get("accounts") or {}
-    rec = dict(accs.get(email) or {})
-    if "order" not in rec:
-        rec["order"] = len(accs)
-    favs = dict(rec.get("support_favs") or {})
-    op(favs)
-    if skip_save and skip_save():
-        return
-    rec["support_favs"] = favs
-    accs[email] = rec
-    s["accounts"] = accs
-    s.pop("support_favs", None)      # 清掉早期版本的全局收藏夹键
-    _save_settings(s)
+    with _SETTINGS_LOCK:
+        s = _load_settings()
+        accs = s.get("accounts") or {}
+        rec = dict(accs.get(email) or {})
+        if "order" not in rec:
+            rec["order"] = len(accs)
+        favs = dict(rec.get("support_favs") or {})
+        op(favs)
+        if skip_save and skip_save():
+            return
+        rec["support_favs"] = favs
+        accs[email] = rec
+        s["accounts"] = accs
+        s.pop("support_favs", None)      # 清掉早期版本的全局收藏夹键
+        _save_settings(s)
 
 
 # ---------- EROLABS V2 门户 ----------

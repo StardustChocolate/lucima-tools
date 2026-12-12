@@ -74,12 +74,17 @@ UI_SOURCE_FILES = {
     "UI05_Icon_Monthly.png": Path("其它") / "UI_Lobby" / "UI05_Icon_Monthly.png",
     "customized-equip.png": Path("其它") / "UI_Lobby" / "UI05_Icon_EQuip.png",
     "equipment.png": Path("其它") / "UIz" / "UIz_Icon_Equip.png",
+    "main-story.png": Path("其它") / "UIz" / "UIz_Icon_Section_02.png",
     "activity.png": Path("菜单模块") / "Lobby_SideStory_活动故事.png",
     "store.png": Path("菜单模块") / "Lobby_Shop_商店.png",
     "hero-all.png": Path("其它") / "UIz" / "UIz_Icon_All.png",
     "hero-illustrated.png": Path("菜单模块") / "Lobby_Illustrated_图鉴.png",
     "summon.png": Path("菜单模块") / "Lobby_Summon_招募.png",
     "DailyPoint.png": Path("其它") / "Item" / "DailyPoint.png",
+    "CharmAll.png": Path("其它") / "Item" / "CharmAll.png",
+    "activity_on.png": Path("其它") / "Item" / "activity_on.png",
+    **{name + ".png": Path("其它") / "Item" / (name + ".png") for name in
+       ("GiftPack_VIP", "CrystalStar", "CertificateOath", "FriendshipPoints", "MedalHonor")},
     "GiftPack.png": Path("其它") / "Item" / "GiftPack.png",
 }
 

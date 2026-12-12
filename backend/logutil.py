@@ -1,6 +1,6 @@
 """开发者日志（落盘，供排查用户端异常）。
 
-写到数据目录下的 logs/app.log（轮转，最多几 MB）。记录：启动信息、每个 API
+写到数据目录下的 logs/app.log（每份 20 MB，含当前文件共保留五份）。记录：启动信息、每个 API
 请求的 method/path/状态、未预期异常的完整 traceback。用户遇到问题时把这个文件
 发来分析即可。
 
@@ -15,8 +15,11 @@ import logging
 import platform as host_platform
 import queue
 import re
+import shutil
 import sys
+import tempfile
 import threading
+import zipfile
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -29,6 +32,8 @@ _LOG_DIR = Path(config._DATA_DIR) / "logs"
 # rotating file separate so Windows does not fail when another process holds
 # the normal app.log during rollover. Packaged builds continue using app.log.
 LOG_FILE = _LOG_DIR / ("app-test.log" if config.TEST_SERVER else "app.log")
+LOG_MAX_BYTES = 20_000_000
+LOG_BACKUPS = 4
 
 REDACTED = "[REDACTED]"
 
@@ -120,11 +125,12 @@ class _ConsoleHandler(logging.Handler):
 
 
 _configured = False
+_file_handler = None
 
 
 def setup() -> logging.Logger:
     """配置并返回根 logger（幂等）。"""
-    global _configured
+    global _configured, _file_handler
     logger = logging.getLogger("lucima")
     if _configured:
         return logger
@@ -132,12 +138,13 @@ def setup() -> logging.Logger:
     try:
         _LOG_DIR.mkdir(parents=True, exist_ok=True)
         fh = RotatingFileHandler(
-            LOG_FILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+            LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8"
         )
         fh.setFormatter(logging.Formatter(
             "%(asctime)s.%(msecs)03d [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S"
         ))
         logger.addHandler(fh)
+        _file_handler = fh
     except Exception:
         pass  # 日志目录不可写时不影响主流程
     # 源码运行时也往 stderr 打一份（冻结后无控制台，写文件为主）
@@ -155,22 +162,29 @@ def setup() -> logging.Logger:
 log = logging.getLogger("lucima")
 
 
-def read_retained_logs() -> str:
-    """Combine rotated files from oldest to newest into one export."""
-    paths = [Path(f"{LOG_FILE}.{index}") for index in range(3, 0, -1)] + [LOG_FILE]
-    chunks = []
+def _copy_retained_logs(output):
+    paths = [Path(f"{LOG_FILE}.{index}") for index in range(LOG_BACKUPS, 0, -1)] + [LOG_FILE]
+    has_content = False
     for path in paths:
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            source = path.open("rb")
         except FileNotFoundError:
             continue
-        if text:
-            chunks.append(text.rstrip("\n"))
-    return "\n".join(chunks) + ("\n" if chunks else "")
+        with source:
+            last = b""
+            while chunk := source.read(256 * 1024):
+                output.write(chunk)
+                last = chunk[-1:]
+            if last:
+                has_content = True
+                if last != b"\n":
+                    output.write(b"\n")
+    if not has_content:
+        output.write("（暂无日志）\n".encode())
 
 
 def developer_log_filename() -> str:
-    return f"LucimaTools-developer-log-{datetime.now():%Y%m%d-%H%M%S}.txt"
+    return f"LucimaTools-developer-log-{datetime.now():%Y%m%d-%H%M%S}.zip"
 
 
 def _platform_details() -> str:
@@ -201,17 +215,42 @@ def developer_log_header() -> str:
     )
 
 
+def write_developer_log_archive(destination, entry_name, header):
+    # Capture a consistent set while rollover is paused. Compression and writing
+    # to the download directory then proceed independently of the log writer.
+    with tempfile.TemporaryFile(dir=LOG_FILE.parent) as snapshot:
+        handler = _file_handler
+        if handler:
+            handler.acquire()
+        try:
+            _copy_retained_logs(snapshot)
+        finally:
+            if handler:
+                handler.release()
+        snapshot.seek(0)
+        with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+            with archive.open(entry_name, "w") as member:
+                member.write(header.encode("utf-8"))
+                shutil.copyfileobj(snapshot, member, 256 * 1024)
+
+
 def save_developer_logs() -> Path:
     directory = config.get_download_directory()
     directory.mkdir(parents=True, exist_ok=True)
     base = directory / developer_log_filename()
     target = base
     suffix = 1
-    while target.exists():
-        target = directory / f"{base.stem}-{suffix}{base.suffix}"
-        suffix += 1
-    target.write_text(
-        developer_log_header() + (read_retained_logs() or "（暂无日志）\n"),
-        encoding="utf-8",
-    )
+    while True:
+        try:
+            stream = target.open("xb")
+            break
+        except FileExistsError:
+            target = directory / f"{base.stem}-{suffix}{base.suffix}"
+            suffix += 1
+    try:
+        with stream:
+            write_developer_log_archive(stream, target.stem + ".txt", developer_log_header())
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
     return target

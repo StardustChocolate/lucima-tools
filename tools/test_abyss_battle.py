@@ -417,6 +417,201 @@ class ExecutorRegistryContracts(unittest.TestCase):
         self.assertNotIn(self.acc.email, self.core._abyss_sessions)
 
 
+class RepeatBattleContracts(unittest.TestCase):
+    def setUp(self):
+        from backend import appcore
+        self.core = appcore
+        state = ScenePickerContracts().snapshot(["MysteriousRealm_1"])
+        ids = [f"role{i}" for i in range(8)]
+        state["RoleDataContainer"]["Roles"] = [
+            {"_id": {"$oid": rid}, "StaticID": f"H{i+1:03}", "LV": 30, "Star": 3, "Exp": 0}
+            for i, rid in enumerate(ids)]
+        self.contacts = [{"Info": {"StaticID": role["StaticID"], "IntimacyLV": 10, "Intimacy": 0}}
+                         for role in state["RoleDataContainer"]["Roles"]]
+        state["LineRoleDataContainer"] = {"RoleList": self.contacts}
+        self.contacts[1]["Info"].update(IntimacyLV=9, Intimacy=397)
+        self.waves = {"upper": ids[:4], "lower": ids[4:]}
+        self.normal_config = {"sceneId": "MysteriousRealm_2", "waves": self.waves, "autoAdvance": True}
+        self.acc = SimpleNamespace(email="repeat@example.invalid", client=SimpleNamespace(account_state=state),
+                                   params={"abyss_auto": deepcopy(self.normal_config)}, toggles={},
+                                   state_revision=1, state_synced_at=0, state_sync_error=None,
+                                   lock=threading.Lock(), notify_config_changed=Mock())
+        self.enterContext(patch.object(appcore, "_require", return_value=self.acc))
+        self.enterContext(patch.object(appcore.accounts, "get", return_value=self.acc))
+        self.enterContext(patch.object(appcore, "_status_snapshot", return_value={}))
+        self.enterContext(patch.object(appcore.config, "save_account"))
+        self.delay = self.enterContext(patch.object(appcore.config, "request_delay_seconds", return_value=0))
+
+    def dispatch(self, endpoint="run", **changes):
+        from backend import server
+        return server._route_api("POST", "/api/abyss/" + endpoint,
+                                 {"account": self.acc.email, "waves": self.waves, "mode": "repeat", **changes}, {})
+
+    def test_repeat_config_is_separate_and_both_endpoints_enforce_first_floor_and_full_teams(self):
+        for endpoint in ("config", "run"):
+            for bad in ({"repeatCount": 0}, {"repeatCount": -1}, {"repeatCount": 1.5}, {"repeatCount": None},
+                        {"repeatCount": True}, {"stopWhenAffinityMaxed": "false"},
+                        {"mode": "unknown"}, {"mode": "challenge", "repeatCount": 2}):
+                with self.subTest(endpoint=endpoint, bad=bad), self.assertRaises(self.core.ApiError):
+                    self.dispatch(endpoint, **bad)
+            for bad in ({"sceneId": "MysteriousRealm_2"}, {"autoAdvance": True},
+                        {"waves": {**self.waves, "upper": self.waves["upper"][:3]}},
+                        {"waves": {**self.waves, "upper": self.waves["upper"] + ["role9"]}},
+                        {"waves": {**self.waves, "lower": [None] + self.waves["lower"][1:]}},
+                        {"waves": {**self.waves, "lower": list(self.waves["upper"])}}):
+                with self.subTest(endpoint=endpoint, bad=bad), self.assertRaises(self.core.ApiError):
+                    self.dispatch(endpoint, **bad)
+        self.assertNotIn("abyss_repeat", self.acc.params)
+        defaults = self.core.abyss_options(self.acc.email)["repeatConfig"]
+        self.assertEqual((defaults["repeatCount"], defaults["stopWhenAffinityMaxed"]), (1500, True))
+        self.acc.params["abyss_repeat"] = {"sceneId": "MysteriousRealm_1", "waves": self.waves, "repeatCount": 7}
+        expected = {"sceneId": "MysteriousRealm_1", "waves": self.waves, "mode": "repeat",
+                    "repeatCount": 7, "stopWhenAffinityMaxed": True}
+        self.assertEqual(self.core.abyss_options(self.acc.email)["repeatConfig"], expected)
+        self.dispatch("config", repeatCount=3, stopWhenAffinityMaxed=False)
+        expected.update(repeatCount=3, stopWhenAffinityMaxed=False)
+        self.assertEqual(self.core.abyss_options(self.acc.email)["repeatConfig"], expected)
+        self.assertEqual(self.acc.params["abyss_repeat"], expected)
+        self.assertEqual(self.acc.params["abyss_auto"], self.normal_config)
+
+    def test_every_round_uses_the_first_room_and_publishes_progress_on_confirmed_wins(self):
+        completed = []
+        averages = []
+        def battle(client, params):
+            self.assertTrue(self.acc.lock.locked())
+            self.assertEqual(params["sceneId"], "MysteriousRealm_1")
+            self.assertEqual(params["waves"], self.waves)
+            state = self.core._abyss_snapshot(self.acc.email)
+            self.assertIsNone(state["progress"])
+            self.assertEqual((state["mode"], state["maxedTargets"], state["repeatCount"], state["stopWhenAffinityMaxed"]),
+                             ("repeat", 5, 1500, True))
+            self.assertEqual(state["members"][1]["intimacy"]["points"], 397 + len(completed))
+            completed.append(state["completed"])
+            averages.append(state["avgBattleSeconds"])
+            params["_on_progress"]({"sceneId": params["sceneId"], "wave": 0})
+            self.assertEqual(self.core._abyss_snapshot(self.acc.email)["progress"]["wave"], 0)
+            with self.assertRaises(self.core.ApiError) as raised:
+                self.dispatch()
+            self.assertEqual(raised.exception.status, 409)
+            self.contacts[1]["Info"]["Intimacy"] += 1
+            if len(completed) == 3:
+                self.contacts[1]["Info"].update(IntimacyLV=10, Intimacy=0)
+            return {"ok": True, "confirmed": True}
+        def between_rounds():
+            self.assertFalse(self.acc.lock.locked())
+            return 0
+        self.delay.side_effect = between_rounds
+        clock = [100, 110, 170, 190, 250, 280]  # 10, 20 and 30 seconds in battle, 60 seconds between rooms.
+        with patch.object(ai, "run_abyss_battle", side_effect=battle), patch.object(self.core, "time") as timer:
+            timer.monotonic.side_effect = clock
+            result = self.dispatch()
+        self.assertEqual(completed, [0, 1, 2])
+        self.assertEqual(averages, [None, 10, 15])
+        self.assertEqual(result["result"]["avgBattleSeconds"], 20)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["result"]["completed"], 3)
+        self.assertEqual(self.delay.call_count, 2)
+        self.assertEqual(self.acc.params["abyss_auto"], self.normal_config)
+        self.assertEqual(self.core._abyss_snapshot(self.acc.email), {"running": False, "progress": None})
+
+    def test_failed_or_unconfirmed_round_ends_batch_even_on_previously_cleared_floor(self):
+        for reply in ({"ok": False, "detail": "挑战失败"}, {"ok": True, "confirmed": False},
+                      GameError("断开"), ConnectionResetError("连接中断")):
+            def fight(client, params):
+                self.contacts[1]["Info"]["Intimacy"] += 1
+                if battle.call_count == 1:
+                    return {"ok": True, "confirmed": True}
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+            with self.subTest(reply=reply), patch.object(ai, "run_abyss_battle", side_effect=fight) as battle, \
+                    patch.object(self.core, "time") as timer:
+                timer.monotonic.side_effect = [0, 13, 20, 100]
+                self.contacts[1]["Info"]["Intimacy"] = 0
+                result = self.dispatch()
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["result"]["completed"], 1)
+                self.assertEqual(result["result"]["avgBattleSeconds"], 13)
+                self.assertEqual(battle.call_count, 2)
+
+    def test_cancel_during_delay_or_lost_team_member_no_longer_opens_a_room(self):
+        def cancel_during_delay():
+            self.assertTrue(self.core.abyss_cancel(self.acc.email)["running"])
+            return 30
+        def role_removed_while_idle():
+            self.acc.client.account_state["RoleDataContainer"]["Roles"].pop()
+            return 0
+        for between_rounds in (cancel_during_delay, role_removed_while_idle):
+            def fight(client, params):
+                self.contacts[1]["Info"]["Intimacy"] += 1
+                return {"ok": True, "confirmed": True}
+            with self.subTest(between_rounds=between_rounds), patch.object(ai, "run_abyss_battle",
+                    side_effect=fight) as battle:
+                self.delay.side_effect = between_rounds
+                result = self.dispatch()
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["result"]["completed"], 1)
+                battle.assert_called_once()
+
+    def test_already_maxed_targets_skip_first_battle_independent_of_carries(self):
+        roles = self.acc.client.account_state["RoleDataContainer"]["Roles"]
+        self.contacts[1]["Info"]["IntimacyLV"] = 10
+        roles[1]["LV"] = 1
+        for i in (0, 4):
+            roles[i]["LV"] = 1
+            self.contacts[i]["Info"]["IntimacyLV"] = 1
+        with patch.object(ai, "run_abyss_battle") as battle:
+            result = self.dispatch()
+        self.assertTrue(result["ok"])
+        self.assertEqual((result["result"]["completed"], result["result"]["maxedTargets"]), (0, 6))
+        self.assertIsNone(result["result"]["avgBattleSeconds"])
+        battle.assert_not_called()
+
+    def test_shared_contact_caps_both_training_copies_independent_of_level_and_exp(self):
+        roles = self.acc.client.account_state["RoleDataContainer"]["Roles"]
+        roles[5].update(StaticID=roles[1]["StaticID"], LV=39, Star=4)
+        def fight(client, params):
+            status = self.core._abyss_snapshot(self.acc.email)
+            self.assertEqual(status["maxedTargets"], 4)
+            self.assertEqual([status["members"][i]["intimacy"]["level"] for i in (1, 5)], [9, 9])
+            self.contacts[1]["Info"].update(IntimacyLV=10, Intimacy=0)
+            return {"ok": True, "confirmed": True}
+        with patch.object(ai, "run_abyss_battle", side_effect=fight) as battle:
+            result = self.dispatch()
+        self.assertTrue(result["ok"])
+        self.assertEqual((result["result"]["completed"], result["result"]["maxedTargets"]), (1, 6))
+        battle.assert_called_once()
+
+    def test_count_stops_even_if_targets_never_gain_affinity(self):
+        with patch.object(ai, "run_abyss_battle", return_value={"ok": True, "confirmed": True}) as battle:
+            result = self.dispatch(repeatCount=2)
+        self.assertTrue(result["ok"])
+        self.assertIn("已达到设定次数", result["detail"])
+        self.assertEqual((result["result"]["completed"], battle.call_count), (2, 2))
+        self.delay.assert_called_once()
+
+    def test_disabling_affinity_stop_farms_to_count_if_targets_start_or_become_maxed(self):
+        for starting_level in (10, 9):
+            self.contacts[1]["Info"]["IntimacyLV"] = starting_level
+            def fight(client, params):
+                self.contacts[1]["Info"].update(IntimacyLV=10, Intimacy=0)
+                return {"ok": True, "confirmed": True}
+            with self.subTest(starting_level=starting_level), patch.object(ai, "run_abyss_battle", side_effect=fight) as battle:
+                result = self.dispatch(repeatCount=3, stopWhenAffinityMaxed=False)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["result"]["maxedTargets"], 6)
+                self.assertEqual((result["result"]["completed"], battle.call_count), (3, 3))
+
+    def test_failed_farming_run_with_full_affinity_does_not_report_success(self):
+        self.contacts[1]["Info"]["IntimacyLV"] = 10
+        with patch.object(ai, "run_abyss_battle", return_value={"ok": False, "detail": "挑战失败"}) as battle:
+            result = self.dispatch(repeatCount=2, stopWhenAffinityMaxed=False)
+        self.assertFalse(result["ok"])
+        self.assertIn("挑战失败", result["detail"])
+        self.assertEqual(result["result"]["completed"], 0)
+        battle.assert_called_once()
+
+
 class DecisionContracts(unittest.TestCase):
     def setUp(self):
         ai._AI_RNG.seed(3)
@@ -589,7 +784,7 @@ class ProgressContracts(unittest.TestCase):
 
 
 class SocketLifecycle(unittest.IsolatedAsyncioTestCase):
-    async def run_socket(self, messages, *, clock=None, cancel=None, cancel_on_recv=False,
+    async def run_socket(self, messages, *, clock=None, cancel=None, cancel_on_recv=False, state=None, waves=None,
                          domain="wss://offline.invalid/", ca_file=None, check_tls=False, on_progress=None):
         class Client:
             account_state = {}
@@ -609,13 +804,14 @@ class SocketLifecycle(unittest.IsolatedAsyncioTestCase):
                     cancel.set()
                 return json.dumps(messages.pop(0)) if messages else None
         client, socket = Client(), Socket()
+        client.account_state = state or {}
         start = {"WaveCampDatas": [{"PositionRoleMap": {}}, {"PositionRoleMap": {}}]}
         fantasy = {"Waves": [{"Monsters": []}, {"Monsters": []}]}
         with patch("websockets.legacy.client.connect", return_value=socket) as connect, patch.object(ai, "_start_info", return_value=start), \
              patch.dict("os.environ", {"SSL_CERT_FILE": ca_file} if ca_file else {}), \
              patch.object(ai, "fantasy_config", return_value=fantasy), patch.object(ai, "monotonic", side_effect=clock or (lambda: 0)):
             try:
-                result = await ai._run(client, "S", {}, cancel_event=cancel, on_progress=on_progress)
+                result = await ai._run(client, "S", waves or {}, cancel_event=cancel, on_progress=on_progress)
             except GameError as error:
                 result = error
         self.assertTrue(socket.closed)
@@ -628,6 +824,34 @@ class SocketLifecycle(unittest.IsolatedAsyncioTestCase):
         elif check_tls:
             self.assertNotIn("ssl", connect.call_args.kwargs)
         return result, socket.sent, client.applied
+
+    async def test_skipped_turn_without_action_receipt_does_not_block_next_actor(self):
+        state = {"RoleDataContainer": {"Roles": [
+            {"_id": "skipped", "StaticID": "A", "NowHP": 0}, {"_id": "active", "StaticID": "B"},
+        ]}}
+        waves = {"upper": [None, None, "skipped", "active"]}
+
+        def turn(step, number, actor):
+            return {"Step": step, "RoundResult": {"NowWaveIndex": 0, "NowTurn": number, "NowRoundRoleID": actor}}
+
+        ally = "1-0-3"
+        ready = turn("NowRoleBeforeRound", 5, ally)
+        messages = [
+            {"CType": 0, "Index": 0},
+            turn("StartRound", 4, "1-0-2"), turn("NowRoleBeforeRound", 4, "1-0-2"),
+            turn("StartRound", 5, ally), ready, ready,
+        ]
+        for description, extra, expected in [
+            ("repeated pre-action", [], [ally]),
+            ("duplicate after receipt", [turn("RoleAction", 5, ally), ready], [ally]),
+            ("same actor takes new turn", [turn("StartRound", 6, ally), turn("NowRoleBeforeRound", 6, ally)], [ally, ally]),
+        ]:
+            messages.extend(extra)
+            with self.subTest(description=description), patch.object(ai, "_choose_action", return_value=("normal", 1, "2-0-0")):
+                result, sent, _ = await self.run_socket(messages + [{"BattleEndData": {"Result": "Win"}}],
+                                                        state=state, waves=waves)
+                self.assertTrue(result["ok"])
+                self.assertEqual([msg["SourceID"] for msg in sent if "SourceID" in msg], expected)
 
     async def test_progress_uses_server_wave_index_and_does_not_repeat_on_heartbeats(self):
         snapshots = []
@@ -668,17 +892,43 @@ class SocketLifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("[abyss] end scene=S result=Win" in line for line in trace.output))
         self.assertFalse(any("account" in line or "ServerID" in line for line in trace.output))
 
+    async def test_repeat_confirmation_matches_this_rooms_settlement_scene(self):
+        for scene in (None, "Other", "S"):
+            result, _, _ = await self.run_socket([{"BattleEndData": {"Result": "Win"},
+                                                   "SceneRewardData": {"SceneData": {"StaticID": scene}}}])
+            self.assertEqual(result["confirmed"], scene == "S")
+
     async def test_heartbeat_does_not_extend_progress_deadline(self):
         ticks = iter(range(0, 1000, 10))
-        result, _, _ = await self.run_socket([{"NetID": 1}, {"CType": 0, "Index": 0}] + [{"HB": 0}] * 100, clock=lambda: next(ticks))
+        messages = [{"NetID": 1}, {"CType": 0, "Index": 0, "OID": "private-room-id"},
+                    {"Step": "RoleAction", "RoundResult": {"NowWaveIndex": 1, "NowTurn": 7, "NowRoundRoleID": "1-0-2"},
+                     "ActionResult": {"private_payload": "secret-payload"}}]
+        with self.assertLogs("lucima", level="WARNING") as trace:
+            result, _, _ = await self.run_socket(messages + [{"HB": 0}] * 100, clock=lambda: next(ticks))
         self.assertIsInstance(result, GameError)
         self.assertIn("未推进", str(result))
+        line = trace.output[-1]
+        self.assertIn("reason=progress_timeout", line)
+        self.assertIn("wave_index=1", line)
+        self.assertRegex(line, r"heartbeats_received=[1-9]\d*")
+        events = json.loads(line.split(" recent_events=", 1)[1])
+        self.assertIn({"direction": "send", "type": "battle_start"}, events)
+        self.assertEqual(events[-1]["Step"], "RoleAction")
+        self.assertEqual(events[-1]["NowTurn"], 7)
+        self.assertNotIn("private-room-id", line)
+        self.assertNotIn("secret-payload", line)
 
     async def test_game_over_command_without_settlement_is_an_error(self):
-        result, sent, _ = await self.run_socket([{"NetID": 1}, {"CType": 0, "Index": 0}, {"NetBattleGameOverCmd": {}}])
+        with self.assertLogs("lucima", level="WARNING") as trace:
+            result, sent, _ = await self.run_socket([{"NetID": 1}, {"CType": 0, "Index": 0}, {"NetBattleGameOverCmd": {}}])
         self.assertIsInstance(result, GameError)
         self.assertIn("结算", str(result))
         self.assertIn({"NetBattleGameOverCmd": {}}, sent)
+        line = trace.output[-1]
+        self.assertIn("reason=eof_before_settlement", line)
+        events = json.loads(line.split(" recent_events=", 1)[1])
+        self.assertEqual(events[-2:], [{"direction": "recv", "fields": ["NetBattleGameOverCmd"]},
+                                      {"direction": "send", "type": "game_over_ack"}])
 
     async def test_cancellation_before_start_does_not_create_a_room(self):
         cancel = threading.Event()

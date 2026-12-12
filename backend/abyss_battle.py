@@ -1,14 +1,14 @@
 """Realtime Fictional Abyss WebSocket runner.
 
-The runner deliberately processes one text frame at a time.  It never keeps a
-transcript or a growing response buffer in memory; only the latest protocol
-state needed to choose the next action is retained.
+The runner processes one text frame at a time and keeps a bounded summary of
+recent protocol events for diagnosing stalls and disconnects.
 """
 from __future__ import annotations
 
 from . import runtime_data as resources
 
 import asyncio
+from collections import deque
 import json
 import random
 import ssl
@@ -43,6 +43,23 @@ def _ws_url(value) -> str:
 
 def _room_value(value):
     return _oid(value) if isinstance(value, dict) else value
+
+
+def _received_frame_summary(message: dict) -> dict:
+    summary = {"direction": "recv", "fields": [key[:48] for key in list(message)[:12]]}
+    for payload, fields in (
+        (message, ("Step", "CType", "ErrorCode", "Code")),
+        (message.get("RoundResult"), ("NowWaveIndex", "NowTurn", "NowRoundRoleID")),
+        (message.get("BattleEndData"), ("Result",)),
+    ):
+        if isinstance(payload, dict):
+            for field in fields:
+                value = payload.get(field)
+                if isinstance(value, str):
+                    summary[field] = value[:64]
+                elif type(value) in (int, bool):
+                    summary[field] = value
+    return summary
 
 
 def _scene(state: dict, scene_id: str, *, now=None) -> dict:
@@ -379,9 +396,9 @@ def _progress_snapshot(scene_id: str, wave: int, units: dict[str, dict], *, sing
 
 
 async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_event=None,
-               on_progress=None, activity_start=None) -> dict:
+               on_progress=None, activity_start=None, single_team_scene=None, label=None) -> dict:
     single_team = activity_start is not None
-    label = "活动" if single_team else "虚构深渊"
+    label = label or ("活动" if single_team else "虚构深渊")
     from .maintenance import service as maintenance_service
     maintenance_epoch = maintenance_service.epoch
     def check_cancelled():
@@ -396,6 +413,7 @@ async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_
 
     check_cancelled()
     try:
+        from websockets.exceptions import ConnectionClosed
         from websockets.legacy.client import connect
     except ImportError as exc:
         raise GameError("缺少 websockets 依赖，请重新安装运行环境") from exc
@@ -404,9 +422,9 @@ async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_
     start_info = (activity_start if single_team else
                   _start_info(state, scene_id, waves, now=game_clock.now_ms(c) / 1000))
     if single_team:
-        scene = _battle_metadata()["tables"]["Scene"][scene_id]
+        scene = single_team_scene if single_team_scene is not None else _battle_metadata()["tables"]["Scene"][scene_id]
         fantasy = {"Waves": [{"Monsters": row["Ms"]} for row in scene["Waves"]]}
-        units = initialize_units(start_info, fantasy, single_team=True)
+        units = initialize_units(start_info, fantasy, single_team=True, scene=scene)
     else:
         fantasy = fantasy_config(scene_id, state, now=game_clock.now_ms(c) / 1000)
         units = initialize_units(start_info, fantasy)
@@ -447,15 +465,35 @@ async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_
     async with connect(url, extra_headers=headers, max_size=8 * 1024 * 1024, max_queue=4,
                        read_limit=64 * 1024, write_limit=64 * 1024,
                        compression=None, ping_interval=None, open_timeout=timeout, **tls_options) as ws:
-        async def send(raw):
-            check_cancelled()
-            await ws.send(raw)
-
-        await send(json.dumps({"ServerID": server_id}, separators=(",", ":")))
         client_index = client_oid = None
         sent_start = False
-        sent_action = False
+        handled_turn = None
         sent_auth = False
+        recent_events = deque(maxlen=24)
+        last_action = None
+        heartbeats_received = receive_timeouts = 0
+
+        def log_interruption(reason, *, close_code=None):
+            log.warning(
+                "[abyss] interrupted scene=%s reason=%s close_code=%s wave_index=%s last_handled_turn=%s "
+                "heartbeats_received=%s receive_timeouts=%s last_action=%s recent_events=%s",
+                scene_id, reason, close_code, wave_index, handled_turn,
+                heartbeats_received, receive_timeouts, json.dumps(last_action), json.dumps(list(recent_events)),
+            )
+
+        async def send(raw, event=None):
+            check_cancelled()
+            try:
+                await ws.send(raw)
+            except ConnectionClosed as error:
+                if event is not None:
+                    recent_events.append({"direction": "send_failed", **event})
+                log_interruption("send_closed", close_code=error.code)
+                raise
+            if event is not None:
+                recent_events.append({"direction": "send", **event})
+
+        await send(json.dumps({"ServerID": server_id}, separators=(",", ":")), {"type": "room_server"})
         progress_at = monotonic()
         last_progress = None
         camp_souls = [0, 0]
@@ -463,21 +501,32 @@ async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_
         while True:
             check_cancelled()
             if monotonic() - progress_at >= (120 if sent_start else 30):
+                log_interruption("progress_timeout")
                 raise GameError(f"{label}战斗长时间未推进，连接已关闭；请刷新状态确认结果")
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=5)
             except asyncio.TimeoutError:
+                receive_timeouts += 1
                 await send('{"HB":1}')
                 continue
+            except ConnectionClosed as error:
+                log_interruption("receive_closed", close_code=error.code)
+                raise
             check_cancelled()
             if raw is None:
                 break
             try:
                 msg = json.loads(raw)
             except (TypeError, json.JSONDecodeError):
+                recent_events.append({"direction": "recv", "type": "invalid_json"})
                 continue
             if not isinstance(msg, dict):
+                recent_events.append({"direction": "recv", "type": "unexpected_json"})
                 continue
+            if "HB" in msg:
+                heartbeats_received += 1
+            if msg.keys() != {"HB"}:
+                recent_events.append(_received_frame_summary(msg))
             if any(key in msg for key in ("Step", "CType", "NetID", "NetBattleGameOverCmd", "BattleEndData")):
                 signature = json.dumps({key: msg[key] for key in ("Step", "RoundResult", "ActionResult", "CType", "NetID", "BattleEndData") if key in msg}, sort_keys=True)
                 if signature != last_progress:
@@ -494,21 +543,21 @@ async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_
             if isinstance(souls, list) and len(souls) >= 2:
                 camp_souls = list(souls[:2])
             if "NetID" in msg and not sent_auth:
-                await send(json.dumps({"RoomDBInfo": room_id, "AID": aid}, separators=(",", ":")))
+                await send(json.dumps({"RoomDBInfo": room_id, "AID": aid}, separators=(",", ":")), {"type": "room_auth"})
                 sent_auth = True
             if not sent_start and msg.get("CType") is not None and msg.get("Index") is not None:
                 client_index, client_oid = msg.get("Index"), msg.get("OID")
                 envelope = {"StartBattleInfo": start_info,
                             "Index": client_index, "OID": client_oid}
-                await send(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")))
+                await send(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")), {"type": "battle_start"})
                 sent_start = True
             if msg.get("HB") == 0:
                 await send('{"HB":1}')
             step = msg.get("Step")
-            if sent_start and step == "NowRoleBeforeRound" and not sent_action:
-                rr = msg.get("RoundResult") or {}
-                source = str(rr.get("NowRoundRoleID") or "")
-                if source.startswith("1-"):
+            if sent_start and step == "NowRoleBeforeRound":
+                source = str(round_result.get("NowRoundRoleID") or "")
+                turn = (wave_index, round_result.get("NowTurn"), source)
+                if source.startswith("1-") and turn != handled_turn:
                     parts = source.split("-")
                     wave = parts[1] if len(parts) > 2 else "0"
                     pos = parts[2] if len(parts) > 2 else "0"
@@ -531,12 +580,12 @@ async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_
                         role_live = dict(role_obj)
                         role_live.update(units.get(source) or {})
                         role_live["_MainRoundRoleID"] = source
-                        if not _alive(role_live) or not _can_act(role_live):
-                            # Native battle engine emits an empty RoleAction for
-                            # a controlled/dead actor; wait for that server
-                            # acknowledgement before considering the next turn.
-                            sent_action = True
-                            log.info("[abyss] skip source=%s reason=controlled_or_dead", source)
+                        alive = _alive(role_live)
+                        if not alive or not _can_act(role_live):
+                            # A skipped turn can advance without a RoleAction event.
+                            handled_turn = turn
+                            log.info("[abyss] skip source=%s turn=%s reason=%s", source, turn[1],
+                                     "controlled" if alive else "dead")
                             continue
                         allies = [u for uid, u in units.items() if uid.startswith("1-" if single_team else f"1-{wave}-")]
                         enemies = [u for uid, u in units.items() if uid.startswith(f"2-{enemy_wave}-")]
@@ -558,15 +607,18 @@ async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_
                                   "IsUseSoul": int(use_soul and _can_use_soul(role_live, skill, int(camp_souls[0]), allies, enemies)),
                                   "Priority": 1, "ActionType": "Main",
                                   "ActionInfo": "None", "Index": client_index, "OID": client_oid}
-                        await send(json.dumps(action, separators=(",", ":")))
+                        action_summary = {"type": "action", "source": source, "skill": skill, "level": level, "target": target}
+                        await send(json.dumps(action, separators=(",", ":")), action_summary)
+                        last_action = action_summary
                         actions_sent += 1
                         log.info("[abyss] action source=%s skill=%s level=%s target=%s soul=%s decision=%s",
                                  source, skill, level, target, action["IsUseSoul"], decision)
-                        sent_action = True
-            if step == "RoleAction":
-                sent_action = False
+                        handled_turn = turn
+            # Some room updates omit NowTurn. Use their round boundaries for deduplication.
+            if step in ("StartRound", "RoleAction") and handled_turn is not None and handled_turn[1] is None:
+                handled_turn = None
             if "NetBattleGameOverCmd" in msg:
-                await send(json.dumps(msg, separators=(",", ":")))
+                await send(json.dumps(msg, separators=(",", ":")), {"type": "game_over_ack"})
             if "BattleEndData" in msg:
                 result = msg.get("BattleEndData") or {}
                 reward = msg.get("SceneRewardData") or {}
@@ -574,12 +626,16 @@ async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_
                     c.apply_scene_reward(msg["SceneRewardData"])
                 break
         if result is None:
+            log_interruption("eof_before_settlement")
             raise GameError("WebSocket 在收到结算前断开")
     win = str((result or {}).get("Result") or "").lower() == "win"
     log.info("[abyss] end scene=%s result=%s actions=%s elapsed=%.1fs",
              scene_id, (result or {}).get("Result"), actions_sent, monotonic() - started_at)
     response = {"ok": win, "detail": f"{label}挑战完成" if win else f"{label}战斗失败", "raw": result or {}}
-    if single_team:
+    if not single_team:
+        returned = reward.get("SceneData") if isinstance(reward, dict) else None
+        response["confirmed"] = win and isinstance(returned, dict) and returned.get("StaticID") == scene_id
+    else:
         from .activity_progress import cleared
         returned = reward.get("SceneData") or {}
         response["confirmed"] = str(result.get("Result") or "").lower() in {"lose", "draw", "defeat"} or (
@@ -594,9 +650,14 @@ async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_
 
 @resources.pinned
 def run_activity_battle(c, start_info: dict, *, cancel_event=None, on_progress=None) -> dict:
+    return run_single_team_battle(c, start_info, cancel_event=cancel_event, on_progress=on_progress)
+
+
+@resources.pinned
+def run_single_team_battle(c, start_info: dict, *, scene=None, label=None, cancel_event=None, on_progress=None) -> dict:
     try:
         return asyncio.run(_run(c, start_info["SceneData"]["StaticID"], {}, activity_start=start_info,
-                                cancel_event=cancel_event, on_progress=on_progress))
+                                single_team_scene=scene, label=label, cancel_event=cancel_event, on_progress=on_progress))
     except ssl.SSLCertVerificationError as exc:
         raise GameError("战斗服务器证书验证失败，请检查网络或更新软件后重试") from exc
 

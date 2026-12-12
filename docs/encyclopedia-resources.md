@@ -60,7 +60,7 @@ encyclopedia/
 
 源资料继续来自当前 Ark2 项目的官方表和处理版 `out/assets/团员/资料`。不依赖旧 OpenRubi 项目，也不自行编写或缩写游戏文案。
 
-日常使用统一构建入口，资源版本独立于软件版本。默认从同级 `ark2/` 读取当前提取资料，可用 `--ark2-root` 指定其它位置：
+角色和羁绊图鉴的日常公开版本使用发布日期 `YYYY.MM.DD`，例如 `2026.12.09`。官方资源目录号（如 `catalog_116850`）记在构建记录中。图鉴版本独立于软件版本。统一构建入口默认从同级 `ark2/` 读取当前提取资料，可用 `--ark2-root` 指定其他位置。
 
 ```powershell
 .\build-encyclopedia.bat --version <新资源版本> --cards
@@ -90,7 +90,39 @@ encyclopedia/
 
 Windows spec 与 Android `copyWebAssets` 均排除 `assets/encyclopedia/**`。其它业务所需的角色头像、属性和职业小索引仍由公共游戏资源提供；基本信息页职业筛选读取独立的 `assets/role_jobs.json`，不再读取图鉴索引或等待图鉴网络请求。
 
-## 验证
+## 羁绊资料与成品图鉴
+
+图鉴查询内提供“角色查询 / 羁绊查询”切换，各自保留搜索和筛选。羁绊支持名称、英文名、别名、E7 名、ID 和拼音搜索，按职业、星级和状态筛选；详情使用已确认的羁绊卡片样式，支持缩放及保存 PNG。进入时检查更新，详情与图片按需下载，已缓存内容可离线查看。卡片打开期间固定资料版本。
+
+云端沿用图鉴根目录，按用途分开：
+
+```text
+encyclopedia/
+  bonds/                      # 应用所需资料与图片
+    latest.json
+    versions/<version>.json
+    objects/<sha256>.json|png
+  cards/bonds/                # 供其它软件使用的成品图鉴
+    manifest.json
+    indexes/<version>.json
+    objects/<sha256>.png
+```
+
+外部软件读取 `cards/bonds/manifest.json`，校验并下载 `index.path` 指定的查询表，再按 `bonds` 中的 `image.path` 获取单张 PNG；路径均相对于 `cards/bonds/`。查询表含 `id`、`name`、`nameEn`、`nameE7`、`aliases`、`star`、`job`、`statuses`、`relatedRoles`、`sourceGaps`、图片尺寸与 SHA256，以及与角色相同的四组搜索索引。未改动内容使用相同哈希，可复用缓存。
+
+本地 API 为 `/api/encyclopedia/bonds/catalog`、`check`、`detail?version=...&id=A0001` 和 `objects/<hash>.png`，请求方式与角色图鉴一致。缓存位于 `encyclopedia-cache/bonds/`，不依赖游戏账号。深渊选人始终读取角色资料。
+
+来源为当前 Ark2 的 `out/assets/羁绊/资料` 和已完成的全量羁绊构建。先在 Ark2 更新资料、生成图鉴，再执行：
+
+```powershell
+.\build-encyclopedia.bat --collection bonds --version <新资源版本>
+```
+
+此入口核对源 JSON、别名、状态文本、模板和成品 PNG 的校验值，再整理云端资料、缩略图、成品图和查询表。依赖 Pillow、BeautifulSoup 和 pypinyin；只在构建时使用。资料内容按结构化文本打包，布局、CSS 和渲染代码留在应用内。模板变更时需显式执行 `tools/build_bond_encyclopedia.py --ark2 <当前Ark2目录> --version <版本> --sync-template` 更新并检查本地样式。
+
+羁绊发布计划为 `releases/encyclopedia/.bond-release-plan.json`，与角色计划独立。本机私有发布入口通过 `--plan` 选择该计划，先上传并校验引用文件，再切换成品入口和羁绊资料入口。它不会切换角色入口。`A9999` 排除；当前 157 张羁绊中，22 张官方图片缺失时保留玻璃背景，空故事显示“暂无资料”，不补写游戏文案。
+
+## 验证记录
 
 `tools/test_encyclopedia_cloud.py` 覆盖轻量检查、ETag、退避、并发、损坏/不兼容资料、原子切换、历史版本及离线重启。`tools/test_encyclopedia_cloud_ui.py` 覆盖详情哈希缓存、失败重试与卡片版本固定；`tools/test_cloud_encyclopedia_build.py` 核对云端资料保真、对象复用及版本不可改写。原有图鉴集合、媒体池和移动视口测试继续适用。
 

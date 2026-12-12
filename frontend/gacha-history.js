@@ -1,4 +1,4 @@
-/* Reads of local history never trigger game requests. Only entry/refresh queues a sync. */
+/* Opening and browsing history reads the local store. Manual refresh queues a game sync. */
 const GACHA_HISTORY_CATEGORIES = [
   ['up', 'UP 招募'], ['mystic', '神秘招募'], ['normal', '常规招募'], ['galaxy', '银河招募'],
 ];
@@ -12,8 +12,6 @@ const GACHA_RATING_DIALS = [
   ['绝世非酋', '#ffa796', '#983838'], ['万劫不复大非酋', '#ffa5a7', '#9e3046'],
   ['欧皇未遂', '#adb6c9', '#505f74'],
 ];
-let gachaHistoryTimer = null;
-
 document.addEventListener('DOMContentLoaded', () => {
   $('gachaHistoryRefresh').addEventListener('click', () => void refreshGachaHistory());
 });
@@ -22,7 +20,7 @@ function gachaHistoryState(email = activeAccount) {
   const parent = gachaState(email);
   return parent ? (parent.history ||= {
     category: 'up', kind: 'role', showHistoricalPity: false, showOffBanner: true,
-    page: 1, data: null, load: 0, loading: false, requesting: false, error: '',
+    page: 1, data: null, load: 0, loading: false, requesting: false, lastReadRevision: -1, error: '',
   }) : null;
 }
 
@@ -30,24 +28,18 @@ function gachaHistoryVisible(email = activeAccount) {
   return email === activeAccount && gachaVisible() && gachaState(email)?.tab === 'history';
 }
 
-function stopGachaHistoryPolling() {
-  clearTimeout(gachaHistoryTimer);
-  gachaHistoryTimer = null;
-}
-
-function pollGachaHistory(email, state) {
-  stopGachaHistoryPolling();
-  if (!gachaHistoryVisible(email) || gachaHistoryState(email) !== state
-    || !['pending', 'syncing'].includes(state.data?.sync?.phase)) return;
-  gachaHistoryTimer = setTimeout(() => {
-    if (gachaHistoryVisible(email)) void loadGachaHistory(email);
-  }, 1500);
+function observeGachaHistoryRevision(email, revision) {
+  if (!gachaHistoryVisible(email)) return;
+  const state = gachaHistoryState(email);
+  if (!state || state.loading || state.requesting || revision <= state.lastReadRevision
+      || revision <= (state.data?.gachaHistoryRevision ?? -1)) return;
+  state.lastReadRevision = revision;
+  void loadGachaHistory(email);
 }
 
 function enterGachaHistory() {
-  stopGachaHistoryPolling();
   renderGachaHistory();
-  void refreshGachaHistory(activeAccount);
+  void loadGachaHistory();
 }
 
 async function loadGachaHistory(email = activeAccount) {
@@ -70,14 +62,10 @@ async function loadGachaHistory(email = activeAccount) {
   } catch (error) {
     if (gachaHistoryState(email) !== state || request !== state.load) return;
     state.error = error.message;
-    if (gachaHistoryVisible(email)) stopGachaHistoryPolling();
   } finally {
     if (gachaHistoryState(email) === state && request === state.load) {
       state.loading = false;
-      if (gachaHistoryVisible(email)) {
-        renderGachaHistory();
-        if (!state.error) pollGachaHistory(email, state);
-      }
+      if (gachaHistoryVisible(email)) renderGachaHistory();
     }
   }
 }
@@ -87,17 +75,12 @@ async function refreshGachaHistory(email = activeAccount) {
   if (!state || state.requesting) return;
   state.requesting = true;
   state.error = '';
-  // Show the durable local copy immediately, even if this sync cannot run.
-  const reading = loadGachaHistory(email);
   if (gachaHistoryVisible(email)) renderGachaHistory();
   try {
     await api('/api/gacha/history/sync', { account: email });
-    await reading;
     if (gachaHistoryState(email) === state) await loadGachaHistory(email);
   } catch (error) {
-    await reading;
     if (gachaHistoryState(email) === state) state.error = error.message;
-    if (gachaHistoryVisible(email)) stopGachaHistoryPolling();
   } finally {
     state.requesting = false;
     if (gachaHistoryVisible(email)) renderGachaHistory();
@@ -117,7 +100,7 @@ function renderGachaHistory() {
   summaryPanel.style.setProperty('--rating-color', GACHA_RATING_DIALS[dial]?.[1] || '#adb6c9');
   summaryPanel.style.setProperty('--rating-light-ink', GACHA_RATING_DIALS[dial]?.[2] || '#505f74');
   summaryPanel.style.setProperty('--rating-position', `${dial < 0 ? 100 : dial * 100 / (GACHA_RATING_DIALS.length - 1)}%`);
-  const syncing = state.requesting || ['pending', 'syncing'].includes(sync?.phase);
+  const syncing = state.requesting || (!state.error && ['pending', 'syncing'].includes(sync?.phase));
   const error = state.error || (sync?.phase === 'failed' ? sync.error : '');
   let status = '';
   if (sync?.phase === 'pending' || state.requesting) status = '等待任务空闲后同步';

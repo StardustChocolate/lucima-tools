@@ -408,6 +408,21 @@ class GuildService:
         gid = guild_id(state)
         record = guild.get("Record") or {}
         week = _nonnegative_int(record.get("LastResetQuestWeek"))
+        if (week is not None and week == (state.get("PlayerGuildInfo") or {}).get("NowGuildQuestWeek")
+                and week != self.runtime.get("weeklyPersonalWeek")
+                and (isinstance(result.get("GuildData"), dict)
+                     or (route == "GuildHandler.GuildMemberCheckIn" and accepted_member))):
+            # A guild query can establish a new week without supplying its personal tasks.
+            # Discard last week's rows so later quest deltas only populate confirmed progress.
+            from .guild_quests import weekly_catalog
+            identifiers = weekly_catalog()["personal"]
+            rows = (state.get("QuestContainer") or {}).get("Quests")
+            if isinstance(rows, list):
+                rows[:] = [row for row in rows if not isinstance(row, dict) or row.get("StaticID") not in identifiers]
+            self.runtime["weeklyPersonalWeek"] = week
+            self.runtime["weeklyPersonalPartial"] = True
+            self.runtime.pop("weeklyUncertain", None)
+            self.client._apply_quest_updates(result)
         # Public tier progress appears both at the top level and inside Results.
         # Replace by StaticID only within the active guild and server week.
         parts = [result] + [part for part in result.get("Results") or [] if isinstance(part, dict)]
@@ -466,7 +481,10 @@ class GuildService:
             target[:] = [row for row in target if row.get("StaticID") not in identifiers]
             target.extend(deepcopy(quests))
             self.client._apply_quest_updates({"Quests": result.get("Quests") or []})
+            if week != self.runtime.get("weeklyPersonalWeek"):
+                self.runtime.pop("weeklyUncertain", None)
             self.runtime["weeklyPersonalWeek"] = week
+            self.runtime.pop("weeklyPersonalPartial", None)
         # GuildQuestList is the complete tier list on this particular response.
         public = result.get("GuildQuestList")
         guild = self.client.account_state.get("GuildData")
@@ -523,15 +541,7 @@ class GuildService:
                 gid = object_id((guild.get("Info") or {}).get("_id"))
                 if gid and gid != guild_id(self.client.account_state):
                     raise GameError("佣兵团信息与登录快照不一致，请重新登录")
-        checked = self.checkin_if_due()
-        state = self.client.account_state
-        week = _nonnegative_int((state.get("PlayerGuildInfo") or {}).get("NowGuildQuestWeek"))
-        public_week = _nonnegative_int(((state.get("GuildData") or {}).get("Record") or {}).get("LastResetQuestWeek"))
-        personal_week = self.runtime.get("weeklyPersonalWeek")
-        if (week is not None and ((public_week is not None and public_week != week)
-                                  or (personal_week is not None and personal_week != week))):
-            raise GameError("佣兵团周任务尚未同步，等待重新登录确认")
-        return {"checkedIn": checked}
+        return {"checkedIn": self.checkin_if_due()}
 
     def checkin_if_due(self):
         own = self.client.account_state.get("PlayerGuildInfo") or {}

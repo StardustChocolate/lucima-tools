@@ -24,6 +24,33 @@ def weekly_catalog():
     return data
 
 
+def login_personal_week(state):
+    """Bind the personal task list to the week in this full login response."""
+    if not has_guild(state):
+        return None
+    container = state.get("QuestContainer")
+    if not isinstance(container, dict) or not isinstance(container.get("Quests"), list):
+        return None
+    member_week = _nonnegative_int((state.get("PlayerGuildInfo") or {}).get("NowGuildQuestWeek"))
+    guild = state.get("GuildData") or {}
+    record = guild.get("Record") or {}
+    week = _nonnegative_int(record.get("LastResetQuestWeek"))
+    if week is None:
+        return member_week
+    if object_id((guild.get("Info") or {}).get("_id")) != guild_id(state):
+        return None
+    if week == member_week:
+        return week
+    # At reset Login can already contain the new week's tasks before the member rolls over.
+    selected = record.get("GuildQuestIDList")
+    if (member_week is None or week < member_week or not isinstance(selected, list) or not selected
+            or not all(isinstance(identifier, str) for identifier in selected)):
+        return None
+    present = {row["StaticID"] for row in container["Quests"]
+               if isinstance(row, dict) and isinstance(row.get("StaticID"), str)}
+    return week if present.issuperset(selected) else None
+
+
 class GuildWeeklyService:
     def __init__(self, guild):
         self.guild, self.client, self.runtime = guild, guild.client, guild.runtime
@@ -34,7 +61,10 @@ class GuildWeeklyService:
         guild = state.get("GuildData") or {}
         record = guild.get("Record") or {}
         week = _nonnegative_int(record.get("LastResetQuestWeek")) if joined else None
-        personal_known = week is not None and self.runtime.get("weeklyPersonalWeek") == week
+        own = state.get("PlayerGuildInfo") or {}
+        member_week = _nonnegative_int(own.get("NowGuildQuestWeek"))
+        member_current = week is not None and member_week == week
+        personal_current = week is not None and self.runtime.get("weeklyPersonalWeek") == week
         catalog = weekly_catalog()
         quests = {row.get("StaticID"): row for row in (state.get("QuestContainer") or {}).get("Quests") or []
                   if isinstance(row, dict)}
@@ -43,17 +73,16 @@ class GuildWeeklyService:
         ids = record.get("GuildQuestIDList") or [] if joined else []
         for identifier in dict.fromkeys(item for item in ids if isinstance(item, str)):
             meta = catalog["personal"].get(identifier) or {}
-            quest = quests.get(identifier) or {} if personal_known else {}
+            quest = (quests.get(identifier) or {}) if personal_current else {}
             count = _nonnegative_int(quest.get("Count"))
             target = meta.get("target")
             rewarded = quest.get("IsRewarded") is True
             uncertain = identifier in pending and not rewarded
-            ready = (personal_known and target is not None and count is not None and count >= target
+            ready = (member_current and target is not None and count is not None and count >= target
                      and quest.get("IsFinish") is True and quest.get("IsRewarded") is False and not uncertain)
             personal.append({"id": identifier, "name": meta.get("name", identifier), "count": count,
                              "target": target, "state": "claimed" if rewarded else "uncertain" if uncertain
                              else "ready" if ready else "progress" if target and count is not None else "unknown"})
-        own = state.get("PlayerGuildInfo") or {}
         save = own.get("PlayerGuildQuestSave") or {}
         save_week = _nonnegative_int(save.get("LastRewardQuestWeek"))
         rewarded = save.get("RewardedGuildQuestList", [])
@@ -71,10 +100,12 @@ class GuildWeeklyService:
             count = _nonnegative_int(quest.get("Count")) if current else None
             if count is not None:
                 scores.append(count)
-            valid = rewards_known and current
+            valid = member_current and rewards_known and current
             ready = valid and count is not None and count >= meta["target"] and quest.get("IsFinish") is True
             tiers.append({"id": identifier, **meta, "state": "claimed" if identifier in claimed
                           else "ready" if ready else "progress" if valid else "unknown"})
+        personal_known = personal_current and (not self.runtime.get("weeklyPersonalPartial")
+                                               or bool(personal) and all(row["count"] is not None for row in personal))
         return {"week": week, "personalKnown": personal_known, "rewardsKnown": rewards_known,
                 "personal": personal if joined else [], "tiers": tiers if joined else [],
                 # Completed tiers can stop counting; the client uses the highest

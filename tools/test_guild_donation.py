@@ -83,6 +83,7 @@ class GuildDonationTests(unittest.TestCase):
         patch("httpx.Client.request", side_effect=AssertionError("No live requests")).start()
         self.client = DonationClient()
         self.acc = accounts.Account("donor@example.invalid", self.client, None)
+        self.acc.toggles.clear()
         self.client.account = self.acc
         # Existing protocol cases deliberately spend the entire available balance.
         self.acc.params["guild_auto_donate"] = {"reserve": {"gold": 0, "courage": 0}}

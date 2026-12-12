@@ -17,7 +17,7 @@ ITEM = CURRENT + '_2'
 
 
 def catalog():
-    stores = [dict(ID=sid, Type='SideStory', ActivityID=aid)
+    stores = [dict(ID=sid, Type='SideStory', ActivityID=aid, Icon=f'Hero/{aid[6:]}/Img[Icon_Head_S_{aid[6:]}]')
               for sid, aid in [(CURRENT, 'BranchH806'), (OLD, 'BranchH610')]]
     activities = [dict(ID=aid, Name=name, RemainDay='7') for aid, name in
                   [('BranchH806', '甜蜜顾问的优雅清算'), ('BranchH610', '远离喧嚣的插曲')]]
@@ -131,6 +131,72 @@ class ActivityStoreTests(unittest.TestCase):
         self.run_shop()
         self.assertEqual(len(self.client.calls), 1)
 
+    def test_bond_ticket_purchase_logs_the_actual_drops(self):
+        ticket_id = CURRENT + '_1'
+        bond = {'DropID': '', 'DropIndex': 0,
+                'Artifact': {'_id': {'$oid': 'bond-1'}, 'StaticID': 'A0030', 'Star': 4}}
+        ticket = {'Item': {'StaticID': '211', 'Count': 1}}
+        cases = [
+            ('opened', [bond], {}, 1, False, False),
+            ('duplicate instance', [bond], {'Items': [deepcopy(bond)]}, 1, False, False),
+            ('ticket only', [ticket], {}, 0, True, False),
+            ('incomplete drop', [{'Artifact': {'Star': 4}}], {}, 0, False, True),
+        ]
+        for name, drops, virtual_drop, bond_count, has_ticket, incomplete in cases:
+            with self.subTest(name=name):
+                client, runtime = ReplayClient(), {}
+                client.account_state['ItemContainer']['Items'][0]['Count'] = 1200
+                client.transform = lambda result: {**result, 'Drop': {'Items': drops}, 'VirtualDrop': virtual_drop}
+                picks = [{'storeId': CURRENT, 'itemId': ticket_id, 'count': 1, 'startMs': NOW - shop.DAY_MS}]
+                result = shop.buy_batch(client, picks, params={}, runtime=runtime)
+                self.assertEqual(result['purchased'], [0], result)
+                self.assertNotIn(ticket_id, runtime['waitingForLogin'])
+                line, = result['lines']
+                self.assertEqual(line.count('4★ 羁绊·压抑的愉悦'), bond_count)
+                self.assertEqual('4★羁绊券' in line, has_ticket)
+                self.assertEqual('掉落明细未能完整解析' in line, incomplete)
+
+    def test_manual_purchase_uses_exact_count_and_shares_stock_with_automatic_purchase(self):
+        start = self.status()['stores'][0]['startMs']
+        for quantity, period in ((2, start - 1000), (6, start), (0, start), (True, start)):
+            rejected = shop.buy_one(self.client, CURRENT, ITEM, quantity, period, params={}, runtime=self.runtime)
+            self.assertFalse(rejected['ok'])
+        self.assertEqual(self.client.calls, [])
+        result = shop.buy_one(self.client, CURRENT, ITEM, 2, start, params={}, runtime=self.runtime)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(self.client.calls[0][1]['Count'], 2)
+        self.assertEqual(self.status()['stores'][0]['goods'][0]['remaining'], 3)
+        self.assertEqual(self.status()['stores'][0]['wallet']['AH806'], 298)
+        self.assertTrue(self.run_shop()['ok'])
+        self.assertEqual([request['Count'] for _, request in self.client.calls], [2, 3])
+
+    def test_unconfirmed_manual_purchase_pauses_manual_and_automatic_purchases(self):
+        start = self.status()['stores'][0]['startMs']
+        self.client.error = TimeoutError('timeout')
+        result = shop.buy_one(self.client, CURRENT, ITEM, 2, start, params={}, runtime=self.runtime)
+        self.assertFalse(result['ok'])
+        self.assertTrue(self.status()['stores'][0]['goods'][0]['waiting'])
+        self.assertFalse(shop.buy_one(self.client, CURRENT, ITEM, 2, start, params={}, runtime=self.runtime)['ok'])
+        self.assertTrue(self.run_shop()['skipped'])
+        self.assertEqual(len(self.client.calls), 1)
+
+    def test_manual_batch_caps_remaining_stock_and_skips_sold_out_products(self):
+        open_stores = self.status()['stores']
+        records = self.client.account_state['StoreRecordContainer']['Records']
+        for store_id, item_id, bought in ((CURRENT, ITEM, 3), (CURRENT, CURRENT + '_1', 1)):
+            record = tasks._synth_record(item_id, store_id)
+            records.append({**record, '_id': {'$oid': item_id}, 'BuyCount': bought})
+        picks = [
+            {'storeId': CURRENT, 'itemId': CURRENT + '_1', 'count': 1, 'startMs': open_stores[0]['startMs']},
+            {'storeId': CURRENT, 'itemId': ITEM, 'count': 5, 'startMs': open_stores[0]['startMs']},
+            {'storeId': OLD, 'itemId': OLD + '_2', 'count': 2, 'startMs': open_stores[1]['startMs']},
+        ]
+        result = shop.buy_batch(self.client, picks, params={}, runtime=self.runtime)
+        self.assertEqual(result['purchased'], [1, 2])
+        self.assertIn('售罄跳过 1 项', result['detail'])
+        self.assertEqual([(request['Record']['StaticID'], request['Count']) for _, request in self.client.calls],
+                         [(ITEM, 2), (OLD + '_2', 2)])
+
     def test_insufficient_balance_waits_without_request_then_inventory_increase_resumes(self):
         self.client.account_state['ItemContainer']['Items'][0]['Count'] = 80
         self.assertEqual(self.status()['note'], '活动道具不足')
@@ -239,6 +305,81 @@ class ActivityStoreTests(unittest.TestCase):
     def test_server_clock_deadline_is_converted_to_local_scheduler_time(self):
         result = tasks.next_claim_times(self.client.account_state, {}, now_ms=NOW, local_now_ms=NOW + 60_000)
         self.assertEqual(result['activity_store']['nextMs'], NOW + shop.DAY_MS + 60_000)
+
+    def test_oath_tickets_use_separate_balances_and_reset_monthly(self):
+        from datetime import datetime, timezone
+        month_start = int(datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp() * 1000)
+        data = json.loads((ROOT / 'assets/game_config.json').read_text(encoding='utf8'))['activityStores']
+        st = self.client.account_state
+        recruit, mystery = 'OathCertificate14', 'OathCertificate13'
+        st['ItemContainer']['Items'] += [{'StaticID': '22', 'Count': 20}, {'StaticID': '21', 'Count': 1}]
+        st['ActivityDBSettingContainer']['SettingList'].append({'ActivityID': 'Version_OCshopTicket', 'IsIgnoreTime': True})
+        record = tasks._synth_record(recruit, 'OathCertificate')
+        record.update(BuyCount=5, LastBuyTime={'$date': month_start - 1000})
+        st['StoreRecordContainer']['Records'].append(record)
+        def goods(now):
+            result = shop.status(st, {'items': [recruit, mystery]}, now_ms=now)
+            return {row['id']: row for store in result['stores'] if store['id'] == 'OathCertificate' for row in store['goods']}
+        with patch.object(shop, 'catalog', return_value=data):
+            self.assertEqual(goods(month_start - 1)[recruit]['remaining'], 0)
+            rows = goods(month_start)
+            self.assertEqual((rows[recruit]['remaining'], rows[recruit]['buyable'], rows[mystery]['buyable']), (5, 1, 0))
+            st['ItemContainer']['Items'][-1]['Count'] = 2
+            self.assertEqual(goods(month_start)[mystery]['buyable'], 1)
+            for key, price, limit in [('OathCertificate4', 8, 1), ('OathCertificate11', 12, 2)]:
+                row = rows[key]
+                self.assertEqual((row['reset'], row['currency'], row['price'], row['limit'], row['buyable']), ('Week', '22', price, limit, 1))
+
+    def test_vip_resource_pack_needs_stage_clear_and_gold(self):
+        data = json.loads((ROOT / 'assets/game_config.json').read_text(encoding='utf8'))['activityStores']
+        st = self.client.account_state
+        st['ActivityDBSettingContainer']['SettingList'] += [
+            {'ActivityID': aid, 'IsIgnoreTime': True} for aid in ('Version_VIPGIFT', 'VIPGIFT_VIP0')]
+        st['ItemContainer']['Items'].append({'StaticID': '1', 'Count': 9999})
+        with patch.object(shop, 'catalog', return_value=data):
+            def pack():
+                result = shop.status(st, {'items': ['VIPGIFT_VIP0']}, now_ms=NOW)
+                return next(row for store in result['stores'] for row in store['goods'] if row['id'] == 'VIPGIFT_VIP0')
+            self.assertEqual(pack()['requirement'], '需通关 1-3-6')
+            st['SceneDataContainer'] = {'Scenes': [{'StaticID': '1_3_6', 'PassCount': 1}]}
+            self.assertEqual(pack()['buyable'], 0)
+            st['ItemContainer']['Items'][-1]['Count'] = 10000
+            row = pack()
+            self.assertEqual((row['buyable'], row['limit'], row['reset']), (1, 1, 'Month'))
+
+    def test_periodic_shop_crosses_week_and_only_spends_available_balance(self):
+        from datetime import datetime, timezone
+        monday = int(datetime(2026, 11, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        sid, store = 'MedalHonor2', 'MedalHonor'
+        data = json.loads((ROOT / 'assets/game_config.json').read_text(encoding='utf8'))['activityStores']
+        st = self.client.account_state
+        st['ItemContainer']['Items'].append({'StaticID': '26', 'Count': 30})
+        previous = tasks._synth_record(sid, store)
+        previous.update(_id={'$oid': 'm'}, BuyCount=3, LastBuyTime={'$date': monday-10000},
+                        LastResetTime={'$date': monday-10000})
+        st['StoreRecordContainer']['Records'].append(previous)
+        weekly = {**previous, 'StaticID': 'MedalHonor1', '_id': {'$oid': 'w'}, 'BuyCount': 1}
+        st['StoreRecordContainer']['Records'].append(weekly)
+        params = {'items': [sid, 'MedalHonor1']}
+        def settle(route, payload):
+            self.assertEqual((payload['Record']['StaticID'], payload['Count'], payload['Record']['BuyCount']),
+                             (sid, 1, 0))
+            return {'CommodityRecord': {**previous, 'BuyCount': 1, 'LastResetTime': {'$date': monday},
+                                        'LastBuyTime': {'$date': monday}},
+                    'CostItems': [{'NowItem': {'StaticID': '26', 'Count': 0}}]}
+        with patch.object(shop, 'catalog', return_value=data), patch.object(shop.game_clock, 'now_ms', return_value=monday+5000):
+            self.assertFalse(shop.status(st, params, now_ms=monday-1)['ready'])
+            status = shop.status(st, params, now_ms=monday+5000)
+            rows = next(s['goods'] for s in status['stores'] if s['id'] == store)
+            self.assertEqual([(r['remaining'], r['buyable']) for r in rows], [(1, 0), (3, 1)])
+            with patch.object(self.client, 'call', side_effect=settle) as request:
+                result = shop.task(self.client, params, {})
+                self.assertTrue(result['ok'], result)
+                request.assert_called_once()
+            tuesday = shop.status(st, params, now_ms=monday+shop.DAY_MS+5000)
+            rows = next(s['goods'] for s in tuesday['stores'] if s['id'] == store)
+            self.assertEqual([r['remaining'] for r in rows], [1, 3])
+            self.assertIn('26', tuesday['watchCurrencies'])
 
 
 if __name__ == '__main__':

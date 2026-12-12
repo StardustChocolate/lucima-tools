@@ -41,6 +41,8 @@ def cycle(stamp, reset):
     if reset is None:
         return None
     date = datetime.fromtimestamp(stamp / 1000, UTC)
+    if reset == 'Day':
+        return date.date()
     if reset == 'Month':
         return date.year, date.month
     year, week, _ = date.isocalendar()
@@ -49,7 +51,9 @@ def cycle(stamp, reset):
 
 def reset_at(now, reset):
     date = datetime.fromtimestamp(now / 1000, UTC)
-    if reset == 'Week':
+    if reset == 'Day':
+        result = date.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    elif reset == 'Week':
         result = date.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=7 - date.weekday())
     else:
         result = datetime(date.year + (date.month == 12), date.month % 12 + 1, 1, tzinfo=UTC)

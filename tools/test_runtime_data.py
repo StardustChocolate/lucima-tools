@@ -293,6 +293,13 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.store.current().manifest['buildVersion'], BUILD_VERSION)
         self.assertFalse(any(url.endswith('.bundle') for _, url in self.calls))
 
+    def test_activated_rules_wake_accounts_waiting_for_game_data(self):
+        from types import SimpleNamespace
+        wake = threading.Event()
+        with patch('backend.accounts.all_accounts', return_value=[SimpleNamespace(_wake=wake)]):
+            self.assertEqual(self.check()['phase'], 'ready')
+        self.assertTrue(wake.is_set())
+
     def test_corrupt_bundle_is_downloaded_again(self):
         self.check()
         next((Path(self.temp.name) / "bundles").glob("*.bundle")).write_bytes(b"oops")

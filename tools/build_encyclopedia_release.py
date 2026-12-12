@@ -51,6 +51,22 @@ def prepare_avatars(ark2_root, bundle):
 
 def build_release(args):
     pool = args.output.resolve()
+    if getattr(args, "collection", "characters") == "bonds":
+        from bond_encyclopedia_release import collect_bond_release
+        from build_bond_encyclopedia import build as build_bonds
+        if args.from_existing:
+            release = collect_bond_release(pool)
+            save_plan(release, pool / ".bond-release-plan.json")
+        else:
+            if not args.version:
+                raise ValueError("Specify a new resource version with --version")
+            report = build_bonds(args.ark2_root.resolve(), pool, args.version)
+            atomic_write(args.work_dir.resolve() / ("bonds-" + args.version) / "data.json", json_bytes(report))
+            release = collect_bond_release(pool)
+        print(f"羁绊构建校验通过：{release.counts['bonds']} 张资料及成品图鉴", flush=True)
+        print("发布计划：" + str(pool / ".bond-release-plan.json"), flush=True)
+        print("本地构建完成；未上传云端。", flush=True)
+        return release
     if args.from_existing:
         release = collect_release(pool, version=args.version, cards=args.cards)
     else:
@@ -89,6 +105,7 @@ def build_release(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", help="New resource version; independent of the application version")
+    parser.add_argument("--collection", choices=("characters", "bonds"), default="characters")
     parser.add_argument("--ark2-root", type=Path, default=ROOT.parent / "ark2")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--work-dir", type=Path, default=DEFAULT_WORK)

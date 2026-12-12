@@ -5,10 +5,12 @@ This is part of sync_game_metadata, not a separate one-off resource refresh.
 """
 from __future__ import annotations
 
+import csv
 import hashlib
 from collections import Counter
 import json
 from pathlib import Path
+import re
 
 try:
     from .game_table_dsl import DSLParser, DSLParseError
@@ -30,7 +32,8 @@ TABLE_FIELDS = {
     "AIAction": ("ID", "Priority", "Condition1", "Condition2", "Condition3",
                  "TargetSetting1", "TargetSetting2", "TargetSetting3", "TargetSetting4", "TargetSetting5", "SkillIndex"),
     "Scene": ("ID", "Chapter", "Name", "PreScene", "LV", "Energy", "EnterCost", "ActivityIDs", "ServerBattle", "TurnRole",
-              "RoleStatusInfo1", "RoleStatusInfo2", "MyCampTeam", "WaveInfoJsonString", "WaveInfo2JsonString", "WaveInfo3JsonString"),
+              "RoleStatusInfo1", "RoleStatusInfo2", "MyCampTeam", "WaveInfoJsonString", "WaveInfo2JsonString", "WaveInfo3JsonString",
+              "IsStoryMainLine", "SceneNum"),
     "Activity": ("ID", "IsUnlimitTime"),
     "RoleProperty": ("ID", "LV", *STATS),
     "RoleAwaken": ("RoleID", "LV", "EnhanceSkill", "HPValue", "AttackValue", "HPRate", "AttackRate",
@@ -44,6 +47,7 @@ TABLE_FIELDS = {
     "PublicVariable": ("ID", "VALUE", "SValue"),
 }
 LEVEL_KEYS = {"RoleProperty": "ID", "RoleAwaken": "RoleID", "SkillLevel": "SkillID"}
+MAIN_STORY_ID = re.compile(r"([1-9]\d*)_([1-9]\d*)_([1-9]\d*)\Z")
 
 
 def read_rows(source: Path, name: str):
@@ -72,6 +76,47 @@ def read_rows(source: Path, name: str):
 def build_sweep_energy(source: Path) -> dict:
     return {row["ID"]: int(row["Energy"]) for _, row in read_rows(source, "Scene")
             if row["ID"].startswith(("Hunt", "Elf", "BH", "URG_")) and "Energy" in row}
+
+
+def build_main_story(source: Path, scene_rows) -> dict:
+    scenes = []
+    for number, row in scene_rows:
+        match = MAIN_STORY_ID.fullmatch(row["ID"])
+        main = row.get("IsStoryMainLine") == "TRUE"
+        side = bool(match and int(match[3]) > 10 and not main)
+        if match and (main or side):
+            scenes.append((number, row, side))
+    if not scenes:
+        return {}
+    path = source / "文本" / "数据表" / "sd_Chapter.txt"
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        chapters = {row["ID"]: row["ActivityIDs"] for row in csv.DictReader(stream, delimiter="@")}
+    result = {}
+    for number, raw, side in scenes:
+        sid = raw["ID"]
+        row = {key: raw[key] for key in ("Chapter", "PreScene", "SceneNum", "Energy", "EnterCost", "ServerBattle")
+               if key in raw}
+        row["ActivityIDs"] = list(filter(None, [*chapters[raw["Chapter"]].split("~"),
+                                               *raw.get("ActivityIDs", "").split("~")]))
+        row["sideStory"] = side
+        if raw.get("LV"):
+            row["LV"] = raw["LV"]
+
+        def parse(key):
+            try:
+                return DSLParser(raw[key]).parse()
+            except DSLParseError as exc:
+                raise ValueError(f"Invalid main story DSL Scene:{number}:{key}: {exc}") from exc
+
+        row["Waves"] = [parse(key) for key in ("WaveInfoJsonString", "WaveInfo2JsonString", "WaveInfo3JsonString")
+                        if key in raw]
+        for key in ("MyCampTeam", "RoleStatusInfo1", "RoleStatusInfo2"):
+            if key in raw:
+                row[key] = parse(key)
+        if sid in result:
+            raise ValueError(f"Duplicate main story scene: {sid}")
+        result[sid] = row
+    return result
 
 
 def build_battle_metadata(source: Path, provenance: dict) -> tuple[dict, dict]:
@@ -106,6 +151,8 @@ def build_battle_metadata(source: Path, provenance: dict) -> tuple[dict, dict]:
 
     for name in TABLE_FIELDS:
         rows = list(read_rows(source, name))
+        if name == "Scene":
+            tables["MainStory"] = build_main_story(source, rows)
         hashes[name] = hashlib.sha256((source / "文本" / "数据表" / f"sd_{name}.txt").read_bytes()).hexdigest()
         expected_hash = provenance["table_sha256"].get(name)
         if expected_hash and expected_hash != hashes[name]:
@@ -125,6 +172,9 @@ def build_battle_metadata(source: Path, provenance: dict) -> tuple[dict, dict]:
                 raise ValueError(f"Invalid battle ID: {name}:{number}")
             if name == "Scene" and not identifier.startswith(("MysteriousRealm_", "BH")):
                 continue
+            if name == "Scene":
+                row.pop("IsStoryMainLine", None)
+                row.pop("SceneNum", None)
             if name == "Scene" and identifier.startswith("BH"):
                 row["Waves"] = [parse(row.pop(key), name, number, key)
                                 for key in ("WaveInfoJsonString", "WaveInfo2JsonString", "WaveInfo3JsonString") if row.get(key)]

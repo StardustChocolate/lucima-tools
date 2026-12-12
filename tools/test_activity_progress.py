@@ -289,6 +289,47 @@ class ActivityProgressTests(unittest.TestCase):
 
 
 class SceneDropLogTests(unittest.TestCase):
+    def test_activity_reserves_only_live_urgent_missions_before_sending(self):
+        scene = "BH610_1_13"
+        for balance, reserve, allowed in ((25, True, False), (26, True, False), (27, True, True), (24, False, True)):
+            with self.subTest(balance=balance, reserve=reserve):
+                c = client_fixture()
+                c.account_state["UrgentMissionContainer"] = {"Missions": [
+                    {"SceneID": "URG_1_4_1"}, {"SceneID": "URG_1_4_2"},
+                    {"SceneID": "URG_1_4_3", "EndTime": {"$date": 1}}]}
+                c.account_state["ItemContainer"]["Items"][0]["Count"] = balance
+                c.apply_scene_reward({"SceneData": {"StaticID": scene, "Stars": [1, 0, 0]}})
+                c.call = Mock(return_value={"Drop": {"Items": [{"Item": {"StaticID": "1", "Count": 1}}]}})
+                result = tasks.activity_once(c, scene, "T", reserve_urgent=reserve)
+                self.assertEqual(result["ok"], allowed)
+                self.assertEqual(c.call.call_count, int(allowed))
+                if not allowed:
+                    self.assertEqual(result["detail"], f"体力不足（{balance}/27，含紧急任务预留 3），已停止扫荡")
+                    c.resource_gauges = Mock(side_effect=[{"stamina": {"current": 2}}, {"stamina": {"current": 1}}])
+                    cleanup = tasks.cleanup_urgent_missions(c, "T", clear_all=True)
+                    self.assertTrue(cleanup["ok"])
+                    self.assertEqual(len(cleanup["results"]), 2)
+                    self.assertEqual(c.call.call_count, 2)
+
+    def test_activity_reserves_one_point_with_no_pending_missions(self):
+        c = client_fixture()
+        c.resource_gauges = Mock(side_effect=[{"stamina": {"current": n}} for n in (24, 25)])
+        self.assertTrue(tasks._sweep_stamina_stop(c, "BH610_1_13", True)["precheckStop"])
+        self.assertIsNone(tasks._sweep_stamina_stop(c, "BH610_1_13", True))
+
+    def test_sweep_checks_each_attempt_against_the_current_balance(self):
+        for scene, cost in (("HuntFire_13", 20), ("ElfFire_4", 12)):
+            with self.subTest(scene=scene):
+                c = client_fixture()
+                c.apply_scene_reward({"SceneData": {"StaticID": scene, "Stars": [1, 0, 0]}})
+                c.resource_gauges = Mock(side_effect=[{"stamina": {"current": cost}}, {"stamina": {"current": 8}}])
+                c.call = Mock(return_value={"Drop": {"Items": [{"Item": {"StaticID": "1", "Count": 1}}]}})
+                self.assertTrue(tasks.sweep_once(c, scene, "T")["ok"])
+                stopped = tasks.sweep_once(c, scene, "T")
+                self.assertTrue(stopped["precheckStop"])
+                self.assertEqual(stopped["detail"], f"体力不足（8/{cost}），已停止扫荡")
+                c.call.assert_called_once()
+
     def test_sweep_and_first_clear_share_one_mixed_drop_line_with_equipment_cards(self):
         client = client_fixture()
         sid = "BH610_1_1"

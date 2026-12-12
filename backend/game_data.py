@@ -31,6 +31,14 @@ def sweep_energy() -> dict:
     return costs
 
 
+@resources.cached
+def mail_message_keys() -> dict:
+    keys = resources.read_json("assets/game_config.json", {}).get("mailMessageKeys")
+    if keys is None:  # Installed snapshots from before the mail table was included.
+        keys = resources.Snapshot().read("assets/game_config.json", {}).get("mailMessageKeys", {})
+    return keys
+
+
 def public_int(identifier: str) -> int:
     try:
         return int(metadata()["tables"]["PublicVariable"][identifier]["VALUE"])

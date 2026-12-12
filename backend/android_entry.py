@@ -31,3 +31,9 @@ def effective_proxy() -> str:
     """当前实际生效的代理地址（空串=直连，靠系统 VPN/TUN 截流）。"""
     from . import config
     return config.get_proxy() or ""
+
+
+def export_log_zip(fd: int, entry_name: str, header: str):
+    from .logutil import write_developer_log_archive
+    with os.fdopen(os.dup(fd), "wb") as destination:
+        write_developer_log_archive(destination, entry_name, header)

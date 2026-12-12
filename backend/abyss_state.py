@@ -112,12 +112,13 @@ def status_properties(unit: dict, tables: dict | None = None) -> dict:
     return result
 
 
-def initialize_units(start_info: dict, fantasy: dict, tables: dict | None = None, *, single_team=False) -> dict[str, dict]:
+def initialize_units(start_info: dict, fantasy: dict, tables: dict | None = None, *, single_team=False, scene=None) -> dict[str, dict]:
     tables = tables if tables is not None else metadata()["tables"]
     from .abyss_properties import _skill_level_rows, max_skill_level, refresh_abilities
 
     scene_id = (start_info.get("SceneData") or {}).get("StaticID")
-    scene = tables.get("Scene", {}).get(scene_id, {})
+    if scene is None:
+        scene = tables.get("Scene", {}).get(scene_id, {})
     # These entries are story/support-role account conditions, not Fantasy Bs.
     # Current Abyss scenes have none. Fail explicitly if a future scene adds them.
     if not single_team and (scene.get("RoleStatusInfo1") or scene.get("RoleStatusInfo2")):

@@ -175,5 +175,17 @@
  "VIPGIFT_VIPQuick4": {
   "store": "VIPGift",
   "name": "VIP快速战斗应援4"
+ },
+ "FriendShip4": {
+  "store": "FriendShip",
+  "name": "5面旗帜"
+ },
+ "MedalHonor1": {
+  "store": "MedalHonor",
+  "name": "技能模块"
+ },
+ "MedalHonor2": {
+  "store": "MedalHonor",
+  "name": "40点能源"
  }
 }

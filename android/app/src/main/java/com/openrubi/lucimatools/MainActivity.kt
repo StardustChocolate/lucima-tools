@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -25,6 +26,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.chaquo.python.Python
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -190,12 +192,19 @@ class MainActivity : AppCompatActivity() {
                 }
                 return jsonResult(false, detail = "请授予存储权限后再次保存")
             }
-            return try {
-                val savedTo = saveDeveloperLogFile(gameDataVersion)
-                jsonResult(true, path = savedTo)
-            } catch (error: Exception) {
-                jsonResult(false, detail = error.message ?: "保存开发者日志失败")
+            thread(isDaemon = true, name = "developer-log-export") {
+                val result = try {
+                    jsonResult(true, path = saveDeveloperLogFile(gameDataVersion))
+                } catch (error: Exception) {
+                    jsonResult(false, detail = error.message ?: "保存开发者日志失败")
+                }
+                webView.post {
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('lucima:log-export', {detail:$result}))", null
+                    )
+                }
             }
+            return """{"pending":true}"""
         }
 
         @JavascriptInterface
@@ -461,26 +470,23 @@ class MainActivity : AppCompatActivity() {
             "游戏数据版本：$safeDataVersion\n\n"
     }
 
-    private fun developerLogText(gameDataVersion: String): String {
-        val logDirectory = File(filesDir, "logs")
-        val sources = (3 downTo 1).map { File(logDirectory, "app.log.$it") } +
-            File(logDirectory, "app.log")
-        val chunks = sources.filter { it.isFile }.mapNotNull { file ->
-            file.readText(Charsets.UTF_8).trimEnd('\n').takeIf { it.isNotEmpty() }
-        }
-        val retained = if (chunks.isEmpty()) "（暂无日志）\n" else chunks.joinToString("\n") + "\n"
-        return developerLogHeader(gameDataVersion) + retained
-    }
-
     private fun saveDeveloperLogFile(gameDataVersion: String): String {
-        val filename = "LucimaTools-developer-log-${
+        val stem = "LucimaTools-developer-log-${
             SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
-        }.txt"
-        val contents = developerLogText(gameDataVersion).toByteArray(Charsets.UTF_8)
-        return saveDownloadFile(filename, contents, "text/plain")
+        }"
+        val header = developerLogHeader(gameDataVersion)
+        return saveDownloadFile("$stem.zip", "application/zip") { descriptor ->
+            Python.getInstance().getModule("backend.android_entry")
+                .callAttr("export_log_zip", descriptor.fd, "$stem.txt", header)
+        }
     }
 
-    private fun saveDownloadFile(filename: String, contents: ByteArray, mimeType: String): String {
+    private fun saveDownloadFile(filename: String, contents: ByteArray, mimeType: String): String =
+        saveDownloadFile(filename, mimeType) { descriptor ->
+            ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { it.write(contents) }
+        }
+
+    private fun saveDownloadFile(filename: String, mimeType: String, write: (ParcelFileDescriptor) -> Unit): String {
         val treeUri = customDownloadTreeUri()
         if (treeUri != null) {
             val root = DocumentsContract.buildDocumentUriUsingTree(
@@ -489,12 +495,17 @@ class MainActivity : AppCompatActivity() {
             val target = DocumentsContract.createDocument(
                 contentResolver, root, mimeType, filename
             ) ?: throw IllegalStateException("无法在所选文件夹中创建文件")
-            contentResolver.openOutputStream(target, "w")?.use { it.write(contents) }
-                ?: throw IllegalStateException("无法写入所选文件夹")
+            try {
+                contentResolver.openFileDescriptor(target, "w")?.use(write)
+                    ?: throw IllegalStateException("无法写入所选文件夹")
+            } catch (error: Exception) {
+                runCatching { DocumentsContract.deleteDocument(contentResolver, target) }
+                throw error
+            }
             return "${currentDownloadLocation()}/${uriDisplayName(target, filename)}"
         }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val savedName = saveToMediaStore(filename, contents, mimeType)
+            val savedName = saveToMediaStore(filename, mimeType, write)
             "$DEFAULT_DOWNLOAD_LABEL/$savedName"
         } else {
             @Suppress("DEPRECATION")
@@ -504,20 +515,25 @@ class MainActivity : AppCompatActivity() {
             directory.mkdirs()
             var target = File(directory, filename)
             var suffix = 1
-            while (target.exists()) {
+            while (!target.createNewFile()) {
                 val dot = filename.lastIndexOf('.')
                 val stem = if (dot > 0) filename.substring(0, dot) else filename
                 val extension = if (dot > 0) filename.substring(dot) else ""
                 target = File(directory, "$stem-$suffix$extension")
                 suffix += 1
             }
-            target.writeBytes(contents)
+            try {
+                ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_WRITE_ONLY).use(write)
+            } catch (error: Exception) {
+                target.delete()
+                throw error
+            }
             target.absolutePath
         }
     }
 
     private fun saveToMediaStore(
-        filename: String, contents: ByteArray, mimeType: String
+        filename: String, mimeType: String, write: (ParcelFileDescriptor) -> Unit
     ): String {
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, filename)
@@ -529,7 +545,7 @@ class MainActivity : AppCompatActivity() {
             MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
         ) ?: throw IllegalStateException("无法在系统下载文件夹中创建文件")
         try {
-            contentResolver.openOutputStream(uri, "w")?.use { it.write(contents) }
+            contentResolver.openFileDescriptor(uri, "w")?.use(write)
                 ?: throw IllegalStateException("无法写入系统下载文件夹")
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
@@ -741,7 +757,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onBackPressed() {
-        if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
+        webView.evaluateJavascript("window.returnToLoggedInAccount?.() === true") { handled ->
+            if (handled != "true" && !isFinishing && !isDestroyed) {
+                if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
+            }
+        }
     }
 
     override fun onDestroy() {

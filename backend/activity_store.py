@@ -14,6 +14,11 @@ from .game_data import enabled, timestamp
 
 TASK_ID = 'activity_store'
 DAY_MS = 86_400_000
+REGULAR_STORES = ('VIPGift', 'Normal', 'OathCertificate', 'FriendShip', 'MedalHonor')
+AUTO_STORE_EXTRAS = {
+    'VIPGift': ('VIPGIFT_VIP0',),
+    'OathCertificate': ('OathCertificate14', 'OathCertificate13', 'OathCertificate4', 'OathCertificate11'),
+}
 
 
 def build_catalog(stores, commodities, activities, names, loc, catalog_version=''):
@@ -25,6 +30,9 @@ def build_catalog(stores, commodities, activities, names, loc, catalog_version='
         return re.sub(r'<[^>]*>', '', str(value or '')).strip()
 
     for store in stores:
+        if store['ID'] in REGULAR_STORES:
+            result[store['ID']] = _regular_shop(store, commodities, loc, names)
+            continue
         if store.get('Type') != 'SideStory':
             continue
         aid = store.get('ActivityID')
@@ -57,7 +65,9 @@ def build_catalog(stores, commodities, activities, names, loc, catalog_version='
                           'limit': limit, 'activities': guards,
                           'unsupported': unsupported})
         if goods:
+            portrait = re.search(r'\[Icon_Head_S_(H\d+)(?:-\d+)?\]', store.get('Icon') or '')
             result[store['ID']] = {'id': store['ID'], 'activity': aid,
+                                  'portrait': portrait[1] if portrait else None,
                                   'name': text(loc.get('T_Chapter_Name_' + aid)
                                                or loc.get(activity.get('Name')) or activity.get('Name') or aid),
                                   'remainDays': int(activity.get('RemainDay') or 0),
@@ -68,6 +78,42 @@ def build_catalog(stores, commodities, activities, names, loc, catalog_version='
             'activities': {aid: {key: definitions[aid].get(key, '')
                                  for key in ('IsUnlimitTime', 'RemainDay')}
                            for aid in used if aid in definitions}}
+
+
+def _regular_shop(store, commodities, loc, names):
+    from .tasks import BUY_STORES, STORE_GOODS
+    sid = store['ID']
+    rows = {r['ID']: r for r in commodities if r.get('Store') == sid}
+    goods = []
+    selected_goods = [*STORE_GOODS[sid], *AUTO_STORE_EXTRAS.get(sid, ())]
+    for key in selected_goods:
+        row = rows.get(key)
+        if not row or int(row.get('LimitCount') or 0) <= 0:
+            continue
+        item = row.get('ItemID')
+        if sid == 'VIPGift':
+            item = '3' if key == 'VIPGIFT_VIP0' else '110'
+        condition = row.get('Condition') or ''
+        scene = re.fullmatch(r'\{CheckFun:"PassScene",CheckID:"([\w-]+)"\}', condition)
+        unsupported = (not item or not row.get('PriceItemID') or int(row.get('Price') or 0) <= 0
+                       or row.get('ResetCountType') not in ('Day', 'Week', 'Month')
+                       or bool(condition and not scene) or any(row.get(k) for k in
+                       ('PriceItemID2', 'Price2', 'Cost', 'CostType', 'Discount', 'AccountLv', 'LifeTime', 'CDTime')))
+        goods.append({'id': key, 'name': loc.get(row.get('Name')) or names.get(item) or key,
+                      'item': item, 'amount': int(row.get('ItemCount') or 1),
+                      'currency': row.get('PriceItemID'), 'price': int(row.get('Price') or 0),
+                      'limit': int(row['LimitCount']), 'reset': row.get('ResetCountType'),
+                      'activities': list(filter(None, [row.get('ActivityID'), row.get('VersionControl'),
+                                                        *(row.get('ActivityIDs') or '').split('~')])),
+                      'vip': int(row.get('VIPLV') or 0), 'scene': scene[1] if scene else None,
+                      'unsupported': unsupported})
+        if row.get('Icon') == 'Icon/Item[activity_on]':
+            goods[-1]['icon'] = 'activity_on'
+    icon = re.fullmatch(r'Icon/Item\[(\w+)\]', store.get('Icon') or '')
+    return {'id': sid, 'name': next(s['name'] for s in BUY_STORES if s['id'] == sid),
+            'regular': True, 'activity': store.get('ActivityID'), 'icon': icon[1] if icon else None,
+            'shelfOrder': [key for key in rows if key in selected_goods],
+            'goods': goods}
 
 
 @resources.cached
@@ -115,16 +161,38 @@ def _window(aid, settings, definitions, now_ms):
     return start <= now_ms < close, start, close
 
 
-def _record(state, sid, store):
-    from .tasks import _synth_record
+def _record_index(state):
     records = (state.get('StoreRecordContainer') or {}).get('Records')
     if not isinstance(records, list):
+        return None
+    index = {}
+    for row in records:
+        if isinstance(row, dict):
+            index.setdefault((row.get('Store'), row.get('StaticID')), []).append(row)
+    return index
+
+
+def _record(records, sid, store, reset=None, now_ms=None):
+    from .tasks import _synth_record
+    if records is None:
         raise GameError('购买记录缺失，等待登录同步刷新')
-    found = [row for row in records if isinstance(row, dict)
-             and row.get('StaticID') == sid and row.get('Store') == store]
+    found = records.get((store, sid), [])
     if len(found) > 1 or found and _count(found[0].get('BuyCount')) is None:
         raise GameError('购买记录异常，等待登录同步刷新')
-    return deepcopy(found[0]) if found else _synth_record(sid, store)
+    record = deepcopy(found[0]) if found else _synth_record(sid, store)
+    if reset in ('Day', 'Week', 'Month'):
+        from .guild_store import cycle, record_stamp
+        try:
+            stamp = record_stamp(record.get('LastResetTime'))
+            if record['BuyCount']:
+                stamp = max(stamp, record_stamp(record.get('LastBuyTime')))
+            if stamp >= 0 and cycle(stamp, reset) > cycle(now_ms, reset):
+                raise ValueError('future cycle')
+            if stamp < 0 or cycle(stamp, reset) != cycle(now_ms, reset):
+                record.update(BuyCount=0, FreeBuyCount=0, LastResetTime={'$date': now_ms})
+        except (GameError, ValueError, OverflowError, OSError) as exc:
+            raise GameError('商品周期记录异常，等待登录同步刷新') from exc
+    return record
 
 
 def status(state, params=None, runtime=None, *, now_ms=None):
@@ -140,8 +208,14 @@ def status(state, params=None, runtime=None, *, now_ms=None):
     pending, insufficient = runtime.get('waitingForLogin') or {}, runtime.get('waitingForBalance') or {}
     held = {value.get('currency') for value in pending.values() if value.get('hold')}
     stores, deadlines = [], []
-    for shop in data['stores'].values():
-        live, start, close = _window(shop['activity'], settings, data['activities'], now_ms)
+    from .guild_store import reset_at
+    scenes = {r.get('StaticID') for r in (state.get('SceneDataContainer') or {}).get('Scenes') or []
+              if r.get('PassCount', 0) > 0 or any(r.get('Stars') or [])}
+    vip_level = _count((state.get('VIPInfo') or {}).get('LV')) or 0
+    records = _record_index(state)
+    for catalog_index, shop in enumerate(data['stores'].values()):
+        live, start, close = (_window(shop['activity'], settings, data['activities'], now_ms)
+                              if shop['activity'] else (True, None, None))
         if not live:
             if start is not None and start > now_ms:
                 deadlines.append(start)
@@ -154,28 +228,37 @@ def status(state, params=None, runtime=None, *, now_ms=None):
                 continue
             available = all(_window(aid, settings, data['activities'], now_ms)[0]
                             for aid in meta['activities'])
+            requirement = None
+            if vip_level < meta.get('vip', 0):
+                requirement = f'需 VIP {meta["vip"]}'
+            elif meta.get('scene') and meta['scene'] not in scenes:
+                requirement = '需通关 ' + meta['scene'].replace('_', '-')
+            available = available and not requirement
             error, bought = None, None
             try:
-                bought = _record(state, meta['id'], shop['id'])['BuyCount']
+                bought = _record(records, meta['id'], shop['id'], meta.get('reset'), now_ms)['BuyCount']
             except GameError as exc:
                 error = str(exc)
             balance = balances.get(meta['currency'], 0) if isinstance(inventory, list) else None
             remaining = max(0, meta['limit'] - bought) if bought is not None else None
             waiting = meta['id'] in pending or meta['currency'] in held
             short = meta['id'] in insufficient and (balance is None or balance <= insufficient[meta['id']])
-            buyable = min(remaining, balance // meta['price']) if remaining is not None and balance is not None else 0
+            buyable = min(remaining, balance // meta['price']) if remaining is not None and balance is not None and meta['price'] > 0 else 0
             if waiting or short or error or not available or meta['unsupported']:
                 buyable = 0
-            picked = meta['id'] in selected and (shop['id'] not in periods or periods[shop['id']] == start)
+            picked = meta['id'] in selected and (shop.get('regular') or shop['id'] not in periods or periods[shop['id']] == start)
+            if picked and meta.get('reset') in ('Day', 'Week', 'Month') and not remaining and not error:
+                deadlines.append(reset_at(now_ms, meta['reset']) + 5000)
             goods.append({**meta, 'selected': picked, 'bought': bought,
                           'remaining': remaining, 'balance': balance, 'buyable': buyable,
                           'waiting': waiting, 'error': error, 'available': available,
-                          'insufficient': short})
+                          'insufficient': short, 'requirement': requirement})
         currencies = list(dict.fromkeys(row['currency'] for row in goods))
         stores.append({key: value for key, value in shop.items() if key != 'goods'} | {
-            'goods': goods, 'startMs': start, 'endMs': close,
+            'goods': goods, 'catalogIndex': catalog_index, 'startMs': start, 'endMs': close,
             'wallet': {key: balances.get(key, 0) if isinstance(inventory, list) else None for key in currencies}})
-    stores.sort(key=lambda shop: (shop['endMs'] is None, -(shop['endMs'] or 0), shop['id']))
+    stores.sort(key=lambda shop: (bool(shop.get('regular')), shop['endMs'] is None, -(shop['endMs'] or 0),
+                                  REGULAR_STORES.index(shop['id']) if shop.get('regular') else shop['id']))
     targets = [row for shop in stores for row in shop['goods'] if row['selected']]
     unfinished = [row for row in targets if row['remaining'] is None or row['remaining'] > 0]
     ready = any(row['buyable'] for row in targets)
@@ -198,15 +281,139 @@ def status(state, params=None, runtime=None, *, now_ms=None):
     elif not any(row['available'] for row in unfinished):
         note = '所选商品暂未开放'
     else:
-        note = '活动道具不足'
+        note = '货币不足' if any(row.get('reset') for row in unfinished) else '活动道具不足'
     return {'stores': stores, 'ready': ready, 'note': note,
             'nextMs': min(deadlines) if deadlines else None, 'watchCurrencies': sorted(watched),
             'serverNowMs': now_ms, 'localNowMs': int(time.time() * 1000),
             'dataVersion': resources.snapshot().version}
 
 
-def task(client, params=None, runtime=None, on_partial=None):
+def _purchase(client, shop, row, count, runtime, now_ms):
+    from . import gacha
     from .tasks import _buy_payload, _collect_items, _fmt_items
+    sid, currency = row['id'], row['currency']
+    saved = _record(_record_index(client.account_state), sid, shop['id'], row.get('reset'), now_ms)
+    pending = runtime.setdefault('waitingForLogin', {})
+    pending[sid] = {'currency': currency, 'hold': True}
+    try:
+        try:
+            response = client.call('StoreHandler.BuyCommodity', _buy_payload(client, saved, count))
+        except (GameMessage, TaskDeferred):
+            pending.pop(sid, None)
+            raise
+        costs = response.get('CostItems') or []
+        if not any(isinstance(entry, dict) and isinstance(entry.get('NowItem'), dict)
+                   and entry['NowItem'].get('StaticID') == currency
+                   and _count(entry['NowItem'].get('Count')) is not None for entry in costs):
+            raise GameError('购买后的货币余额未确认')
+        client._apply_now_items(response)
+        pending[sid]['hold'] = False
+        record = response.get('CommodityRecord') or {}
+        if (record.get('StaticID') != sid or record.get('Store') != shop['id']
+                or not record.get('_id')
+                or _count(record.get('BuyCount')) != saved['BuyCount'] + count):
+            raise GameError('商品购买结果未确认')
+        client._apply_commodity_record(response)
+        if _record(_record_index(client.account_state), sid, shop['id'])['BuyCount'] != record['BuyCount']:
+            raise GameError('商品购买记录未同步')
+        pending.pop(sid, None)
+        runtime.setdefault('waitingForBalance', {}).pop(sid, None)
+    except TaskDeferred:
+        raise
+    except Exception as exc:
+        if isinstance(exc, GameMessage) and 'item not enough' in str(exc).lower():
+            runtime.setdefault('waitingForBalance', {})[sid] = row['balance']
+            return False, f'{row["name"]}：货币不足（{exc}）'
+        pending.setdefault(sid, {'currency': currency, 'hold': False})
+        return False, f'{row["name"]}：{exc}，等待登录同步刷新'
+
+    quantity = count if shop.get('regular') else count * row['amount']
+    line = f'{shop["name"]}：已购买{row["name"]} ×{quantity}'
+    # Stock and balance are already confirmed, independently of the reward description.
+    rewards = []
+    try:
+        gains = {}
+        _collect_items((response.get('Drop') or {}).get('Items') or [], gains)
+        if gains:
+            rewards.append(_fmt_items(gains))
+        rewards.extend(gacha.result_label(entry) for entry in gacha.results(response))
+    except (GameError, TypeError, ValueError, AttributeError):
+        line += '，掉落明细未能完整解析'
+    if rewards:
+        line += '，获得：' + '、'.join(rewards)
+    return True, line
+
+
+def buy_one(client, store_id, item_id, count, start_ms, *, params, runtime, cap_to_remaining=False):
+    """Buy one shelf entry at the requested count under the caller's account lock."""
+    snapshot = status(client.account_state, params, runtime, now_ms=game_clock.now_ms(client))
+    shop = next((shop for shop in snapshot['stores'] if shop['id'] == store_id), None)
+    row = next((row for row in shop['goods'] if row['id'] == item_id), None) if shop else None
+    if not row or shop['startMs'] != start_ms:
+        return {'ok': False, 'detail': '商品所在的商店或兑换期已变更'}
+    if cap_to_remaining and row['remaining'] == 0:
+        return {'ok': True, 'skipped': True, 'detail': f'{row["name"]}：已售罄，已跳过'}
+    if row['waiting'] or row['error'] or row['balance'] is None:
+        return {'ok': False, 'detail': '等待登录同步刷新'}
+    if row['unsupported'] or not row['available']:
+        detail = '购买规则暂不支持' if row['unsupported'] else row['requirement'] or '商品暂未开放'
+        return {'ok': False, 'detail': detail}
+    if type(count) is not int or count < 1:
+        return {'ok': False, 'detail': '购买次数必须为正整数'}
+    if row['remaining'] is not None and count > row['remaining']:
+        if not cap_to_remaining:
+            return {'ok': False, 'detail': '商品已售罄' if not row['remaining'] else '购买次数超过剩余限购次数'}
+        count = row['remaining']
+    if count > row['buyable']:
+        return {'ok': False, 'detail': '货币不足'}
+    ok, detail = _purchase(client, shop, row, count, runtime, snapshot['serverNowMs'])
+    return {'ok': ok, 'detail': detail}
+
+
+def buy_batch(client, picks, *, params, runtime):
+    if not isinstance(picks, list) or not picks:
+        raise GameError('请先勾选商品')
+    targets = []
+    for pick in picks:
+        if not isinstance(pick, dict):
+            raise GameError('购买选项无效')
+        store_id, item_id, count, start_ms = (pick.get(key) for key in ('storeId', 'itemId', 'count', 'startMs'))
+        if (not isinstance(store_id, str) or not store_id or not isinstance(item_id, str) or not item_id
+                or type(count) is not int or count < 1 or (start_ms is not None and type(start_ms) is not int)):
+            raise GameError('购买选项无效')
+        targets.append((store_id, item_id, count, start_ms))
+    if len({(store_id, item_id) for store_id, item_id, _, _ in targets}) != len(targets):
+        raise GameError('购买选项包含重复商品')
+
+    purchased, lines = [], []
+    skipped, failed, deferred = 0, 0, None
+    for index, target in enumerate(targets):
+        try:
+            result = buy_one(client, *target, params=params, runtime=runtime, cap_to_remaining=True)
+        except TaskDeferred as error:
+            deferred = str(error)
+            break
+        except GameError as error:
+            result = {'ok': False, 'detail': str(error)}
+        if result.get('skipped'):
+            skipped += 1
+        elif result['ok']:
+            purchased.append(index)
+        else:
+            failed += 1
+        lines.append(result['detail'])
+    summary = [f'已购买 {len(purchased)} 项']
+    if skipped:
+        summary.append(f'售罄跳过 {skipped} 项')
+    if failed:
+        summary.append(f'失败 {failed} 项')
+    if deferred:
+        summary.append(deferred)
+    return {'ok': bool(purchased) or not (failed or deferred), 'skipped': skipped == len(targets),
+            'detail': ' · '.join(summary), 'lines': lines, 'purchased': purchased}
+
+
+def task(client, params=None, runtime=None, on_partial=None):
     runtime = runtime if runtime is not None else {}
     lines, errors, sent = [], [], False
 
@@ -237,53 +444,10 @@ def task(client, params=None, runtime=None, on_partial=None):
             if target is None:
                 break
         shop, row = target
-        sid, currency, count = row['id'], row['currency'], row['buyable']
-        saved = _record(client.account_state, sid, shop['id'])
-        pending = runtime.setdefault('waitingForLogin', {})
-        pending[sid] = {'currency': currency, 'hold': True}
-        try:
-            try:
-                response = client.call('StoreHandler.BuyCommodity', _buy_payload(client, saved, count))
-            except (GameMessage, TaskDeferred):
-                pending.pop(sid, None)
-                raise
-            costs = response.get('CostItems') or []
-            if not any(isinstance(entry, dict) and isinstance(entry.get('NowItem'), dict)
-                       and entry['NowItem'].get('StaticID') == currency
-                       and _count(entry['NowItem'].get('Count')) is not None for entry in costs):
-                raise GameError('购买后的活动道具余额未确认')
-            client._apply_now_items(response)
-            pending[sid]['hold'] = False
-            record = response.get('CommodityRecord') or {}
-            if (record.get('StaticID') != sid or record.get('Store') != shop['id']
-                    or not record.get('_id')
-                    or _count(record.get('BuyCount')) != saved['BuyCount'] + count):
-                raise GameError('商品购买结果未确认')
-            client._apply_commodity_record(response)
-            if _record(client.account_state, sid, shop['id'])['BuyCount'] != record['BuyCount']:
-                raise GameError('商品购买记录未同步')
-            pending.pop(sid, None)
-            runtime.setdefault('waitingForBalance', {}).pop(sid, None)
-            gains = {}
-            _collect_items((response.get('Drop') or {}).get('Items') or [], gains)
-            line = f'{shop["name"]}：已购买{row["name"]} ×{count * row["amount"]}'
-            if gains:
-                line += f'，获得：{_fmt_items(gains)}'
-            lines.append(line)
-            if on_partial:
-                on_partial({'ok': True, 'detail': line})
-        except TaskDeferred:
-            raise
-        except Exception as exc:
-            if isinstance(exc, GameMessage) and 'item not enough' in str(exc).lower():
-                runtime.setdefault('waitingForBalance', {})[sid] = row['balance']
-                error = f'{row["name"]}：活动道具不足（{exc}）'
-            else:
-                pending.setdefault(sid, {'currency': currency, 'hold': False})
-                error = f'{row["name"]}：{exc}，等待登录同步刷新'
-            errors.append(error)
-            if on_partial:
-                on_partial({'ok': False, 'detail': error})
+        ok, detail = _purchase(client, shop, row, row['buyable'], runtime, current['serverNowMs'])
+        (lines if ok else errors).append(detail)
+        if on_partial:
+            on_partial({'ok': ok, 'detail': detail})
         sent = True
     return {'ok': not errors, 'skipped': not lines and not errors, 'retryManaged': True,
             'detail': '；'.join(lines + errors) if not on_partial and (lines or errors) else current['note'],

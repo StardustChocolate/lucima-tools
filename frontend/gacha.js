@@ -24,6 +24,7 @@ function applyGachaJob(email, job) {
     }
     if (pool && Number.isFinite(job.guaranteedCount)) pool.guaranteedCount = job.guaranteedCount;
     if (pool && Number.isFinite(job.freeRemaining)) pool.freeRemaining = job.freeRemaining;
+    if (pool && Array.isArray(job.milestones)) pool.milestones = job.milestones;
   }
   if (job.running) state.draft = { ...job.params };
   if (activeAccount !== email || !gachaVisible()) return;
@@ -94,7 +95,86 @@ function saveGachaSettings(email) {
 function selectGachaPool(draft, pool, stopRole = draft.stopRole) {
   draft.poolId = pool.id;
   draft.stopRole = !!(pool.slots || pool.roles?.length) && !!stopRole;
-  draft.stopArtifact = !!(pool.slots || pool.artifacts?.length) && !!draft.stopArtifact;
+  draft.stopArtifact = pool.selectionMode !== 'mystic' && !!(pool.slots || pool.artifacts?.length) && !!draft.stopArtifact;
+}
+
+async function submitGachaSelection(state, email, poolId, role, expected, remove) {
+  state.changing = true;
+  ++state.load;
+  renderGachaSettings();
+  try {
+    const data = await api('/api/gacha/selection', {account: email, poolId, role, expected, remove});
+    if (gachaState(email) !== state) return;
+    ++state.load;
+    state.data = data;
+    applyGachaJob(email, data.job);
+  } catch (error) {
+    if (email === activeAccount) showMessageToast(error.message, 'err');
+    await loadGachaOptions(email);
+  } finally {
+    state.changing = false;
+    if (gachaState(email) === state && email === activeAccount && gachaVisible()) renderGachaSettings();
+  }
+}
+
+function openMysticPicker(state, pool, email) {
+  const dialog = document.createElement('dialog');
+  dialog.id = 'gachaMysticPicker';
+  dialog.className = 'gacha-combination-dialog gacha-mystic-dialog';
+  dialog.setAttribute('aria-labelledby', 'mysticTargetTitle');
+  const expected = [...pool.selected];
+  const showMissing = !!(pool.collectionKnown && state.mysticShowMissing);
+  dialog.classList.toggle('show-missing', showMissing);
+  const groups = [['Light', '光'], ['Dark', '暗']].map(([element, label]) => {
+    const candidates = Object.entries(pool.candidates).filter(([, role]) => role.element === element);
+    if (!candidates.length) return '';
+    const cards = candidates.map(([id, role]) => `
+      <label class="gacha-mystic-choice" data-owned="${role.roleOwned === true}">
+        <input class="combination-sr" type="radio" name="mysticTarget" value="${filterEscape(id)}" ${expected.includes(id) ? 'checked' : ''}>
+        <img src="/assets/avatars/${encodeURIComponent(id)}.png" alt="" loading="lazy">
+        <span>${filterEscape(role.name)}</span>
+        ${pool.collectionKnown ? `<span class="combination-sr">${role.roleOwned ? '已拥有' : '未拥有'}</span>` : ''}
+      </label>`).join('');
+    return `<section aria-label="${label}属性"><h4><img src="/assets/attributes/${element.toLowerCase()}.png" alt="">${label}</h4>
+      <div class="gacha-mystic-grid">${cards}</div></section>`;
+  }).join('');
+  dialog.innerHTML = `<header><strong id="mysticTargetTitle">选择保证目标</strong>
+      <button type="button" class="scheme-import-close" aria-label="关闭">×</button></header>
+    <div class="combination-switches">${gachaToggleHTML('mysticShowMissing', '显示未拥有', showMissing, !pool.collectionKnown)}</div>
+    <div class="gacha-mystic-groups" role="radiogroup" aria-labelledby="mysticTargetTitle">${groups}</div>
+    <footer><button type="button" class="mini support-confirm" disabled>确认</button></footer>`;
+  const close = () => dialog.close();
+  const confirm = dialog.querySelector('footer button');
+  dialog.querySelector('header button').onclick = close;
+  dialog.addEventListener('click', event => {
+    if (event.target !== dialog) return;
+    const box = dialog.getBoundingClientRect();
+    if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) close();
+  });
+  dialog.querySelector('#mysticShowMissing').onchange = event => {
+    state.mysticShowMissing = event.target.checked;
+    dialog.classList.toggle('show-missing', state.mysticShowMissing);
+  };
+  dialog.querySelector('.gacha-mystic-groups').addEventListener('change', event => {
+    confirm.disabled = expected.includes(event.target.value);
+  });
+  confirm.onclick = () => {
+    const role = dialog.querySelector('input[name="mysticTarget"]:checked')?.value;
+    close();
+    if (!role || !gachaVisible() || activeAccount !== email || state.tab === 'history' || state.draft?.poolId !== pool.id
+        || state.changing || state.starting || state.job?.running || state.job?.blocked || state.claimingMilestones) return;
+    void submitGachaSelection(state, email, pool.id, role, expected, false);
+  };
+  window.addEventListener('lucima:account-change', close);
+  window.addEventListener('lucima:section-change', close);
+  dialog.addEventListener('close', () => {
+    window.removeEventListener('lucima:account-change', close);
+    window.removeEventListener('lucima:section-change', close);
+    dialog.remove();
+    if (activeAccount === email && gachaVisible()) $('gachaMysticButton')?.focus({preventScroll: true});
+  }, {once: true});
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 function openCombinationPicker(state, pool, email) {
@@ -146,24 +226,10 @@ function openCombinationPicker(state, pool, email) {
     const button = event.target.closest('[data-role]');
     if (!button || button.disabled || state.changing || email !== activeAccount) return;
     const id = button.dataset.role;
-    state.changing = true;
-    ++state.load;
+    const request = submitGachaSelection(state, email, pool.id, id, [...pool.selected], pool.selected.includes(id));
     sync();
-    try {
-      const data = await api('/api/gacha/selection', {account: email, poolId: pool.id, role: id,
-        expected: pool.selected, remove: pool.selected.includes(id)});
-      if (gachaState(email) !== state) return;
-      ++state.load;
-      state.data = data;
-      applyGachaJob(email, data.job);
-    } catch (error) {
-      if (email === activeAccount) showMessageToast(error.message, 'err');
-      await loadGachaOptions(email);
-    } finally {
-      state.changing = false;
-      if (gachaState(email) === state && email === activeAccount && gachaVisible()) renderGachaSettings();
-      if (dialog.open) sync();
-    }
+    await request;
+    if (dialog.open) sync();
   });
   $('comboMissingRoles').onchange = event => { state.highlightRoles = event.target.checked; sync(); };
   $('comboMissingBonds').onchange = event => { state.highlightBonds = event.target.checked; sync(); };
@@ -178,40 +244,66 @@ function renderGachaSettings() {
   if (!data) { root.innerHTML = '<div class="tdesc">正在加载卡池…</div>'; return; }
   const pools = data.pools || [], draft = state.draft;
   const pool = pools.find(entry => entry.id === draft.poolId);
-  const busy = state.starting || state.job?.running || state.changing;
+  const busy = state.starting || state.job?.running || state.changing || state.claimingMilestones;
   const mysticPool = pool?.category === 'mystic';
+  const mysticPicker = pool?.selectionMode === 'mystic';
   const hasRoleTarget = !!pool?.roles?.length, hasArtifactTarget = !!pool?.artifacts?.length;
   const hasContractChoice = pool?.prices?.some(price => price.item === '5')
     && pool.prices.some(price => price.item !== '5');
   const poolOptions = pools.map(entry => ({ val: entry.id, label: filterEscape(entry.name) }));
   if (busy && draft.poolId && !pool) poolOptions.unshift({ val: draft.poolId, label: draft.poolId });
   root.innerHTML = `<div class="card-title"><span class="dot"></span><span>招募设置</span></div>
-    <div class="gacha-form">
-      <div class="field"><label>卡池</label>${dropdownHTML('gacha-pool', poolOptions, draft.poolId, '暂无开放卡池')}</div>
-      ${pool?.slots ? `<div class="gacha-combination-row">
-        <button id="gachaCombinationButton" type="button" class="btn primary" aria-haspopup="dialog" ${busy ? 'disabled' : ''}>选择组合</button>
-        ${pool.locked ? '<span class="tdesc">已锁定</span>' : ''}
-        ${pool.token ? `<div id="gachaToken">${gachaBalanceHTML(pool.token)}</div>` : ''}</div>` : ''}
-      <div class="field" id="gachaPityField">
-        <label id="gachaPityLabel">保底计数</label>
-        <div class="gacha-progress-row">
+    <div class="gacha-form story-options-layout">
+      <div class="settings-row gacha-pool-row">
+        <div class="settings-row-copy" id="gachaPoolLabel"><b>卡池</b></div>
+        <div class="settings-row-content gacha-pool-value" role="group" aria-labelledby="gachaPoolLabel">
+          ${dropdownHTML('gacha-pool', poolOptions, draft.poolId, '暂无开放卡池')}
+        </div>
+      </div>
+      ${mysticPicker ? `<div class="settings-row gacha-pool-row">
+        <div class="settings-row-copy"><b>保证目标</b></div>
+        <div class="settings-row-content gacha-pool-value gacha-mystic-target">
+          ${hasRoleTarget ? gachaTargetItemHTML(pool.roles[0], 'role') : '<span class="tdesc">未选择</span>'}
+          <button id="gachaMysticButton" type="button" class="mini" aria-haspopup="dialog">${hasRoleTarget ? '更换' : '选择'}</button>
+        </div>
+      </div>` : pool?.slots ? `<div class="settings-row">
+        <div class="settings-row-copy"><b>招募组合</b>${pool.locked ? '<small>已锁定</small>' : ''}</div>
+        <div class="settings-row-content gacha-combination-row">
+          ${pool.token ? `<div id="gachaToken">${gachaBalanceHTML(pool.token)}</div>` : ''}
+          <button id="gachaCombinationButton" type="button" class="mini" aria-haspopup="dialog" ${busy ? 'disabled' : ''}>选择组合</button>
+        </div>
+      </div>` : ''}
+      ${!mysticPicker && (hasRoleTarget || hasArtifactTarget) ? `<div class="gacha-targets">${hasRoleTarget ? gachaTargetHTML(mysticPool ? '保证目标' : 'UP 角色', pool.roles, 'role') : ''}${hasArtifactTarget ? gachaTargetHTML('UP 羁绊', pool.artifacts, 'artifact') : ''}</div>` : ''}
+      <div class="settings-row gacha-pool-row" id="gachaPityField">
+        <div class="settings-row-copy" id="gachaPityLabel"><b>保底计数</b></div>
+        <div class="settings-row-content gacha-pool-value gacha-progress-row">
           <div class="guild-weekly-progress gacha-progress" id="gachaPityProgress" role="progressbar" aria-labelledby="gachaPityLabel" aria-valuemin="0"><span></span></div>
           <span class="gacha-progress-count" id="gachaPityCount" role="status" aria-live="polite"></span>
         </div>
       </div>
-      ${hasRoleTarget || hasArtifactTarget ? `<div class="gacha-targets ${hasRoleTarget !== hasArtifactTarget ? 'single' : ''}">${gachaTargetHTML(mysticPool ? '保证目标' : 'UP 角色', pool?.roles, 'role')}${hasArtifactTarget ? gachaTargetHTML('UP 羁绊', pool.artifacts, 'artifact') : ''}</div>` : ''}
-      <div class="gacha-contracts" id="gachaContracts" role="group" aria-label="抽卡道具">${gachaContractsHTML(pool)}</div>
-      <div class="field gacha-count-row"><label for="gachaDrawCount">最多抽取次数</label><div class="count-box gacha-count">
+      <div id="gachaMilestones" class="gacha-milestones" hidden></div>
+      <div class="settings-row">
+        <div class="settings-row-copy" id="gachaContractsLabel"><b>抽卡道具</b></div>
+        <div class="settings-row-content gacha-contracts" id="gachaContracts" role="group" aria-labelledby="gachaContractsLabel">${gachaContractsHTML(pool)}</div>
+      </div>
+      <div class="settings-row">
+        <label class="settings-row-copy" for="gachaDrawCount"><b>最多抽取次数</b></label>
+        <div class="count-box gacha-count">
           <button class="count-btn" type="button" data-gacha-step="-1" aria-label="减少抽取次数"><svg aria-hidden="true"><use href="#ui-minus"></use></svg></button>
           <input class="count-in" id="gachaDrawCount" type="text" inputmode="numeric" maxlength="4" value="${filterEscape(String(draft.count ?? 100))}">
           <span class="count-unit">次</span><button class="count-btn" type="button" data-gacha-step="1" aria-label="增加抽取次数"><svg aria-hidden="true"><use href="#ui-plus"></use></svg></button>
-      </div></div>
+        </div>
+      </div>
       ${hasContractChoice ? gachaToggleHTML('gachaPreferExclusive', '优先使用专属契约', draft.preferExclusive !== false) : ''}
-      ${hasRoleTarget ? gachaToggleHTML('gachaStopRole', mysticPool ? '抽到保证目标停止' : '抽到 UP 角色停止', draft.stopRole) : ''}
+      ${hasRoleTarget || mysticPicker ? gachaToggleHTML('gachaStopRole', mysticPool ? '抽到保证目标停止' : '抽到 UP 角色停止', draft.stopRole) : ''}
       ${hasArtifactTarget ? gachaToggleHTML('gachaStopArtifact', '抽到 UP 羁绊停止', draft.stopArtifact) : ''}
-      <button class="btn primary" id="gachaStart" type="button">▶ 开始抽卡</button>
+      ${gachaSaleToggleHTML('role', draft.autoSellRoles)}
+      ${gachaSaleToggleHTML('artifact', draft.autoSellArtifacts)}
+      ${gachaToggleHTML('gachaAutoMilestones', '自动领取里程奖励', draft.autoMilestones)}
+      <div class="story-panel-actions"><button class="btn primary" id="gachaStart" type="button">▶ 开始抽卡</button></div>
     </div>`;
   const email = activeAccount;
+  $('gachaMysticButton')?.addEventListener('click', () => openMysticPicker(state, pool, email));
   $('gachaCombinationButton')?.addEventListener('click', () => openCombinationPicker(state, pool, email));
   bindDropdown(root.querySelector('.gacha-pool'), value => {
     const selected = pools.find(entry => entry.id === value);
@@ -234,13 +326,47 @@ function renderGachaSettings() {
   root.querySelectorAll('[data-gacha-step]').forEach(button => button.addEventListener('click', () => {
     setCount((Number.parseInt(countInput.value, 10) || 1) + Number(button.dataset.gachaStep));
   }));
-  for (const [id, key] of [['gachaPreferExclusive', 'preferExclusive'], ['gachaStopRole', 'stopRole'], ['gachaStopArtifact', 'stopArtifact']]) {
+  for (const [id, key] of [['gachaPreferExclusive', 'preferExclusive'], ['gachaStopRole', 'stopRole'], ['gachaStopArtifact', 'stopArtifact'], ['gachaAutoMilestones', 'autoMilestones']]) {
     $(id)?.addEventListener('change', event => { draft[key] = event.target.checked; void saveGachaSettings(email); });
+  }
+  for (const [id, key] of [['gachaAutoSellRoles', 'autoSellRoles'], ['gachaAutoSellArtifacts', 'autoSellArtifacts']]) {
+    $(id).onchange = event => {
+      draft[key] = event.target.checked;
+      $(id + 'Hint').classList.toggle('hidden', !draft[key]);
+      void saveGachaSettings(email);
+    };
   }
   $('gachaStart').addEventListener('click', () => {
     if (gachaState(email)?.job?.running) void stopGacha(email);
     else void startGacha(email);
   });
+  const milestones = $('gachaMilestones');
+  let pointerStart = null;
+  milestones.addEventListener('pointerdown', event => {
+    const track = event.target.closest('reward-track');
+    pointerStart = { x: event.clientX, y: event.clientY, track, left: track?.scrollLeft };
+  });
+  milestones.addEventListener('pointercancel', () => { pointerStart = null; });
+  milestones.addEventListener('click', event => {
+    const start = pointerStart;
+    pointerStart = null;
+    const moved = event.detail > 0 && start && (
+      Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8
+      || (start.track && start.track.scrollLeft !== start.left)
+    );
+    if (!moved && event.target.closest('.gacha-milestone-track[aria-disabled="false"]')) {
+      void claimGachaMilestones(email);
+    }
+  });
+  milestones.addEventListener('keydown', event => {
+    if (event.repeat || !event.target.matches('.gacha-milestone-track[aria-disabled="false"]')
+        || !['Enter', ' '].includes(event.key)) return;
+    event.preventDefault();
+    void claimGachaMilestones(email);
+  });
+  milestones.addEventListener('error', event => {
+    if (event.target instanceof HTMLImageElement) event.target.replaceWith(document.createTextNode(event.target.alt));
+  }, true);
   root.querySelectorAll('.gacha-target-media img').forEach(img => img.addEventListener('error', () => { img.hidden = true; }));
   bindGachaContractImages();
   root.querySelectorAll('.dd-btn, .count-btn, input').forEach(control => {
@@ -270,14 +396,41 @@ function bindGachaContractImages() {
   }));
 }
 
-function gachaTargetHTML(label, entries, kind) {
-  return `<div class="gacha-target"><span class="gacha-target-label">${label}</span>${entries?.length ? entries.map(entry => `
-    <div class="gacha-target-item"><span class="gacha-target-media ${kind}"><span aria-hidden="true">✦</span><img src="${filterEscape(entry.image)}" alt="" loading="lazy"></span><span>${filterEscape(entry.name)}</span></div>`).join('')
-    : '<span class="tdesc">无 UP 目标</span>'}</div>`;
+function gachaTargetItemHTML(entry, kind) {
+  return `<div class="gacha-target-item"><span class="gacha-target-media ${kind}"><span aria-hidden="true">✦</span><img src="${filterEscape(entry.image)}" alt="" loading="lazy"></span><span>${filterEscape(entry.name)}</span></div>`;
 }
 
-function gachaToggleHTML(id, label, checked, disabled) {
-  return `<label class="gacha-stop-row request-delay-toggle"><span>${label}</span><span class="target-score-toggle"><input type="checkbox" id="${id}" role="switch" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''}><span class="target-score-switch" aria-hidden="true"></span></span></label>`;
+function gachaTargetHTML(label, entries, kind) {
+  return `<div class="settings-row gacha-pool-row">
+    <div class="settings-row-copy"><b>${label}</b></div>
+    <div class="settings-row-content gacha-pool-value gacha-target-items">${entries.map(entry => gachaTargetItemHTML(entry, kind)).join('')}</div>
+  </div>`;
+}
+
+function gachaSaleToggleHTML(kind, checked) {
+  const role = kind === 'role', name = role ? '团员' : '羁绊';
+  const id = role ? 'gachaAutoSellRoles' : 'gachaAutoSellArtifacts';
+  const rule = inventorySaleRule(activeAccount, kind);
+  const native = gachaState()?.data?.nativeSale || {};
+  const converted = rule.stars.some(star => role
+    ? native[`Star${star}RoleElements`]?.length > 0
+    : native[`IsSell${star}StarArtifact`]);
+  let hint = `按工具箱规则处理本轮新抽到的重复${name}`;
+  if (!rule.stars.length) {
+    hint = `请在工具箱「自动分解 → ${name}」中选择星级`;
+  } else if (converted) {
+    hint = `游戏内已开启部分重复${name}的自动贩售，工具箱保留规则只对实际入库的${name}生效`;
+  }
+  return gachaToggleHTML(id, name + '自动分解', checked, false, hint);
+}
+
+function gachaToggleHTML(id, label, checked, disabled, hint = '') {
+  const copy = hint
+    ? `<span class="settings-row-copy">${label}<small id="${id}Hint" class="tdesc${checked ? '' : ' hidden'}">${hint}</small></span>`
+    : `<span>${label}</span>`;
+  return `<label class="gacha-stop-row request-delay-toggle">${copy}<span class="target-score-toggle">
+    <input type="checkbox" id="${id}" role="switch" ${hint ? `aria-label="${label}" aria-describedby="${id}Hint"` : ''} ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''}>
+    <span class="target-score-switch" aria-hidden="true"></span></span></label>`;
 }
 
 function renderGachaProgress() {
@@ -287,10 +440,14 @@ function renderGachaProgress() {
   const running = !!job?.running, stopping = !!state.stopping || job?.state === 'stopping';
   button.textContent = state.starting ? '启动中…' : running ? (stopping ? '停止中…' : '停止') : '▶ 开始抽卡';
   button.classList.toggle('task-stop-button', running);
-  button.disabled = !!state.starting || !!state.stopping || !!state.changing || (running ? stopping : !!job?.blocked
+  button.disabled = !!state.starting || !!state.stopping || !!state.changing || !!state.claimingMilestones || (running ? stopping : !!job?.blocked
     || !state.data?.pools.some(pool => pool.id === state.draft?.poolId && pool.prices.length));
   button.title = job?.blocked ? '本次抽卡结果未确认，等待登录同步刷新' : '';
   const pool = state.data?.pools.find(entry => entry.id === state.draft?.poolId);
+  const targetButton = $('gachaMysticButton');
+  if (targetButton) targetButton.disabled = !!(running || job?.blocked || state.starting || state.changing || state.claimingMilestones);
+  if (!targetButton || targetButton.disabled || state.tab === 'history') $('gachaMysticPicker')?.close();
+  renderGachaMilestones(state, pool);
   if (!running && pool?.slots && pool.roles.length !== pool.slots) button.disabled = true;
   const count = Math.max(0, Number(pool?.guaranteedCount) || 0);
   const total = Math.max(0, Number(pool?.guarantee) || 0);
@@ -312,9 +469,65 @@ function renderGachaProgress() {
   }
 }
 
+function renderGachaMilestones(state, pool) {
+  const host = $('gachaMilestones');
+  if (!host) return;
+  const tracks = pool?.milestones || [];
+  host.hidden = !tracks.length;
+  if (host.hidden) return;
+  const ready = tracks.some(track => track.tiers.some(tier => tier.state === 'ready'));
+  const busy = state.claimingMilestones || state.starting || state.changing || state.job?.running || state.job?.blocked;
+  const claimable = ready && !busy;
+  host.setAttribute('aria-busy', String(!!state.claimingMilestones));
+  const counts = tracks.filter(track => track.tiers.length).map(track => {
+    const count = track.count == null ? '进度待同步' : `${fmtNum2(track.count)} 抽`;
+    const name = track.id.includes('UPQuest') ? 'UP' : '复刻';
+    return tracks.length === 1 ? count : `${name} ${count}`;
+  });
+  const render = tracks.map(track => {
+    const tiers = track.tiers.map(tier => ({...tier, label: `${tier.target} 抽`}));
+    const action = tiers.length ? `role="button" aria-disabled="${!claimable}" aria-label="领取当前卡池已达成的累计招募奖励"${claimable ? ' tabindex="0"' : ''}` : '';
+    return `<div class="gacha-milestone-track" ${action}>
+      ${rewardTrackHTML(tiers, track.count, { label: '累计招募次数', key: track.id, icon: gachaMilestoneIcon })}
+      ${track.note ? `<div class="tdesc">${filterEscape(track.note)}</div>` : ''}
+    </div>`;
+  }).join('');
+  renderRewardTracks(host, `<div class="gacha-milestone-head">
+    <strong>累计招募奖励</strong>
+    <span class="gacha-milestone-count" role="status">${state.claimingMilestones ? '领取中…' : counts.join(' · ')}</span>
+  </div>${render}`, `${activeAccount}:${pool.id}`);
+}
+
+function gachaMilestoneIcon(id) {
+  if (/^H\d+$/.test(id)) return `/assets/avatars/${id}.png`;
+  if (/^A\d+$/.test(id)) return `/assets/gacha/artifacts/${id}.webp`;
+  return itemIcon(id);
+}
+
+async function claimGachaMilestones(email) {
+  const state = gachaState(email);
+  if (!state || state.claimingMilestones || state.job?.running) return;
+  const poolId = state.draft?.poolId;
+  state.claimingMilestones = true;
+  renderGachaSettings();
+  try {
+    const result = await api('/api/gacha/milestones/claim', { account: email, poolId });
+    if (activeAccount === email) {
+      if (result.error) showMessageToast(result.error, 'err');
+      else if (result.claimed) showMessageToast(`已领取 ${result.claimed} 档招募奖励`, 'ok');
+    }
+  } catch (error) {
+    if (activeAccount === email) showMessageToast(error.message, 'err');
+  } finally {
+    await loadGachaOptions(email);
+    state.claimingMilestones = false;
+    if (activeAccount === email && gachaVisible()) renderGachaSettings();
+  }
+}
+
 async function startGacha(email) {
   const state = gachaState(email);
-  if (!state || state.starting || state.changing || state.job?.running) return;
+  if (!state || state.starting || state.changing || state.claimingMilestones || state.job?.running) return;
   if (!/^[1-9][0-9]{0,3}$/.test(String(state.draft?.count))) {
     showMessageToast('抽取次数须为 1–9999 的整数', 'err'); return;
   }
@@ -324,12 +537,21 @@ async function startGacha(email) {
       (Number(value) ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> Number(value) / 4).toString(16));
   const params = { poolId: state.draft.poolId, count: Number(state.draft.count),
     stopRole: !!state.draft.stopRole, stopArtifact: !!state.draft.stopArtifact,
-    preferExclusive: state.draft.preferExclusive !== false };
+    preferExclusive: state.draft.preferExclusive !== false, autoMilestones: state.draft.autoMilestones === true };
+  if (state.draft.autoSellRoles) {
+    params.autoSellRoles = true;
+    params.roleSaleRule = inventorySaleRule(email, 'role');
+  }
+  if (state.draft.autoSellArtifacts) {
+    params.autoSellArtifacts = true;
+    params.artifactSaleRule = inventorySaleRule(email, 'artifact');
+  }
   const pool = state.data?.pools.find(entry => entry.id === params.poolId);
+  if (pool?.selectionMode === 'mystic') params.stopArtifact = false;
   if (pool?.slots) params.selected = [...pool.selected];
   renderGachaSettings();
   try {
-    if (pool?.slots && !pool.locked) {
+    if (pool?.slots && pool.selectionMode !== 'mystic' && !pool.locked) {
       const confirmed = await openConfirmDialog({ title: '确认招募组合', tone: 'warning', icon: 'ui-circle-check',
         message: `首次抽取后将锁定${pool.roles.map(role => role.name).join('、')}。`, confirmLabel: '开始抽卡' });
       if (!confirmed || email !== activeAccount || gachaState(email) !== state) return;
@@ -372,13 +594,13 @@ document.addEventListener('DOMContentLoaded', () => {
     const state = gachaState();
     if (!state || !tab || (state.tab || 'summon') === tab) return;
     state.tab = tab;
-    stopGachaHistoryPolling();
     enterGachaPage();
   });
 });
 
 function renderGachaTab() {
   const history = gachaState()?.tab === 'history';
+  if (history) $('gachaMysticPicker')?.close();
   $('gachaSettings')?.classList.toggle('hidden', history);
   $('gachaHistory')?.classList.toggle('hidden', !history);
   $('gachaPage')?.querySelector('.gacha-workspace')?.classList.toggle('history-mode', history);

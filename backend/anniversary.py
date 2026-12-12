@@ -128,6 +128,7 @@ def status(state, params=None, runtime=None, *, now_ms=None):
 
 
 def task(client, params=None, runtime=None, on_partial=None):
+    from . import gacha
     from .tasks import _format_drop_items
     runtime = runtime if runtime is not None else {}
     lines, details, errors = [], [], []
@@ -203,7 +204,8 @@ def task(client, params=None, runtime=None, on_partial=None):
                 runtime['waitingForLogin'].pop(aid, None)
                 prefix = f'领取{label}奖励：'
                 drops = (item for result in results for item in (result.get('Drop') or {}).get('Items') or [])
-                reward = _format_drop_items(drops, prefix) or {'detail': prefix + '无产出'}
+                summons = [gacha.result_label(row) for result in results for row in gacha.results(result)]
+                reward = _format_drop_items(drops, prefix, extra_labels=summons) or {'detail': prefix + '无产出'}
                 details.append(reward['detail'])
                 if on_partial:
                     on_partial({'ok': True, **reward})

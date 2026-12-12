@@ -315,6 +315,8 @@ def build_metadata(source: Path, *, previous_root: Path = ROOT, data_root: Path 
     data_root = data_root.resolve() if data_root is not None else source / "团员" / "资料"
     raw_manifest = read_object(data_root.parent / "资料_原始" / "manifest.json")
     provenance = source_provenance(source, raw_manifest, source_version)
+    version_label = provenance["version"].removeprefix("ark2-")
+    catalog = f"catalog_{version_label}" if version_label.isdigit() else ""
     skills = load_table(source, "Skill", SKILL_FIELDS)
     roles = load_table(source, "Role", ("ID", "IsHero", *(field for field in ROLE_FIELDS if field != "NormalSkillID")))
     equipment = load_table(source, "Equipment", ("ID", "Part", "EquipLV"))
@@ -334,7 +336,20 @@ def build_metadata(source: Path, *, previous_root: Path = ROOT, data_root: Path 
     outputs = {STATIC_PATH: static, AI_PATH: auto_rules, EQUIPMENT_PATH: references,
                BATTLE_PATH: battle, GAME_CONFIG_PATH: build_game_config(battle["tables"])}
     from backend.resource_recovery import build_intervals
+    from backend.build_battle_metadata import build_sweep_energy
+    from backend.runtime_build import keyed, mail_message_keys
+    activities = list(keyed(source, 'Activity').values())
+    outputs[GAME_CONFIG_PATH]["mailMessageKeys"] = mail_message_keys(source)
+    outputs[GAME_CONFIG_PATH]["sweepEnergy"] = build_sweep_energy(source)
     outputs[GAME_CONFIG_PATH]["itemRecoverySeconds"] = build_intervals(items.values())
+    cost_table = source / "文本/数据表/sd_EquipStrengthenCost.txt"
+    if cost_table.is_file():
+        from backend.equipment_sale import build_catalog as sale_catalog
+        with cost_table.open(encoding="utf-8-sig", newline="") as stream:
+            outputs[GAME_CONFIG_PATH]["equipmentSale"] = sale_catalog(equipment, items, csv.DictReader(stream, delimiter="@"))
+    from backend.inventory_sale import build_catalog as inventory_sale_catalog
+    with (source / "文本/数据表/sd_Artifact.txt").open(encoding="utf-8-sig", newline="") as stream:
+        outputs[GAME_CONFIG_PATH]["inventorySale"] = inventory_sale_catalog(roles, csv.DictReader(stream, delimiter="@"), items)
     vote_table = source / '文本/数据表/sd_Vote.txt'
     if vote_table.is_file():
         from backend.voting import build_catalog
@@ -342,37 +357,54 @@ def build_metadata(source: Path, *, previous_root: Path = ROOT, data_root: Path 
             votes = list(csv.DictReader(stream, delimiter='@'))
         quests = list(load_table(source, 'Quest', ('ID', 'ActivityID', 'Group')).values())
         outputs[GAME_CONFIG_PATH]['voting'] = build_catalog(votes, quests, localization)
-    commodity_table = source / '文本/数据表/sd_Commodity.txt'
     drop_table = source / '文本/数据表/sd_Drop.txt'
-    if commodity_table.is_file() and drop_table.is_file():
-        from backend.gacha import build_catalog as build_gacha_catalog
-        with commodity_table.open(encoding='utf-8-sig', newline='') as stream:
-            commodities = list(csv.DictReader(stream, delimiter='@'))
+    drops = []
+    if drop_table.is_file():
         with drop_table.open(encoding='utf-8-sig', newline='') as stream:
             drops = list(csv.DictReader(stream, delimiter='@'))
-        names = {sid: localization.get(row.get('Name'), sid) for sid, row in items.items()}
-        ranks = {sid: int(row.get('ItemRank') or 0) for sid, row in items.items()}
-        outputs[GAME_CONFIG_PATH]['gacha'] = build_gacha_catalog(
-            commodities, list(load_table(source, 'Activity').values()), drops, names, ranks, localization,
-            'catalog_' + source_version if source_version and source_version.isdigit() else '')
+    if (source / '文本/数据表/sd_Quest.txt').is_file() and drop_table.is_file():
+        from backend.anniversary import build_catalog as build_anniversary_catalog
+        from backend.gacha_milestones import build_catalog as build_gacha_milestones
+        outputs[GAME_CONFIG_PATH]['anniversary'] = build_anniversary_catalog(
+            list(load_table(source, 'Quest', ('ID', 'ActivityID', 'Group')).values()),
+            activities, drops,
+            {sid: localization.get(row.get('Name'), sid) for sid, row in items.items()}, localization,
+            catalog)
+        outputs[GAME_CONFIG_PATH]['gachaMilestones'] = build_gacha_milestones(
+            load_table(source, 'Quest', ('ID', 'ActivityID', 'Group')).values(),
+            activities, drops,
+            {sid: localization.get(row.get('Name'), sid) for sid, row in items.items()},
+            catalog)
+    commodity_table = source / '文本/数据表/sd_Commodity.txt'
     store_table = source / '文本/数据表/sd_Store.txt'
+    shops = list(load_table(source, 'Store', ('ID',)).values()) if store_table.is_file() else []
+    if commodity_table.is_file() and drop_table.is_file():
+        from backend.gacha import build_catalog as build_gacha_catalog, build_stars
+        with commodity_table.open(encoding='utf-8-sig', newline='') as stream:
+            commodities = list(csv.DictReader(stream, delimiter='@'))
+        names = {sid: localization.get(row.get('Name'), sid) for sid, row in items.items()}
+        stars = build_stars(battle['tables'])
+        outputs[GAME_CONFIG_PATH]['gacha'] = build_gacha_catalog(
+            commodities, activities, drops, names, stars, localization,
+            catalog,
+            items=items.values(), role_rows=roles.values(), stores=shops,
+            server_statuses=list(load_table(source, 'ServerStatus', ('ID', 'Type', 'Value', 'ConditionValue')).values()))
     if commodity_table.is_file() and store_table.is_file():
         from backend.activity_store import build_catalog as build_activity_stores
         with commodity_table.open(encoding='utf-8-sig', newline='') as stream:
             shop_goods = list(csv.DictReader(stream, delimiter='@'))
-        with store_table.open(encoding='utf-8-sig', newline='') as stream:
-            shops = list(csv.DictReader(stream, delimiter='@'))
         names = {sid: localization.get(row.get('Name'), sid) for sid, row in items.items()}
         outputs[GAME_CONFIG_PATH]['activityStores'] = build_activity_stores(
-            shops, shop_goods, list(load_table(source, 'Activity').values()), names, localization,
-            'catalog_' + source_version if source_version and source_version.isdigit() else '')
+            shops, shop_goods, activities, names, localization,
+            catalog)
     if (source / '文本/数据表/sd_Quest.txt').is_file() and (source / '文本/数据表/sd_QuestGroup.txt').is_file():
         from backend.activity_rewards import build_catalog as build_activity_rewards
         outputs[GAME_CONFIG_PATH]['activityRewards'] = build_activity_rewards(
             list(load_table(source, 'Quest', ('ID', 'ActivityID', 'Group')).values()),
             list(load_table(source, 'QuestGroup', ('ID', 'ActivityID', 'Type')).values()),
-            list(load_table(source, 'Activity').values()), localization,
-            'catalog_' + source_version if source_version and source_version.isdigit() else '')
+            activities, localization, catalog,
+            drops=drops,
+            names={sid: localization.get(row.get('Name'), sid) for sid, row in items.items()})
     report = {"schema": 1, "source_root": str(source), "character_data_root": str(data_root), "source": provenance,
               "character_evidence": character_evidence, "equipment": equipment_evidence, "battle": battle_evidence,
               "differences": {"skills": compare_indexes(old_static.get("skills", {}), static["skills"]),

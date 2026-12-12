@@ -167,7 +167,7 @@ function applyGuildSnapshot(account, value) {
       </div>`;
     }).join('');
     const note = !weekly.personalKnown && joined && weekly.week != null
-      ? '<div class="guild-weekly-note">个人进度等待登录快照更新</div>' : '';
+      ? '<div class="guild-weekly-note">个人任务进度待同步</div>' : '';
     const taskHTML = content + note || '<div class="guild-weekly-note">暂无本周任务资料</div>';
     if ($('guildWeeklyTasks').innerHTML !== taskHTML) $('guildWeeklyTasks').innerHTML = taskHTML;
     $('guildWeeklyScore').textContent = Number.isFinite(weekly.score) ? weekly.score.toLocaleString() : '—';

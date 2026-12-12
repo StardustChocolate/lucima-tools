@@ -1,11 +1,7 @@
-"""Durable summon logs, independent five-star intervals, and idle-time syncing.
-
-Only QuerySummonLogs / QueryMysticSummonLogs can add records. Drop instance IDs
-are not history IDs, so live summon responses must never be inserted here.
-"""
+"""Durable summon receipts, official draw history, and idle-time syncing."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
@@ -104,6 +100,43 @@ def parse_logs(response):
     return sorted(rows, key=lambda row: row['time'])
 
 
+def _receipt_times(response):
+    # Official history is written during settlement, after LastBuyTime and
+    # before the response. Utc on the wire has whole-second precision.
+    bought = response['CommodityRecord'].get('LastBuyTime')
+    bought = bought.get('$date') if isinstance(bought, dict) else bought
+    utc = response.get('Utc')
+    second = int(utc) * 1000 if str(utc).isascii() and str(utc).isdigit() else 0
+    if not 0 < second < 253402300800000:
+        second = 0
+    if type(bought) is not int or not 0 < bought < 253402300800000:
+        bought = second
+    if not bought:
+        raise GameError('招募结算缺少服务器时间')
+    return bought, second + 999 if second + 999 >= bought else bought + 999
+
+
+def _match_receipt(pending, official, oldest):
+    """Pick a whole batch, or its available suffix at the official history limit."""
+    size = len(pending)
+    amounts = Counter(row['sid'] for row in pending)
+    for start in range(len(official) - size + 1):
+        batch = official[start:start + size]
+        # Drop and VirtualDrop can split one ten-pull into separate arrays.
+        # The official sequence supplies the ordering once their counts agree.
+        if Counter(row['sid'] for row in batch) == amounts:
+            return batch
+    if not official or official[0]['id'] != oldest:
+        return []
+    suffix = []
+    for row in official:
+        if not amounts[row['sid']]:
+            break
+        suffix.append(row)
+        amounts[row['sid']] -= 1
+    return suffix
+
+
 class HistoryStore:
     def __init__(self, root=None):
         self.root = Path(root) if root is not None else None
@@ -125,6 +158,13 @@ class HistoryStore:
                     sid TEXT NOT NULL, time_ms INTEGER NOT NULL, position INTEGER NOT NULL,
                     PRIMARY KEY (account, id));
                 CREATE INDEX IF NOT EXISTS draws_pool ON draws(account, pool_id, time_ms, position);
+                CREATE TABLE IF NOT EXISTS receipt_draws (
+                    account TEXT NOT NULL, batch TEXT NOT NULL, position INTEGER NOT NULL,
+                    pool_id TEXT NOT NULL, sid TEXT NOT NULL, time_ms INTEGER NOT NULL,
+                    through_ms INTEGER NOT NULL, official_id TEXT, PRIMARY KEY(account, batch, position));
+                CREATE INDEX IF NOT EXISTS receipts_pool ON receipt_draws(account, pool_id, time_ms);
+                CREATE UNIQUE INDEX IF NOT EXISTS receipts_official ON receipt_draws(account, official_id)
+                    WHERE official_id IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS syncs (account TEXT PRIMARY KEY, completed_at INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS selected_bonds (
                     account TEXT NOT NULL, pool_id TEXT NOT NULL, start_ms INTEGER NOT NULL,
@@ -134,6 +174,55 @@ class HistoryStore:
                 yield connection
         finally:
             connection.close()
+
+    @staticmethod
+    def _reconcile(db, key, pool_id, start, end, oldest):
+        pending = db.execute('''SELECT rowid, batch, sid, time_ms, through_ms FROM receipt_draws
+            WHERE account=? AND pool_id=? AND official_id IS NULL AND time_ms<=? AND through_ms>=?
+            ORDER BY time_ms, rowid''', (key, pool_id, end, start))
+        batches = defaultdict(list)
+        for row in pending:
+            batches[row['batch']].append(row)
+        matched = 0
+        for batch in batches.values():
+            bought, through = batch[0]['time_ms'], batch[0]['through_ms']
+            # A following purchase may have started in the same Utc second.
+            following = db.execute('''SELECT MIN(time_ms) FROM receipt_draws WHERE
+                account=? AND pool_id=? AND time_ms>? AND time_ms<=?''',
+                (key, pool_id, bought, through)).fetchone()[0]
+            if following is not None:
+                through = following - 1
+            official = db.execute('''SELECT d.id, d.sid FROM draws d WHERE account=? AND pool_id=?
+                AND time_ms BETWEEN ? AND ? AND NOT EXISTS (SELECT 1 FROM receipt_draws r
+                    WHERE r.account=d.account AND r.official_id=d.id)
+                ORDER BY time_ms, position''', (key, pool_id, bought, through)).fetchall()
+            matches = _match_receipt(batch, official, oldest)
+            slots = defaultdict(list)
+            for row in batch:
+                slots[row['sid']].append(row['rowid'])
+            # When newest-N clips a batch, keep its missing earlier copies local.
+            db.executemany('UPDATE receipt_draws SET official_id=? WHERE rowid=?',
+                           [(row['id'], slots[row['sid']].pop()) for row in reversed(matches)])
+            matched += len(matches)
+        return matched
+
+    def record_receipt(self, key, pool, batch, bought, through, sids):
+        with self.connect() as db:
+            db.execute('INSERT OR IGNORE INTO pools VALUES (?, ?, ?, ?, ?, 0)',
+                       (key, pool['id'], pool['category'], pool['name'], pool['guarantee']))
+            exists = db.execute('SELECT 1 FROM receipt_draws WHERE account=? AND batch=? LIMIT 1',
+                                (key, batch)).fetchone()
+            if exists:
+                return False
+            db.executemany('''INSERT INTO receipt_draws
+                (account, batch, position, pool_id, sid, time_ms, through_ms) VALUES (?, ?, ?, ?, ?, ?, ?)''',
+                [(key, batch, i, pool['id'], sid, bought, through) for i, sid in enumerate(sids)])
+            # Normal live ingestion follows the last official sync. Check the
+            # indexed official window before looking through any old receipts.
+            if db.execute('''SELECT 1 FROM draws WHERE account=? AND pool_id=?
+                    AND time_ms BETWEEN ? AND ? LIMIT 1''', (key, pool['id'], bought, through)).fetchone():
+                self._reconcile(db, key, pool['id'], bought, through, None)
+        return True
 
     def merge(self, key, pool, response):
         rows = parse_logs(response)
@@ -159,7 +248,9 @@ class HistoryStore:
                                         (key, row['id'], pool['id'], row['sid'], stamp, position))
                     added += cursor.rowcount
                     db.execute('UPDATE draws SET position=? WHERE account=? AND id=?', (position, key, row['id']))
-        return added
+            if rows:
+                added -= self._reconcile(db, key, pool['id'], rows[0]['time'], rows[-1]['time'], rows[0]['id'])
+        return max(0, added)
 
     def complete(self, key, selections=()):
         with self.connect() as db:
@@ -177,6 +268,7 @@ class HistoryStore:
 
     def read(self, key):
         with self.connect() as db:
+            db.execute('BEGIN')
             pools = [dict(row) for row in db.execute('SELECT * FROM pools WHERE account=?', (key,))]
             selections = defaultdict(list)
             selected_roles = defaultdict(list)
@@ -192,8 +284,10 @@ class HistoryStore:
                 if pool['id'] in selections:
                     pool['selections'] = selections[pool['id']]
                     pool['selectedRoles'] = selected_roles[pool['id']]
-            draws = [dict(row) for row in db.execute(
-                'SELECT * FROM draws WHERE account=? ORDER BY time_ms, position, id', (key,))]
+            draws = [dict(row) for row in db.execute('''SELECT * FROM draws WHERE account=?
+                UNION ALL SELECT account, 'local:' || batch || ':' || position, pool_id, sid, time_ms,
+                    rowid FROM receipt_draws WHERE account=? AND official_id IS NULL
+                ORDER BY time_ms, position, id''', (key, key))]
             last = db.execute('SELECT completed_at FROM syncs WHERE account=?', (key,)).fetchone()
         return pools, draws, last[0] if last else None
 
@@ -381,18 +475,44 @@ class HistoryService:
             acc.summon_history_sync = new_sync()
         return acc.summon_history_sync
 
+    def revision(self, acc):
+        with self.lock:
+            return getattr(acc, 'summon_history_revision', 0)
+
+    def _changed(self, acc):
+        with self.lock:
+            acc.summon_history_revision = getattr(acc, 'summon_history_revision', 0) + 1
+
+    def record_confirmed(self, acc, pool, response, found):
+        if pool.get('category') not in CATEGORIES:
+            return
+        sid = 'MysticSummon' if pool['category'] == 'mystic' else pool['id']
+        history_pool = history_pools()[sid]
+        saved = response['CommodityRecord']
+        bought, through = _receipt_times(response)
+        # The receipt identifies an entire confirmed purchase. Item instance
+        # IDs identify inventory copies and are unrelated to official log IDs.
+        identity = [pool['id'], gacha.record_id(saved), bought, saved.get('BuyCount'), saved.get('FreeBuyCount')]
+        batch = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        if self.store.record_receipt(account_key(acc), history_pool, batch, bought, through,
+                                     [row['id'] for row in found]):
+            self._changed(acc)
+
     def remember_combination(self, acc, sid):
         state = acc.client.account_state or {}
         selection = _selected_bonds(state, sid, game_clock.now_ms(acc.client),
                                     gacha.catalog().get('connectedArtifacts', {}))
         if selection:
             self.store.save_selection(account_key(acc), sid, selection, gacha.record(state, sid)['SummonRoleIDs'])
+            self._changed(acc)
+            self._changed(acc)
 
     def request(self, acc, *, login=False):
         with self.lock:
             state = self._state(acc)
             if login or state['phase'] not in {'pending', 'syncing'}:
                 acc.summon_history_sync = new_sync()
+                self._changed(acc)
             state = self._state(acc)
             acc._wake.set()
             return self._public(state)
@@ -472,6 +592,8 @@ class HistoryService:
             except Exception as error:
                 sync.update(phase='failed', error=str(error), queue=None)
                 log.warning('[summon-history] sync stopped: %s', error)
+            finally:
+                self._changed(acc)
         finally:
             acc.lock.release()
 
@@ -484,6 +606,7 @@ class HistoryService:
             page = max(1, int(page))
         except (ValueError, TypeError):
             raise GameError('抽卡记录页码无效') from None
+        revision = self.revision(acc)
         pools, draws, last = self.store.read(account_key(acc))
         summary, rows = analyze(pools, draws)
         rating = recent_rating(pools, draws, rows, game_clock.now_ms(acc.client), acc.client.account_state)
@@ -499,7 +622,7 @@ class HistoryService:
             sync = self._public(self._state(acc))
         return {'summary': summary, 'rating': rating, 'rows': rows[(page - 1) * PAGE_SIZE:page * PAGE_SIZE],
                 'category': category, 'kind': kind, 'page': page, 'pages': pages, 'rowCount': len(rows),
-                'lastSync': last, 'sync': sync}
+                'lastSync': last, 'sync': sync, 'gachaHistoryRevision': revision}
 
 
 service = HistoryService()

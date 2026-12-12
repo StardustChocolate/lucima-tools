@@ -16,6 +16,7 @@ object TokenVault {
     private const val PREFIX = "keystore-v1:"
     private const val IV_LENGTH = 12
 
+    @Synchronized
     private fun key(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (store.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }

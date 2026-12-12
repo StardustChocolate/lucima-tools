@@ -66,6 +66,7 @@ class GuildStoreTests(unittest.TestCase):
         patch('httpx.Client.request', side_effect=AssertionError('No live requests')).start()
         self.client = StoreClient()
         self.acc = accounts.Account('store@example.invalid', self.client, None)
+        self.acc.toggles.clear()
         self.acc.guild_runtime['enteredRevision'] = self.acc.state_revision
         self.service = GuildStoreService(GuildService(self.client, self.acc.guild_runtime))
 

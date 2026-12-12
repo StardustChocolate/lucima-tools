@@ -92,8 +92,12 @@ def validate_scene(sid: str) -> dict:
 
 
 def start_info(state: dict, sid: str, team_id: str, support: dict | None = None, *, now=None) -> dict:
-    from .tasks import _build_role_for_battle, _to_send_format
     scene = validate_scene(sid)
+    return single_team_start_info(state, scene_record(state, sid, now=now), scene, team_id, support)
+
+
+def single_team_start_info(state: dict, record: dict, scene: dict, team_id: str, support: dict | None = None) -> dict:
+    from .tasks import _build_role_for_battle, _to_send_format
     story = (scene.get("MyCampTeam") or {}).get("Ms")
     if story:
         roster = {}
@@ -114,7 +118,7 @@ def start_info(state: dict, sid: str, team_id: str, support: dict | None = None,
         if not role_map:
             raise GameError("所选队伍不存在或没有配置角色，请检查队伍设置")
         roster = {str(pos): _build_role_for_battle(state, role) for role, pos in role_map.items()}
-    result = {"SceneData": _to_send_format(scene_record(state, sid, now=now)), "CampData1": {"PositionRoleMap": roster},
+    result = {"SceneData": _to_send_format(record), "CampData1": {"PositionRoleMap": roster},
               "CampData2": {}, "IsRestart": 0, "Round": 0, "GM_Wave": 0, "IsRepeatAuto": 0}
     if support is not None and not story:
         result["Support"] = deepcopy(support)

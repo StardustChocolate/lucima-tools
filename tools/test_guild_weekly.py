@@ -90,7 +90,7 @@ class GuildWeeklyTests(unittest.TestCase):
         patch("httpx.Client.request", side_effect=AssertionError("No live requests")).start()
         self.client = WeeklyClient()
         self.acc = accounts.Account("weekly@example.invalid", self.client, None)
-        self.acc.toggles["guild_auto_weekly"] = True
+        self.acc.toggles = {"guild_auto_weekly": True}
         self.weekly = GuildWeeklyService(GuildService(self.client, self.acc.guild_runtime))
 
     def run_weekly(self):

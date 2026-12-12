@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from datetime import datetime, time as datetime_time, timedelta, timezone
 from typing import Any, Callable
 
-from . import config, game_clock
+from . import chip_craft, config, game_clock
 from .summon_history import service as summon_history, new_sync as new_summon_history_sync
 from .maintenance import service as maintenance_service
 from .logutil import log as _log
@@ -30,14 +30,14 @@ from .guild import (CAPTAIN_BUFF_STATUS_SYNC_MS, CaptainBuffStatusPending,
                     describe_error, donation_options,
                     donation_reserves, GUILD_DONATIONS, is_auth_error)
 from .guild_aid import GuildAidService, aid_catalog, aid_options
-from .guild_quests import GuildWeeklyService
+from .guild_quests import GuildWeeklyService, login_personal_week
 from .guild_store import GuildStoreService, store_options
 from .guild_captain_store import GuildCaptainStoreService, captain_store_options
 from .voting import catalog as voting_catalog
 from .tasks import (
     TASKS, run_auto_tasks, run_toggle_tasks, next_claim_times,
     arena_next_times, arena_ready_time, arena_flag_status,
-    achievement_options, TASK_RETRY_MS, SHOP_FREE_COOLDOWN_MS,
+    achievement_options, auto_mail_status, support_reward_status, TASK_RETRY_MS, SHOP_FREE_COOLDOWN_MS,
 )
 
 # 调度参数。
@@ -59,6 +59,7 @@ STATE_REFRESH_WINDOW_START = datetime_time(8, 5)
 STATE_REFRESH_WINDOW_SECONDS = 10 * 60
 DAY_MS = 86_400_000
 LOGIN_TASK_IDS = frozenset({"month_signin", "send_meal"})
+DEFAULT_TASK_TOGGLES = {"month_signin": True, "send_meal": True, "friend_support": True}
 
 
 def _scheduler_time(value: float) -> str:
@@ -111,9 +112,9 @@ class Account:
         self.support_cache: dict = {}         # 活动关卡助战列表原始条目 cuid->entry
         self.lock = threading.Lock()          # 保护对 client 的并发访问
 
-        # 开关 + 参数（从存档恢复；无则空）
-        rec = config.load_accounts().get(email, {})
-        self.toggles: dict[str, bool] = dict(rec.get("toggles") or {})
+        # 存档中的开关选择优先于默认值。
+        rec = config.load_accounts(email).get(email, {})
+        self.toggles: dict[str, bool] = {**DEFAULT_TASK_TOGGLES, **(rec.get("toggles") or {})}
         self.params: dict[str, dict] = dict(rec.get("params") or {})
 
         # 自动任务日志缓冲（后台线程写、前端轮询读）
@@ -136,10 +137,12 @@ class Account:
         self._login_server_ms = self._snapshot_time_ms()
         self._login_game_day = self._snapshot_game_day()
         self.guild_runtime: dict = {"stateSyncedAtMs": self.state_synced_at}
-        self.guild_runtime["weeklyPersonalWeek"] = ((self.client.account_state or {}).get("PlayerGuildInfo") or {}).get("NowGuildQuestWeek")
+        self.guild_runtime["weeklyPersonalWeek"] = login_personal_week(self.client.account_state)
         self._guild_revision = 0
         self._meal_check_after_ms = self.state_synced_at
         self._send_meal_enabled = bool(self.toggles.get("send_meal"))
+        self._friend_support_enabled = bool(self.toggles.get("friend_support"))
+        self._auto_mail_enabled = bool(self.toggles.get("auto_claim_mail"))
         self.state_sync_error: str | None = None
         self._quest_update_revision = 0
         self._quest_checked_revision = 0
@@ -160,7 +163,14 @@ class Account:
         self._auto_relogin_at: float | None = None
         self._auto_relogin_delay_seconds: int | None = None
         self.client.connection_changed_callback = self._wake.set
+        self.client.mail_update_callback = self._on_mail_update
+        self.client.summon_result_callback = lambda pool, response, found: summon_history.record_confirmed(
+            self, pool, response, found)
+        self.client.auto_mail_enabled = lambda: bool(self.toggles.get("auto_claim_mail")) and not self._stop.is_set()
+        self.client.auto_mail_params = lambda: self.params.get("auto_claim_mail")
+        self.client.friend_support_enabled = lambda: bool(self.toggles.get("friend_support")) and not self._stop.is_set()
         self.client.inventory_increase_callback = self._on_inventory_increase
+        self.client.equipment_drop_callback = lambda: self._wake.set() if self.toggles.get('chip_craft') else None
         self.client.guild_currency_increase_callback = self._on_guild_currency_increase
         self.client.before_game_request = self._before_game_request
         self.client.vote_enabled = lambda: bool(self.toggles.get('activity_vote')) and not self._stop.is_set()
@@ -727,6 +737,8 @@ class Account:
             self._guild_revision += 1
 
     def _on_inventory_increase(self, identifiers):
+        if self.toggles.get('chip_craft') and '1' in identifiers:
+            self._wake.set()
         if self.toggles.get('arena_npc') and '4' in identifiers:
             self._wake.set()
         if (self.toggles.get('activity_vote')
@@ -896,11 +908,13 @@ class Account:
             runtime['captainShopWatchCurrencies'] = set()
 
     def _note_guild_login(self):
+        self.task_runtime.pop('activity_store', None)
+        self.task_runtime.pop('chip_craft', None)
         summon_history.request(self, login=True)
         # Drop the old server clock after a new authoritative login snapshot.
         self.guild_runtime.clear()
         self.guild_runtime["stateSyncedAtMs"] = self.state_synced_at
-        self.guild_runtime["weeklyPersonalWeek"] = ((self.client.account_state or {}).get("PlayerGuildInfo") or {}).get("NowGuildQuestWeek")
+        self.guild_runtime["weeklyPersonalWeek"] = login_personal_week(self.client.account_state)
         self._login_server_ms = self._snapshot_time_ms()
         self._login_game_day = self._snapshot_game_day()
         self._guild_revision += 1
@@ -931,11 +945,19 @@ class Account:
                                  runtime=self._claim_runtime(), now_ms=server_now_ms,
                                  local_now_ms=now_ms)
         shop = claims.get("shop_free") or {}
+        if self.toggles.get('chip_craft'):
+            claims['chip_craft'] = chip_craft.status(self.client, self.task_runtime.get('chip_craft') or {})
+        if self.toggles.get("auto_claim_mail"):
+            claims["auto_claim_mail"] = self.mail_claim_status(now_ms, server_now_ms)
+        if self.toggles.get("friend_support"):
+            claims["friend_support"] = self.friend_support_status(now_ms, server_now_ms)
         if (shop.get("nextMs") is None and self._shop_free_last
                 and not self._retry_at_ms("shop_free")):
             shop["nextMs"] = int((self._shop_free_last + SHOP_FREE_MIN_GAP) * 1000)
             shop["ready"] = now_ms >= shop["nextMs"]
         for task_id, entry in claims.items():
+            if task_id in {"auto_claim_mail", "friend_support"}:
+                continue
             retry_at = self._retry_at_ms(task_id)
             if not retry_at or entry.get("blocked"):
                 continue
@@ -979,6 +1001,39 @@ class Account:
             self._quest_check_pending = True
             self._wake.set()
 
+    def _on_mail_update(self):
+        if self.toggles.get("auto_claim_mail"):
+            self._wake.set()
+
+    def mail_claim_status(self, now_ms=None, server_now_ms=None):
+        now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+        server_now_ms = game_clock.now_ms(self.client) if server_now_ms is None else server_now_ms
+        entry = auto_mail_status(self.client, now_ms, server_now_ms, self.params.get("auto_claim_mail"))
+        if retry_at := self._retry_at_ms("auto_claim_mail"):
+            entry["nextMs"] = max(entry["nextMs"], retry_at)
+            entry["ready"] = entry["nextMs"] <= now_ms
+            entry["retrying"] = True
+        if reason := self.automation_wait_reason():
+            entry.update(ready=False, waiting=reason)
+        elif callable(is_connected := getattr(self.client, "is_connected", None)) and not is_connected():
+            entry.update(ready=False, waiting="等待连接恢复")
+        return entry
+
+    def _queue_mail_check(self):
+        self.client._mail_query_due_ms = 0
+        (self.task_runtime.get("auto_claim_mail") or {}).pop("retryAtMs", None)
+        self._on_mail_update()
+
+    def friend_support_status(self, now_ms=None, server_now_ms=None):
+        now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+        server_now_ms = game_clock.now_ms(self.client) if server_now_ms is None else server_now_ms
+        entry = support_reward_status(self.task_runtime.get("friend_support") or {}, now_ms, server_now_ms)
+        if reason := self.automation_wait_reason():
+            entry.update(ready=False, waiting=reason)
+        elif callable(is_connected := getattr(self.client, "is_connected", None)) and not is_connected():
+            entry.update(ready=False, waiting="等待连接恢复")
+        return entry
+
     def _due_ids(self) -> list[str]:
         """本轮该跑的已开启任务，统一遵守失败退避。
 
@@ -994,7 +1049,7 @@ class Account:
                 continue
             if now_ms < self._retry_at_ms(tid):
                 continue
-            if tid in {"send_meal", "month_signin", "free_summon"}:
+            if tid in {"send_meal", "month_signin", "free_summon", "auto_claim_mail", "friend_support"}:
                 if (claims.get(tid) or {}).get("ready"):
                     ids.append(tid)
                 continue
@@ -1010,7 +1065,7 @@ class Account:
                     continue
                 ids.append(tid)
                 continue
-            if tid in {'activity_vote', 'activity_store', 'anniversary'}:
+            if tid in {'activity_vote', 'activity_store', 'anniversary', 'chip_craft'}:
                 if (claims.get(tid) or {}).get('ready'):
                     ids.append(tid)
                 continue
@@ -1063,6 +1118,8 @@ class Account:
             self.state_synced_at = int(time.time() * 1000)
             self._note_guild_login()
             self._queue_meal_check()
+            self._queue_mail_check()
+            self.task_runtime.pop("friend_support", None)
             # 新登录立即处理每日签到；上一会话的失败退避不延迟这次触发。
             (self.task_runtime.get("month_signin") or {}).pop("retryAtMs", None)
             self.state_sync_error = None
@@ -1149,7 +1206,7 @@ class Account:
             if self._stop.is_set() or not self.daily_state_current():
                 return []
             ids = [task_id for task_id in ids
-                   if task_id not in {"daily_achievement", "redeem_code", "send_meal", "month_signin", "activity_vote", "activity_store", "anniversary"}
+                   if task_id not in {"daily_achievement", "redeem_code", "send_meal", "month_signin", "activity_vote", "activity_store", "anniversary", "chip_craft", "auto_claim_mail"}
                    or self.toggles.get(task_id)]
             # 排队等锁期间可能已有另一轮失败；拿到锁后再次检查退避。
             now_ms = int(time.time() * 1000)
@@ -1169,6 +1226,14 @@ class Account:
             for task_id in ids:
                 if self.automation_wait_reason():
                     break
+                if task_id == 'chip_craft' and not self.toggles.get(task_id):
+                    continue
+                if task_id == "auto_claim_mail" and (
+                        not self.toggles.get(task_id) or not self.mail_claim_status()["ready"]):
+                    continue
+                if task_id == "friend_support" and (
+                        not self.toggles.get(task_id) or not self.friend_support_status()["ready"]):
+                    continue
                 with self._request_scope(login_task=task_id in LOGIN_TASK_IDS):
                     results.extend(run_toggle_tasks(
                         self.client, [task_id], self.params, self.task_runtime, on_partial=on_partial))
@@ -1227,6 +1292,10 @@ class Account:
         ids = self._due_ids()
         if login_only is not None:
             ids = [tid for tid in ids if (tid in LOGIN_TASK_IDS) == login_only]
+        # 让签到、体力和兑换码先更新邮箱缓存，领邮件时可以直接复用。
+        if "auto_claim_mail" in ids:
+            ids.remove("auto_claim_mail")
+            ids.append("auto_claim_mail")
         quest_revision = self._quest_update_revision
         results = self.run_toggles(ids, prefix)
         achievement = next((r for r in results if r.get("id") == "daily_achievement"), None)
@@ -1258,6 +1327,14 @@ class Account:
         if meal_enabled and not self._send_meal_enabled:
             self._queue_meal_check()
         self._send_meal_enabled = meal_enabled
+        support_enabled = bool(self.toggles.get("friend_support"))
+        if support_enabled and not self._friend_support_enabled:
+            self.task_runtime.pop("friend_support", None)
+        self._friend_support_enabled = support_enabled
+        auto_mail_enabled = bool(self.toggles.get("auto_claim_mail"))
+        if auto_mail_enabled and not self._auto_mail_enabled:
+            self._queue_mail_check()
+        self._auto_mail_enabled = auto_mail_enabled
         self._wake.set()
 
     def note_state_refreshed(self):
@@ -1266,13 +1343,14 @@ class Account:
             maintenance_service.require_open()
         game_clock.sync(self.client, self.client.account_state or {}, reset=True)
         self._sync_arena_after_login()
-        self.task_runtime.pop('activity_store', None)
         self._auto_relogin_at = None
         self._auto_relogin_transition_ms = None
         self.state_revision += 1
         self.state_synced_at = int(time.time() * 1000)
         self._note_guild_login()
         self._queue_meal_check()
+        self._queue_mail_check()
+        self.task_runtime.pop("friend_support", None)
         (self.task_runtime.get("month_signin") or {}).pop("retryAtMs", None)
         self.state_sync_error = None
         self._state_refresh_at = _next_daily_state_refresh()
@@ -1320,6 +1398,9 @@ class Account:
             nc = self.next_claims(int(now_ms))
         except Exception:
             nc = {}
+        if any(tid in ids and (nc.get(tid) or {}).get("ready") for tid in ("auto_claim_mail", "friend_support")):
+            from .updater import service as update_service
+            return SCAN_MIN_GAP if update_service.is_installing() else 0.0
         if "redeem_code" in ids:
             runtime = self.task_runtime.get("redeem_code") or {}
             retry_at = runtime.get("nextRetryAt") or 0
@@ -1355,7 +1436,7 @@ class Account:
                          self._quest_update_revision > self._quest_checked_revision)):
                     cands.append(max(0.0, (self._retry_at_ms(tid) - now_ms) / 1000))
                 continue
-            if tid in {'activity_vote', 'activity_store', 'anniversary'}:
+            if tid in {'activity_vote', 'activity_store', 'anniversary', 'chip_craft'}:
                 entry = nc.get(tid) or {}
                 if entry.get('ready'):
                     cands.append(max(0.0, (self._retry_at_ms(tid) - now_ms) / 1000))
@@ -1367,6 +1448,8 @@ class Account:
                                  (self._retry_at_ms(tid) - now_ms) / 1000))
                 continue
             e = nc.get(tid) or {}
+            if tid in {"auto_claim_mail", "friend_support"} and e.get("waiting"):
+                continue
             if e.get("blocked"):
                 continue                      # 条件不满足（如幻境层数不够）：不排期
             if e.get("retrying"):
@@ -1421,10 +1504,10 @@ class Account:
             # catalogue change rather than by a clock deadline.
             if task_id in {"redeem_code", "daily_achievement", "activity_vote"}:
                 continue
-            if task_id in {'activity_store', 'anniversary'}:
+            if task_id in {'activity_store', 'anniversary', 'chip_craft'}:
                 entry = claim_times.get(task_id) or {}
                 if entry.get('ready'):
-                    candidates.append(now)
+                    candidates.append(max(now, self._retry_at_ms(task_id)))
                 elif entry.get('nextMs') is not None:
                     candidates.append(max(now, int(entry['nextMs'])))
                 continue
@@ -1461,7 +1544,7 @@ class Account:
                 continue
 
             entry = claim_times.get(task_id)
-            if not isinstance(entry, dict) or entry.get("blocked"):
+            if not isinstance(entry, dict) or entry.get("blocked") or entry.get("waiting"):
                 continue
             if entry.get("retrying"):
                 candidates.append(max(now, int(entry["nextMs"])))

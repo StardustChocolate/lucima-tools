@@ -17,9 +17,9 @@ _GLOBAL_PATHS.add("/api/resources/check");
 const _CONNECTION_BLOCKED_PATHS = new Set([
   "/api/tasks/auto", "/api/tasks/run", "/api/shop/reset", "/api/shop/buy",
   "/api/star-source/query", "/api/star-source/refresh", "/api/star-source/buy",
-  "/api/customized-equip/action", "/api/store/options", "/api/store/buy",
-  "/api/equipment-sale/sell", "/api/sweep/options", "/api/sweep/run", "/api/activity/supports", "/api/activity/run",
-  "/api/activity/progress/run", "/api/activity/rewards/claim",
+  "/api/customized-equip/action", "/api/store/options", "/api/store/buy", "/api/activity-store/buy",
+  "/api/equipment-sale/sell", "/api/inventory-sale/sell", "/api/sweep/options", "/api/sweep/run", "/api/activity/supports", "/api/activity/run",
+  "/api/activity/progress/run", "/api/activity/rewards/claim", "/api/main-story/run",
   "/api/activity/urgent/clear", "/api/support/favorite", "/api/support/unfavorite",
   "/api/arena/options", "/api/arena/config", "/api/dev/call",
   "/api/abyss/options", "/api/abyss/config", "/api/abyss/run", "/api/abyss/cancel", "/api/abyss/rewards",
@@ -492,44 +492,132 @@ function initBottomLogDock() {
 // 登录卡片的单一状态框。kind: hint / pending / ok / err。
 const LOGIN_HINT =
   '不再保存密码；登录成功后由系统安全存储登录token。';
-function loginStatus(html, kind = "hint") {
+let loginMode = "password", loginTarget = "", loginViewSequence = 0, loginGateMessage = "";
+let loadingSavedAccounts = false;
+const loginSelected = new Set(), loginPending = new Set(), loginErrors = new Map();
+
+function loginStatus(message, kind = "hint") {
   const box = $("loginStatus");
   if (!box) return;
-  // 不传内容 → 回到默认引导态
-  box.innerHTML = html || LOGIN_HINT;
-  box.className = "login-status " + (html ? kind : "hint");
+  box.textContent = message || LOGIN_HINT;
+  box.className = "login-status " + (message ? kind : "hint");
 }
 
-// 有密码时换取新 Token；从下拉框选中账号后留空密码即可恢复会话。
-async function doLogin() {
-  if (!updateStartupReady || updateStartupBlocked) {
-    loginStatus("正在完成版本检查，请稍候…", "pending");
+function renderLoginControls() {
+  if (loadingSavedAccounts) {
+    $("loginBtn").disabled = true;
+    loginStatus("正在读取已保存的账号…", "pending");
     return;
   }
+  const items = quickLoginAccounts();
+  if (!items.length) loginMode = "password";
   const account = $("account").value.trim();
-  const password = $("password").value;
-  if (!account) return loginStatus("请填写账号", "err");
-  if (!password && !hasSavedToken(account)) return loginStatus("请填写密码", "err");
-  const restoring = !password;
-  loginStatus(restoring ? "正在恢复登录…" : "正在登录…", "pending");
-  $("loginBtn").disabled = true;
-  $("loginBtn").textContent = "登录中…";
+  const saved = loginMode === "saved" && items.length > 0;
+  const choices = saved ? items.filter(item => loginSelected.has(item.account)) : [];
+  const busy = saved ? choices.some(item => loginPending.has(item.account)) : loginPending.has(account);
+  const available = saved ? choices.some(item => !loginPending.has(item.account)) : !busy;
+  const error = saved ? choices.find(item => loginErrors.has(item.account)) : null;
+  const blocked = !updateStartupReady || updateStartupBlocked;
+  renderSavedLoginCard({
+    items, mode: saved ? "saved" : "password", selected: loginSelected, pending: loginPending, errors: loginErrors,
+    onToggle(email, checked) {
+      if (checked) loginSelected.add(email);
+      else loginSelected.delete(email);
+      renderLoginControls();
+    },
+    onPassword: () => openLoginPage("password"),
+    onSaved: loginTarget && activeAccount ? null : () => openLoginPage("saved"),
+  });
+  $("account").readOnly = !!loginTarget;
+  $("password").disabled = !saved && busy;
+  $("loginCancel").textContent = "返回";
+  $("loginBtn").disabled = blocked || !available;
+  $("loginBtn").textContent = busy && !available ? "登录中…" : "登录";
+  $("loginCancel").classList.toggle("hidden", !activeAccount);
+  if (blocked) loginStatus(loginGateMessage || "正在检查最新版本，请稍候…", "pending");
+  else if (busy) loginStatus("正在登录…", "pending");
+  else if (error) loginStatus(`${error.name || error.account}：${loginErrors.get(error.account)}`, "err");
+  else if (!saved && loginErrors.has(account)) loginStatus(loginErrors.get(account), "err");
+  else loginStatus("");
+}
+
+function openLoginPage(mode, target = "") {
+  const items = quickLoginAccounts();
+  loginViewSequence++;
+  loginTarget = target;
+  loginMode = mode === "saved" && items.length ? "saved" : "password";
+  if (loginMode === "saved" && items.length === 1) loginSelected.add(items[0].account);
+  $("account").value = target;
+  $("password").value = "";
+  $("password").placeholder = target && hasSavedToken(target) ? "留空使用已保存的登录凭证" : "密码";
+  $("appView").classList.add("hidden");
+  $("loginView").classList.remove("hidden");
+  renderSavedAccounts();
+  renderLoginControls();
+}
+
+function returnToLoggedInAccount() {
+  if (!activeAccount || $("loginView").classList.contains("hidden")
+      || document.querySelector('[aria-modal="true"]:not(.hidden)')?.getClientRects().length) return false;
+  loginViewSequence++;
+  loginTarget = "";
+  $("password").value = "";
+  enterApp();
+  renderAccountSwitcher();
+  $("accCurrentBtn")?.focus({ preventScroll: true });
+  return true;
+}
+
+async function loginOneAccount(email, password, view) {
+  loginPending.add(email);
+  loginErrors.delete(email);
+  let data;
   try {
-    log(`${restoring ? "恢复" : "门户"}登录 ${account}...`);
-    const data = restoring
-      ? await api("/api/login/saved", { account })
-      : await api("/api/login", { account, password });
-    loginStatus("登录成功，正在加载账号信息…", "ok");
-    registerAccount(data);
+    data = password
+      ? await api("/api/login", { account: email, password })
+      : await api("/api/login/saved", { account: email });
+  } catch (e) {
+    loginErrors.set(email, `登录失败：${e.message}`);
+    const profile = savedAccount(email);
+    if (!password && e.httpStatus === 401 && profile) {
+      profile.tokenError = true;
+      loginSelected.delete(email);
+      if (!$("loginView").classList.contains("hidden")) {
+        if (loginMode === "saved" && !quickLoginAccounts().length) {
+          $("account").value = email;
+          $("password").placeholder = "请输入密码";
+        }
+        renderSavedAccounts();
+      }
+    }
+  } finally {
+    loginPending.delete(email);
+  }
+  const viewingLogin = !$("loginView").classList.contains("hidden");
+  if (data) {
+    const sameForm = view === loginViewSequence && (loginMode === "saved" || $("account").value.trim() === email);
+    const foreground = !activeAccount || (viewingLogin && (sameForm || loginTarget === email));
+    loginSelected.delete(email);
+    registerAccount(data, foreground);
     logTo(data.account, `账号 ${data.account} 已连接`, "ok");
     ensureAccountStarted(data.account);
-  } catch (e) {
-    loginStatus(`登录失败：${e.message}`, "err");
-  } finally {
-    $("loginBtn").disabled = false;
-    $("loginBtn").textContent = "登录";
-    $("password").value = "";
-  }
+  } else if (!viewingLogin) renderAccountSwitcher();
+  if (!$("loginView").classList.contains("hidden")) renderLoginControls();
+}
+
+async function doLogin() {
+  if (loadingSavedAccounts || !updateStartupReady || updateStartupBlocked) return;
+  const saved = loginMode === "saved";
+  const account = $("account").value.trim();
+  const password = saved ? "" : $("password").value;
+  if (!saved && !account) return loginStatus("请填写账号", "err");
+  if (!saved && !password && !hasSavedToken(account)) return loginStatus("请填写密码", "err");
+  const emails = saved ? quickLoginAccounts().map(item => item.account).filter(email => loginSelected.has(email)) : [account];
+  const requests = emails.filter(email => !loginPending.has(email))
+    .map(email => loginOneAccount(email, password, loginViewSequence));
+  $("password").value = "";
+  renderLoginControls();
+  await Promise.all(requests);
 }
 
 // ---------- 账号登记 / 切换 / 移除 ----------
@@ -572,14 +660,19 @@ function rememberAccount(data) {
 }
 
 // 用户主动登录成功后登记账号并切换过去。
-function registerAccount(data) {
+function registerAccount(data, foreground = true) {
   rememberAccount(data);
   const email = data.account;
-  enterApp();
-  switchAccount(email);
+  const saved = savedAccount(email);
+  const profile = {account: email, hasToken: true, tokenError: false, name: data.status?.name || saved?.name,
+    avatar: data.status?.avatar || saved?.avatar};
+  if (saved) Object.assign(saved, profile);
+  else SAVED_ACCTS.push(profile);
+  if (foreground) {
+    enterApp();
+    switchAccount(email);
+  } else renderAccountSwitcher();
   ensureAutoLogPoll();
-  // 刷新存档列表（下次添加账号时该账号出现在"已保存账号"里）
-  api("/api/accounts").then((r) => { SAVED_ACCTS = r.accounts || []; }).catch(() => {});
 }
 
 async function ensureAccountStarted(email) {
@@ -681,7 +774,7 @@ function applyConnectionState(email, state, { notify = false } = {}) {
   if ((!next.connected && next.reason === "maintenance")
       || next.maintenanceEpoch > (previous.maintenanceEpoch || 0)) {
     stopManualTasksForMaintenance(email);
-    if (notify && !next.connected) showMessageToast(connectionBlockedMessage(next), "warn", 5200);
+    if (notify && !next.connected) showMessageToast(connectionBlockedMessage(next), "warn");
   }
   updateAccountConnectionIndicator(email);
   if (email === activeAccount) renderConnectionState(email);
@@ -695,7 +788,7 @@ function applyConnectionState(email, state, { notify = false } = {}) {
     }
     if (notify && !account.duplicateLoginNotified) {
       account.duplicateLoginNotified = true;
-      showMessageToast("[重复登录] 当前连接已断开", "err", 5200);
+      showMessageToast("[重复登录] 当前连接已断开", "err");
     }
   } else if (next.connected) {
     account.duplicateLoginLogged = false;
@@ -737,7 +830,11 @@ function switchAccount(email) {
 
 // 下线（保留存档，可再连接）
 async function accLogout(email) {
-  try { await api("/api/accounts/logout", { account: email }); } catch (e) {}
+  try { await api("/api/accounts/logout", { account: email }); }
+  catch (error) {
+    showMessageToast(`下线失败：${error.message}`, "err");
+    return;
+  }
   delete ACCOUNTS[email];
   afterAccountGone(email);
 }
@@ -756,6 +853,8 @@ async function accDelete(email) {
 
 // 某账号从在线列表移除后：切到另一个在线账号，或回到登录页
 function afterAccountGone(email) {
+  loginSelected.delete(email);
+  loginErrors.delete(email);
   if (activeAccount === email) activeAccount = null;
   const rest = Object.keys(ACCOUNTS);
   if (rest.length) {
@@ -763,11 +862,8 @@ function afterAccountGone(email) {
   } else {
     activeAccount = null;
     window.dispatchEvent(new CustomEvent("lucima:account-change", { detail: { account: null } }));
-    $("appView").classList.add("hidden");
-    $("loginView").classList.remove("hidden");
-    $("loginCancel") && $("loginCancel").classList.add("hidden");
     const el = $("log"); if (el) el.innerHTML = "";
-    renderSavedAccounts();
+    openLoginPage("saved");
     // Returning to the login page starts a fresh update gate as well.
     runStartupUpdateCheck();
   }
@@ -1077,7 +1173,9 @@ function heroPortraitHTML(h) {
     : `<span class="hero-ph">${initial}</span>`;
   const grade = h.grade
     ? `<img class="hero-grade" src="${GRADE_ICON}${filterEscape(h.grade)}.png" alt="${filterEscape(h.grade)}" title="潜能 ${filterEscape(h.grade)}">` : "";
-  const level = h.level != null ? `<span class="hero-lv">${filterEscape(h.level)}</span>` : "";
+  const levelText = h.level == null ? "" : String(h.level);
+  const level = levelText
+    ? `<span class="hero-lv">${filterEscape(levelText)}</span>` : "";
   return `<span class="hero-pic">${avatar}${level}${grade}</span>`;
 }
 
@@ -1204,7 +1302,7 @@ let TASKS = [];
 let TOGGLE_TASKS = [];
 const TEST_ACTIVE_ACCOUNT_SS = "ark_test_active_account";
 const TASK_ICONS = {
-  month_signin: "📅", daily_achievement: "🎯", claim_mail: "✉️", friend_support: "🤝",
+  month_signin: "📅", daily_achievement: "🎯", claim_mail: "✉️",
   reactor: "⚡", sf_potion: "🧪", sf_starforce: "⭐", sf_tesseract: "🔷",
   dispatch: "🎖️", shop_free: "🛒", shop_diamond: "💎", hunt_sweep: "⚔️", element_sweep: "🔮",
   activity_scene: "🎫", abyss_sweep: "🌌", free_summon: "🎰", store_buy: "🛍️",
@@ -1215,18 +1313,21 @@ const TASK_ICONS = {
 // 秘密商店刷新(免费)=金币、虚拟幻境=星源粉末、每日免费招募=招募契约、商店购买=荣誉勋章、
 // 竞技场NPC=旗帜（挑战就是扣旗帜，与基本信息页旗帜表盘同一个 StaticID 4）、每日体力=体力
 const TASK_ICON_IMG = {
-  send_meal: "3", reactor: "2", sf_potion: "103", sf_starforce: "106",
+  send_meal: "3", friend_support: "24", reactor: "2", sf_potion: "103", sf_starforce: "106",
   sf_tesseract: "34", dispatch: "26", shop_free: "1",
   shop_diamond: "2", abyss_sweep: "25", free_summon: "5", store_buy: "26",
   arena_npc: "4", star_source_shop: "109", activity_vote: "T03", anniversary: "Carnival03",
 };
 const TASK_ICON_UI = {
+  chip_craft: "CharmAll.png",
   month_signin: "UI05_Icon_Monthly.png",
   daily_achievement: "DailyPoint.png",
   redeem_code: "GiftPack.png",
   claim_mail: "mail.png",
+  auto_claim_mail: "mail.png",
   hunt_sweep: "hunt.png",
   element_sweep: "element.png",
+  main_story: "main-story.png",
   activity_scene: "activity.png",
   store_buy: "store.png",
   activity_store: "store.png",
@@ -1236,7 +1337,7 @@ const TASK_ICON_UI = {
 function taskIconHTML(id, fallback = "◆") {
   if (id === "abyss_auto") return '<svg class="ticon-svg" aria-hidden="true"><use href="#ui-mysterious-realm"></use></svg>';
   const uiIcon = TASK_ICON_UI[id];
-  const lightThemeClass = ["month_signin", "claim_mail", "hunt_sweep", "element_sweep", "activity_scene", "store_buy", "activity_store"].includes(id)
+  const lightThemeClass = ["month_signin", "claim_mail", "auto_claim_mail", "hunt_sweep", "element_sweep", "main_story", "activity_scene", "store_buy", "activity_store"].includes(id)
     ? " task-icon-light-invert"
     : "";
   if (uiIcon) return `<img class="ticon-img${lightThemeClass}" src="/assets/ui/${uiIcon}" alt="" loading="lazy">`;
@@ -1393,6 +1494,7 @@ function fmtRemain(diff) {
 const NEXT_WORDS = {
   month_signin: { ready: "可签到", next: "下次签到时间" },
   send_meal: { ready: "可发放至邮箱", next: "下次发放时间" },
+  auto_claim_mail: { ready: "等待检查邮箱", next: "下次邮件检查" },
   shop_free: { ready: "可免费刷新", next: "下次免费刷新" },
 };
 function fmtNextClaim(nc, taskId = "") {
@@ -1400,6 +1502,7 @@ function fmtNextClaim(nc, taskId = "") {
   if (nc.waiting) return nc.waiting;
   if (nc.blocked) return nc.blocked;
   if (nc.note && !nc.retrying) return nc.note;
+  if (taskId === "friend_support" && nc.checking && !nc.retrying) return "等待同步领取时间";
   let w = NEXT_WORDS[taskId] || { ready: "可领取", next: "下次领取时间" };
   if (taskId === "send_meal" && nc.confirming) {
     w = { ready: "待确认体力邮件", next: "下次邮件检查" };
@@ -1427,16 +1530,21 @@ function fmtCharge(c) {
 
 // 把每个开关旁的"下次可领"文案刷新（读 NEXT_CLAIMS 内存态，不发请求）
 // 同时处理 blocked：条件不满足的任务把整行置灰、开关禁用（原因显示在文案里）
-function renderNextClaims() {
-  document.querySelectorAll("#autoList .auto-item").forEach((el) => {
+function renderNextClaims(taskId) {
+  const selector = taskId ? `#autoList .auto-item[data-id="${taskId}"]` : "#autoList .auto-item";
+  document.querySelectorAll(selector).forEach((el) => {
     const nc = NEXT_CLAIMS[el.dataset.id];
     const slot = el.querySelector(".tnext");
     const box = el.querySelector(".switch-in");
+    if (el.dataset.id === "auto_claim_mail") renderMailReserveStatus(el, nc, box?.checked);
     const blocked = !!(nc && nc.blocked);
     el.classList.toggle("blocked", blocked);
     if (box) box.disabled = blocked;
     if (!slot) return;
-    if (!nc) { slot.innerHTML = ""; return; }
+    if (!nc || (["auto_claim_mail", "friend_support"].includes(el.dataset.id) && !box?.checked)) {
+      slot.innerHTML = "";
+      return;
+    }
     const cls = blocked ? " warn" : (nc.ready ? " ready" : "");
     const note = el.dataset.id === "daily_achievement" && !blocked && !nc.retrying && Array.isArray(nc.noteParts)
       ? nc.noteParts.map((part) => `<span class="achievement-note-part">${filterEscape(part)}</span>`).join("")
@@ -1448,6 +1556,7 @@ function renderNextClaims() {
     }
     slot.innerHTML = rows.join("");
   });
+  if (taskId) return;
   // 竞技场展开页里每个 NPC 的倒计时也要跟着走（同样只重算文案、不发请求）
   document.querySelectorAll("#autoList .auto-item.has-body").forEach((el) => {
     if (el.querySelector(".arena-row")) renderArenaList(el.dataset.id);
@@ -1588,22 +1697,23 @@ function renderAutoPanel(toggle) {
       // 带展开页的开关：外层必须是 div 而不是 label
       // ——<button>（"选项 ▸"）不能放在 <label> 里，点它会连带触发开关。
       // 开关本体单独包一层 <label> 保持点击区。
-      if (["arena", "achievement", "redeem_code", "voting", "activity_store", "anniversary"].includes(t.ui)) {
+      if (["arena", "achievement", "redeem_code", "voting", "activity_store", "anniversary", "mail"].includes(t.ui)) {
         const achievement = t.ui === "achievement";
         const redeemCode = t.ui === "redeem_code";
         const voting = t.ui === 'voting';
         const activityStore = t.ui === 'activity_store';
         const anniversary = t.ui === 'anniversary';
+        const mail = t.ui === "mail";
         return `<div class="auto-item has-body ${on ? "on" : ""}" data-id="${t.id}" id="auto-${t.id}">
           <div class="auto-head">
             ${inner}
-            <button type="button" class="mini ${anniversary ? 'anniversary-toggle' : activityStore ? 'activity-store-toggle' : voting ? 'voting-toggle' : achievement ? "achievement-toggle" : (redeemCode ? "redeem-code-toggle" : "arena-toggle")}">选项 ▸</button>
+            <button type="button" class="mini ${mail ? "mail-toggle" : anniversary ? 'anniversary-toggle' : activityStore ? 'activity-store-toggle' : voting ? 'voting-toggle' : achievement ? "achievement-toggle" : (redeemCode ? "redeem-code-toggle" : "arena-toggle")}">选项 ▸</button>
             <label class="switch-wrap">
               <input type="checkbox" class="switch-in" ${on ? "checked" : ""}>
               <div class="switch"></div>
             </label>
           </div>
-          <div class="auto-body hidden">${anniversary ? renderAnniversaryOptions() : activityStore ? renderActivityStoreOptions() : voting ? renderVotingOptions() : achievement ? renderAchievementOptions() : (redeemCode ? renderRedeemCodeOptions() : renderArenaBody(t))}</div>
+          <div class="auto-body hidden${mail ? " mail-options story-options-layout" : ""}">${mail ? renderMailOptions() : anniversary ? renderAnniversaryOptions() : activityStore ? renderActivityStoreOptions() : voting ? renderVotingOptions() : achievement ? renderAchievementOptions() : (redeemCode ? renderRedeemCodeOptions() : renderArenaBody(t))}</div>
         </div>`;
       }
       if (t.wantsBuyTargets) {
@@ -1644,8 +1754,93 @@ function renderAutoPanel(toggle) {
   toggle.forEach((t) => { if (t.ui === 'voting') bindVotingOptions(t.id); });
   toggle.forEach((t) => { if (t.ui === 'activity_store') bindActivityStoreOptions(t.id); });
   toggle.forEach((t) => { if (t.ui === 'anniversary') bindAnniversaryOptions(t.id); });
+  toggle.forEach((t) => { if (t.ui === "mail") bindMailOptions(t.id); });
   toggle.forEach((t) => { if (t.wantsBuyTargets) bindShopFreeOptions(t.id); });
   renderNextClaims();
+}
+
+function mailClaimCfg(email = activeAccount) {
+  const cfg = ACCOUNTS[email]?.params?.auto_claim_mail || {};
+  const hours = parseInt(cfg.expiryHours, 10);
+  return {
+    reserveStamina: cfg.reserveStamina === true,
+    expiryHours: Number.isFinite(hours) ? clampCount(Math.max(1, hours)) : 8,
+  };
+}
+
+function renderMailOptions() {
+  const cfg = mailClaimCfg();
+  return `<div class="settings-row">
+    <label class="settings-row-copy" for="mail-reserve-stamina"><b>体力只在快过期时领取</b></label>
+    <label class="target-score-toggle">
+      <input type="checkbox" role="switch" id="mail-reserve-stamina" aria-controls="mail-reserve-sub" ${cfg.reserveStamina ? "checked" : ""}>
+      <span class="target-score-switch" aria-hidden="true"></span>
+    </label>
+  </div>
+  <div id="mail-reserve-sub" class="mail-reserve-sub${cfg.reserveStamina ? "" : " hidden"}">
+    <div class="settings-row">
+      <label class="settings-row-copy" for="mail-expiry-hours"><b>距离过期时间</b></label>
+      <div class="count-box">
+        <button type="button" class="count-btn" data-d="-1" aria-label="减少小时数"><svg aria-hidden="true"><use href="#ui-minus"></use></svg></button>
+        <input type="number" inputmode="numeric" min="1" max="999" step="1" class="count-in" id="mail-expiry-hours" value="${cfg.expiryHours}">
+        <span class="count-unit">小时</span>
+        <button type="button" class="count-btn" data-d="1" aria-label="增加小时数"><svg aria-hidden="true"><use href="#ui-plus"></use></svg></button>
+      </div>
+    </div>
+    <div class="tdesc mail-reserve-status hidden" role="status"></div>
+  </div>`;
+}
+
+function renderMailReserveStatus(root, claim, enabled) {
+  const status = root.querySelector(".mail-reserve-status");
+  if (!status) return;
+  const visible = enabled && root.querySelector("#mail-reserve-stamina")?.checked
+    && Number.isInteger(claim?.reservedCount);
+  status.classList.toggle("hidden", !visible);
+  const text = visible ? `已预留 ${claim.reservedCount} 封体力邮件` : "";
+  if (status.textContent !== text) status.textContent = text;
+}
+
+function bindMailOptions(id) {
+  const root = $(`auto-${id}`);
+  if (!root) return;
+  const email = activeAccount;
+  const reserve = root.querySelector("#mail-reserve-stamina");
+  const sub = root.querySelector("#mail-reserve-sub");
+  const hours = root.querySelector("#mail-expiry-hours");
+  const buttons = [...sub.querySelectorAll(".count-btn")];
+  const controls = [reserve, hours, ...buttons];
+  const save = async () => {
+    const account = ACCOUNTS[email];
+    if (!account) return;
+    const previous = mailClaimCfg(email);
+    const next = { reserveStamina: reserve.checked, expiryHours: clampCount(hours.value || previous.expiryHours) };
+    hours.value = next.expiryHours;
+    sub.classList.toggle("hidden", !next.reserveStamina);
+    renderMailReserveStatus(root, account.nextClaims?.[id], account.toggles[id]);
+    if (next.reserveStamina === previous.reserveStamina && next.expiryHours === previous.expiryHours) return;
+    account.params = { ...account.params, [id]: next };
+    controls.forEach(control => { control.disabled = true; });
+    try {
+      await api("/api/toggles", { account: email, toggles: null, params: { [id]: next } });
+      await refreshAccountStatus(email);
+    } catch (error) {
+      account.params = { ...account.params, [id]: previous };
+      reserve.checked = previous.reserveStamina;
+      hours.value = previous.expiryHours;
+      sub.classList.toggle("hidden", !previous.reserveStamina);
+      logTo(email, `保存邮件选项失败：${error.message}`, "err");
+    } finally {
+      controls.forEach(control => { control.disabled = false; });
+      renderMailReserveStatus(root, account.nextClaims?.[id], account.toggles[id]);
+    }
+  };
+  reserve.addEventListener("change", save);
+  hours.addEventListener("change", save);
+  buttons.forEach(button => button.addEventListener("click", () => {
+    hours.value = clampCount(Number(hours.value || mailClaimCfg(email).expiryHours) + Number(button.dataset.d));
+    void save();
+  }));
 }
 
 function redeemCodeState(email = activeAccount) {
@@ -2115,6 +2310,12 @@ async function runToggleTasks(ids, prefix = "自动·", quiet = false) {
 function onToggleChange(id, on) {
   const a = activeAcc(); if (!a) return;
   a.toggles = { ...a.toggles, [id]: on };
+  if (id === "auto_claim_mail" || id === "friend_support") {
+    const email = activeAccount;
+    if (!on) renderNextClaims(id);
+    void syncToggles().then(() => refreshAccountStatus(email));
+    return;
+  }
   syncToggles();
   if (on) {
     runToggleTasks([id], "开关·", true).then(() => refreshStatus(true));
@@ -2131,10 +2332,12 @@ const clampCount = (v) => Math.min(999, Math.max(1, parseInt(v) || 1));
 
 // 手动任务面板：普通任务=自带启动按钮的行；自定义 UI 任务(shop/sweep)=各自控件
 function renderManualCard(t) {
+  if (t.ui === "mail") return renderMailboxWidget(t);
   if (t.ui === "shop") return renderShopWidget(t);
   if (t.ui === "starshop") return renderStarSourceShopWidget(t);
   if (t.ui === "customizedequip") return renderCustomizedEquipWidget(t);
   if (t.ui === "sweep") return renderSweepWidget(t);
+  if (t.ui === "main_story") return renderMainStoryWidget(t);
   if (t.ui === "activity") return renderActivityWidget(t);
   if (t.ui === "abyss") return renderAbyssWidget(t);
   if (t.ui === "storebuy") return renderStoreWidget(t);
@@ -2145,6 +2348,436 @@ function renderManualCard(t) {
     <div class="tstate" id="ts-${t.id}"></div>
     <button type="button" class="mini task-run" data-id="${t.id}">启动</button>
   </div>`;
+}
+
+function renderMailboxWidget(t) {
+  return `<div class="shop-widget story-options-layout mailbox-widget" id="mailbox-claim_mail" data-id="${t.id}">
+    <div class="shop-head">
+      <div class="ticon">${taskIconHTML(t.id)}</div>
+      <div class="tinfo"><div class="tname">${t.name}</div><div class="tdesc">${t.desc}</div></div>
+      <button type="button" class="mini shop-toggle" aria-controls="mailbox-options">选项 ▸</button>
+    </div>
+    <div class="shop-body hidden" id="mailbox-options">
+      <div class="mailbox-feedback" role="status"></div>
+      <button type="button" class="mini mailbox-retry hidden">同步失败 · 重试</button>
+      <div class="mailbox-list"></div>
+      <div class="story-panel-actions"><button type="button" class="btn primary mailbox-claim" disabled>一键领取</button></div>
+    </div>
+  </div>`;
+}
+
+function bindMailboxWidget(root) {
+  const email = activeAccount;
+  const account = ACCOUNTS[email];
+  const body = root.querySelector(".shop-body");
+  const list = root.querySelector(".mailbox-list");
+  const feedback = root.querySelector(".mailbox-feedback");
+  const retry = root.querySelector(".mailbox-retry");
+  const claim = root.querySelector(".mailbox-claim");
+  const options = root.querySelector(".shop-toggle");
+  const cache = accountOptionCache("mailbox", email) || {
+    data: null, pending: null, claiming: false, error: "", lastReadRevision: null,
+  };
+  setAccountOptionCache("mailbox", cache, email);
+  const isCurrent = () => activeAccount === email && ACCOUNTS[email] === account && root.isConnected;
+  let renderedData = null;
+  let renderedCount = -1;
+  const render = () => {
+    if (!isCurrent()) return;
+    const rows = (cache.data?.mails || []).filter(mail => mail.expiryMs == null || mail.expiryMs > Date.now());
+    if (renderedData !== cache.data || renderedCount !== rows.length) {
+      renderedData = cache.data;
+      renderedCount = rows.length;
+      list.innerHTML = rows.map(mail => {
+        const rewards = (mail.items || []).map(item => `<span class="mailbox-reward" title="${filterEscape(item.name)}">
+          <img src="${filterEscape(itemIcon(item.id))}" alt="" loading="lazy"><span>${filterEscape(item.name)} ×${fmtNum(item.count)}</span>
+        </span>`).join("");
+        const expiry = mail.expiryMs == null ? "有效期未知" : `有效期至 ${fmtClock(mail.expiryMs)}`;
+        const message = filterEscape(mail.message);
+        return `<div class="mailbox-row">
+          <div class="mailbox-row-head"><strong title="${message}">${message}</strong><small class="mailbox-expiry tdesc">${expiry}</small></div>
+          <div class="mailbox-row-bottom"><div class="mailbox-rewards">${rewards}</div><span class="mailbox-state">待领取</span></div>
+        </div>`;
+      }).join("");
+    }
+    feedback.textContent = cache.pending ? (cache.data ? "正在同步邮箱…" : "加载中…")
+      : cache.data ? (rows.length ? "" : "暂无待领取邮件") : "";
+    retry.classList.toggle("hidden", !cache.error || !!cache.pending);
+    retry.title = cache.error;
+    const unavailable = account.connection?.connected === false;
+    claim.disabled = unavailable || !!cache.pending || cache.claiming || !rows.length;
+    claim.textContent = cache.claiming ? "领取中…" : "一键领取";
+  };
+  const load = (refresh = false) => {
+    if (cache.pending) return cache.pending;
+    cache.error = "";
+    cache.pending = (async () => {
+      try {
+        const query = `/api/mail/options?account=${encodeURIComponent(email)}`;
+        if (refresh && !cache.data) {
+          cache.data = await api(query);
+          render();
+        }
+        const data = await api(query + (refresh ? "&refresh=1" : ""));
+        cache.data = data;
+        cache.error = data.refreshError || "";
+      } catch (error) {
+        cache.error = error.message || "邮箱加载失败";
+      } finally {
+        cache.pending = null;
+        root._renderMailbox?.();
+        if (activeAccount === email && ACCOUNTS[email] === account) {
+          const current = $("mailbox-claim_mail");
+          if (current !== root) current?._renderMailbox?.();
+        }
+      }
+    })();
+    render();
+    return cache.pending;
+  };
+  root._renderMailbox = render;
+  root._updateMailbox = revision => {
+    if (!isCurrent() || body.classList.contains("hidden")) return;
+    if (!cache.pending && !cache.claiming && cache.data?.revision !== revision
+        && cache.lastReadRevision !== revision) {
+      cache.lastReadRevision = revision;
+      void load(false);
+    } else render();
+  };
+  bindAccountPanel(options, body, accountPanelKey(root, "manual"), {
+    onOpen: () => load(true),
+    onRestore: render,
+  });
+  retry.addEventListener("click", () => void load(true));
+  claim.addEventListener("click", async () => {
+    if (cache.claiming || cache.pending) return;
+    cache.claiming = true;
+    render();
+    try {
+      const { results } = await api("/api/tasks/run", { account: email, taskIds: ["claim_mail"], params: {} });
+      const result = results?.[0] || { ok: false, detail: "无返回", name: "一键领邮件" };
+      logResult(result, "", email);
+      await load(false);
+      void refreshAccountStatus(email);
+    } catch (error) {
+      logTo(email, `领取邮件失败：${error.message}`, "err");
+      await load(false);
+    } finally {
+      cache.claiming = false;
+      render();
+      if (activeAccount === email && ACCOUNTS[email] === account) $("mailbox-claim_mail")?._renderMailbox?.();
+    }
+  });
+  render();
+}
+
+function renderMainStoryWidget(t) {
+  return `<div class="shop-widget sweep-host story-options-layout main-story-widget" id="main_story">
+    <div class="shop-head">
+      <div class="ticon">${taskIconHTML(t.id)}</div>
+      <div class="tinfo"><div class="tname">${t.name}</div><div class="tdesc">${t.desc}</div></div>
+      <button type="button" class="mini shop-toggle" aria-controls="main-story-options">选项 ▸</button>
+    </div>
+    <div class="shop-body hidden" id="main-story-options">
+      <div class="settings-row">
+        <div class="settings-row-copy"><b>当前关卡</b></div>
+        <div class="settings-row-content main-story-stage-content" aria-live="polite">
+          <div class="main-story-stage">—</div>
+          <div class="main-story-stage-feedback dd-loading hidden">检测中…</div>
+          <button type="button" class="main-story-stage-feedback act-options-retry hidden">加载失败 · 重试</button>
+        </div>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-copy" id="main-story-team-label"><b>队伍</b></div>
+        <div class="settings-row-content main-story-team" role="group" aria-labelledby="main-story-team-label">
+          <div class="dd-loading">等待加载</div>
+        </div>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-copy" id="main-story-support-label"><b>助战好友</b></div>
+        <div class="settings-row-content" role="group" aria-labelledby="main-story-support-label">
+          ${supportSelectionHTML("main-story")}
+        </div>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-copy" id="main-story-side-label"><b>清理支线关卡</b></div>
+        <label class="target-score-toggle main-story-side-toggle">
+          <input type="checkbox" role="switch" class="main-story-side" aria-labelledby="main-story-side-label">
+          <span class="target-score-switch" aria-hidden="true"></span>
+        </label>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-copy" id="main-story-replay-label"><b>清理未三星关卡</b></div>
+        <label class="target-score-toggle">
+          <input type="checkbox" role="switch" class="main-story-replay" aria-labelledby="main-story-replay-label">
+          <span class="target-score-switch" aria-hidden="true"></span>
+        </label>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-copy" id="main-story-sale-label"><b>装备自动分解</b></div>
+        <label class="target-score-toggle">
+          <input type="checkbox" role="switch" class="auto-equipment-sale" aria-labelledby="main-story-sale-label">
+          <span class="target-score-switch" aria-hidden="true"></span>
+        </label>
+      </div>
+      <div class="story-panel-actions">
+        <div class="abyss-actions main-story-buttons">
+          <button type="button" class="btn abyss-rewards main-story-rewards" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-gift"></use></svg><span>奖励领取</span></button>
+          <button type="button" class="btn primary main-story-start" disabled>▶ 开始推关</button>
+        </div>
+      </div>
+      <div class="main-story-battle abyss-battle-progress hidden" aria-label="主线战斗进度"></div>
+    </div>
+  </div>`;
+}
+
+function bindMainStoryWidget(root) {
+  const email = activeAccount;
+  const key = `ark_main_story_support::${email}`;
+  const teamKey = `ark_main_story_team::${email}`;
+  const sideKey = `ark_main_story_side::${email}`;
+  const replayKey = `ark_main_story_replay_incomplete::${email}`;
+  const saleKey = `ark_main_story_auto_sale::${email}`;
+  const stage = root.querySelector(".main-story-stage");
+  const detecting = root.querySelector(".main-story-stage-feedback.dd-loading");
+  const retry = root.querySelector(".main-story-stage-feedback.act-options-retry");
+  const team = root.querySelector(".main-story-team");
+  const support = root.querySelector(".support-open");
+  const sideToggle = root.querySelector(".main-story-side");
+  const replayToggle = root.querySelector(".main-story-replay");
+  const saleToggle = root.querySelector(".auto-equipment-sale");
+  const button = root.querySelector(".main-story-start");
+  const rewards = root.querySelector(".main-story-rewards");
+  const battleHost = root.querySelector(".main-story-battle");
+  const toggle = root.querySelector(".shop-toggle");
+  const body = root.querySelector(".shop-body");
+  const route = "/api/main-story";
+  const isCurrent = () => activeAccount === email && root.isConnected;
+  let includeSide = frontendStorageGet(sideKey) !== "0";
+  let replayIncomplete = frontendStorageGet(replayKey) !== "0";
+  const optionParams = () => new URLSearchParams({
+    account: email, includeSide: includeSide ? "1" : "0", replayIncomplete: replayIncomplete ? "1" : "0",
+  }).toString();
+  const cached = accountOptionCache("mainStoryOptions", email);
+  let options = cached?.data;
+  let optionsStale = cached?.query !== optionParams();
+  const live = accountOptionCache("mainStoryLive", email);
+  let teamId = frontendStorageGet(teamKey) || "";
+  let pendingLoad;
+  let runPending = false;
+  let running = live?.running ?? !!options?.running;
+  let liveStage = live?.stage;
+  let stopping = false;
+  let loadError = false;
+  let selection = {};
+  sideToggle.checked = includeSide;
+  replayToggle.checked = replayIncomplete;
+  saleToggle.checked = frontendStorageGet(saleKey) === "1";
+  saleToggle.addEventListener("change", () => frontendStorageSet(saleKey, saleToggle.checked ? "1" : "0"));
+  try { selection = JSON.parse(frontendStorageGet(key)) || {}; } catch { /* 旧配置损坏时使用默认项 */ }
+  const supportPicker = bindSupportPicker(root, () => selection, value => {
+    selection = value;
+    frontendStorageSet(key, JSON.stringify(value));
+  });
+  const report = (message, tone) => {
+    if (activeAccount === email && message) showMessageToast(message, tone);
+  };
+  const canStart = () => !pendingLoad && !optionsStale && !loadError
+    && !!(options?.stage && teamId && !options.pending);
+  const renderState = () => {
+    const rewarding = !!accountOptionCache("mainStoryRewarding", email);
+    const busy = runPending || running || rewarding;
+    const starting = runPending && !running;
+    const selected = (running && liveStage) || options?.stage;
+    if (!running && options?.pending) stage.textContent = "战斗结算待同步";
+    else if (selected) stage.textContent = `${selected.name}${selected.replay ? " · 补三星" : ""}`;
+    else stage.textContent = options?.detail || (pendingLoad || loadError ? "" : "—");
+    detecting.classList.toggle("hidden", running || !pendingLoad);
+    retry.classList.toggle("hidden", running || !!pendingLoad || !loadError);
+    retry.textContent = options ? "更新失败 · 重试" : "加载失败 · 重试";
+    retry.disabled = busy;
+    button.classList.toggle("task-stop-button", running);
+    button.disabled = rewarding || (running ? stopping : starting || !canStart());
+    button.textContent = starting ? "启动中…" : running ? (stopping ? "停止中…" : "停止") : "▶ 开始推关";
+    rewards.disabled = busy || !email;
+    rewards.querySelector("span").textContent = rewarding ? "领取中…" : "奖励领取";
+    const dropdown = team.querySelector(".dd-btn");
+    if (dropdown) dropdown.disabled = busy || !teamId;
+    support.disabled = busy;
+    sideToggle.disabled = busy || !!pendingLoad;
+    replayToggle.disabled = busy || !!pendingLoad;
+    saleToggle.disabled = busy;
+  };
+  root._renderMainStoryState = renderState;
+  const install = (data, nextRunning = !!data.running) => {
+    if (!isCurrent()) return;
+    const oldTeams = options?.teams;
+    options = data;
+    running = nextRunning;
+    supportPicker.installFavorites(data.supportFavorites || []);
+    if (!running) {
+      stopping = false;
+      renderStoryBattle(battleHost, null);
+    }
+    if (!team.querySelector(".dropdown") || JSON.stringify(oldTeams) !== JSON.stringify(data.teams)) {
+      const teams = (data.teams || []).map(entry => ({ val: entry.id, label: filterEscape(entry.name) }));
+      teamId = teams.some(entry => entry.val === teamId) ? teamId : (teams[0]?.val || "");
+      team.innerHTML = dropdownHTML("main-story-picker", teams, teamId, "没有可用队伍");
+      bindDropdown(team.querySelector(".dropdown"), value => {
+        teamId = value;
+        frontendStorageSet(teamKey, value);
+        renderState();
+      });
+    }
+    renderState();
+  };
+  const load = () => {
+    if (!isCurrent() || pendingLoad) return pendingLoad;
+    optionsStale = false;
+    const query = optionParams();
+    const requestedLive = accountOptionCache("mainStoryLive", email);
+    pendingLoad = api(`${route}/options?${query}`)
+      .then(data => {
+        if (!isCurrent() || optionsStale) return;
+        setAccountOptionCache("mainStoryOptions", { query, data }, email);
+        loadError = false;
+        const liveChanged = requestedLive !== accountOptionCache("mainStoryLive", email);
+        install(data, liveChanged ? running : !!data.running);
+      })
+      .catch(error => {
+        if (!isCurrent() || optionsStale) return;
+        loadError = true;
+        logTo(email, `[主线关卡] 检测关卡失败：${error.message}`, "err");
+      })
+      .finally(() => {
+        pendingLoad = null;
+        if (!isCurrent()) return;
+        if (optionsStale && !body.classList.contains("hidden")) void load();
+        else renderState();
+      });
+    renderState();
+    return pendingLoad;
+  };
+  const refreshOptions = () => {
+    if (!isCurrent()) return;
+    optionsStale = true;
+    if (!body.classList.contains("hidden")) return load();
+  };
+  root._refreshMainStoryOptions = refreshOptions;
+  retry.addEventListener("click", load);
+  root._syncMainStoryProgress = ({ running: next, battle, stage: nextStage }) => {
+    if (!isCurrent()) return;
+    renderStoryBattle(battleHost, next ? battle : null, battle?.stageName);
+    if (next === running && nextStage?.id === liveStage?.id && nextStage?.replay === liveStage?.replay) return;
+    const wasRunning = running;
+    running = next;
+    liveStage = nextStage;
+    if (wasRunning && !next && !runPending) {
+      stopping = false;
+      void refreshOptions();
+    }
+    renderState();
+  };
+  if (options) install(options, running);
+  else renderState();
+  if (live) root._syncMainStoryProgress(live);
+  const changeStageOptions = () => {
+    if (runPending || running) {
+      sideToggle.checked = includeSide;
+      replayToggle.checked = replayIncomplete;
+      return;
+    }
+    includeSide = sideToggle.checked;
+    replayIncomplete = replayToggle.checked;
+    frontendStorageSet(sideKey, includeSide ? "1" : "0");
+    frontendStorageSet(replayKey, replayIncomplete ? "1" : "0");
+    void refreshOptions();
+  };
+  sideToggle.addEventListener("change", changeStageOptions);
+  replayToggle.addEventListener("change", changeStageOptions);
+  rewards.addEventListener("click", async () => {
+    if (!isCurrent() || rewards.disabled) return;
+    setAccountOptionCache("mainStoryRewarding", true, email);
+    renderState();
+    try {
+      const result = await api(`${route}/rewards`, { account: email });
+      if (result.status) applyStatus(email, result.status, result.nextClaims);
+      report(result.detail, result.skipped ? "info" : result.ok ? "ok" : "err");
+      logResult({ ...result, name: "主线奖励" }, "", email);
+    } catch (error) {
+      const detail = `主线奖励领取失败：${error.message}`;
+      logTo(email, detail, "err");
+      report(detail, "err");
+    } finally {
+      setAccountOptionCache("mainStoryRewarding", null, email);
+      if (email === activeAccount) $(root.id)?._renderMainStoryState?.();
+    }
+  });
+  button.addEventListener("click", async () => {
+    if (!isCurrent() || accountOptionCache("mainStoryRewarding", email)) return;
+    if (running) {
+      if (stopping) return;
+      stopping = true;
+      renderState();
+      try {
+        const result = await api(`${route}/cancel`, { account: email });
+        if (!result.running) {
+          stopping = false;
+          await refreshOptions();
+        }
+      } catch (error) {
+        stopping = false;
+        logTo(email, error.message, "err");
+        report(error.message, "err");
+        if (isCurrent()) renderState();
+      }
+      return;
+    }
+    if (runPending || !canStart()) return;
+    runPending = true;
+    applyMainStoryProgress(email, false, null);
+    renderState();
+    try {
+      const result = await api(`${route}/run`, {
+        account: email, teamId, supportCuid: selection.cuid || null, includeSide, replayIncomplete,
+        ...(saleToggle.checked && {saleRule: saleRule(email)}),
+      });
+      if (result.status) applyStatus(email, result.status, result.nextClaims);
+      const tone = result.ok ? "ok" : "warn";
+      if (result.detail) logTo(email, `[主线关卡] ${result.detail}`, tone);
+      report(result.detail, tone);
+    } catch (error) {
+      logTo(email, `[主线关卡] ${error.message}`, "err");
+      report(error.message, "err");
+    } finally {
+      applyMainStoryProgress(email, false, null);
+      runPending = false;
+      if (isCurrent()) {
+        void refreshOptions();
+      } else {
+        setAccountOptionCache("mainStoryOptions", null, email);
+        reloadMainStoryAfterStateSync(email);
+      }
+    }
+  });
+  bindAccountPanel(toggle, body, `manual:${root.id}`, {
+    onOpen: () => { void load(); supportPicker.preload(); },
+    onRestore: () => { supportPicker.resume(); return load(); },
+  });
+}
+
+function applyMainStoryProgress(email, running, battle, stage = null) {
+  const live = { running, battle: running ? battle : null, stage: running ? stage : null };
+  setAccountOptionCache("mainStoryLive", live, email);
+  if (email === activeAccount) $("main_story")?._syncMainStoryProgress?.(live);
+}
+
+function reloadMainStoryAfterStateSync(email) {
+  if (email !== activeAccount) {
+    setAccountOptionCache("mainStoryOptions", null, email);
+    return;
+  }
+  void $("main_story")?._refreshMainStoryOptions?.();
 }
 
 function renderManualPanel(tasks) {
@@ -2162,6 +2795,10 @@ function renderManualPanel(tasks) {
   }).join("");
   // 所有标准主动任务卡片统一绑定展开状态；功能 bind 只负责专属交互和选项加载。
   bindStandardAccountPanels($("taskList"), "manual");
+  const mailbox = $("mailbox-claim_mail");
+  if (mailbox) bindMailboxWidget(mailbox);
+  const mainStory = $("main_story");
+  if (mainStory) bindMainStoryWidget(mainStory);
   document.querySelectorAll("#taskList .task-run").forEach((b) =>
     b.addEventListener("click", () => runSingleTask(b.dataset.id, b))
   );
@@ -3447,8 +4084,8 @@ function renderCustomizedEquipWidget(task) {
         </div>
         <button type="button" class="customized-reset" data-customized-reset="set" title="重置套装" aria-label="重置套装"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-rotate-ccw"></use></svg></button>
       </div>
-      <div class="customized-field"><span class="customized-label">部位</span><div class="customized-control customized-part-slot"></div><button type="button" class="customized-reset" data-customized-reset="part" title="重置部位" aria-label="重置部位"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-rotate-ccw"></use></svg></button></div>
-      <div class="customized-field"><span class="customized-label">主属性</span><div class="customized-control customized-main-slot"></div><button type="button" class="customized-reset" data-customized-reset="main" title="重置主属性" aria-label="重置主属性"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-rotate-ccw"></use></svg></button></div>
+      <div class="customized-field hidden"><span class="customized-label">部位</span><div class="customized-control customized-part-slot"></div><button type="button" class="customized-reset" data-customized-reset="part" title="重置部位" aria-label="重置部位"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-rotate-ccw"></use></svg></button></div>
+      <div class="customized-field hidden"><span class="customized-label">主属性</span><div class="customized-control customized-main-slot"></div><button type="button" class="customized-reset" data-customized-reset="main" title="重置主属性" aria-label="重置主属性"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-rotate-ccw"></use></svg></button></div>
       <div class="customized-field customized-scheme-field"><span class="customized-label">副属性方案</span><div class="customized-control">${dropdownHTML("customized-scheme", customizedEquipSchemeOptions(), cfg.schemeId, "暂无筛选方案")}</div></div>
       <div class="customized-rule-hint"></div>
       <div class="customized-start-row"><button type="button" class="btn primary customized-equip-start">▶ 开始刷新</button><div class="count-box"><input type="text" inputmode="numeric" class="count-in customized-equip-count" value="${cfg.count}"><span class="count-unit">次</span></div><button type="button" class="btn ghost customized-equip-reward">领取</button></div>
@@ -3468,7 +4105,7 @@ function syncCustomizedEquipControls(root) {
   const running = !!customizedEquipRunning[activeAccount];
   const stopping = !!customizedEquipStopRequested[activeAccount];
   const actionSelector = ".customized-set-button, .customized-set-popover button, .customized-reset, "
-    + ".customized-part-slot button, .customized-main-slot button, .customized-scheme button, "
+    + ".customized-scheme button, "
     + ".customized-equip-count, .customized-choice-btn, .customized-equip-reward";
   root.querySelectorAll(actionSelector).forEach((control) => {
     control.disabled = busy || rewarded;
@@ -3486,13 +4123,15 @@ function syncCustomizedEquipControls(root) {
     reward.disabled = busy || rewarded || stage !== "RefreshSubProp" || !state.currentCard;
     reward.setAttribute("aria-label", rewarded ? "装备已领取" : "领取当前装备");
   }
+  for (const [selector, enabledStage] of [[".customized-part .dd-btn", "ChoosePart"], [".customized-main .dd-btn", "ChooseProp"]]) {
+    const button = root.querySelector(selector);
+    if (button) button.disabled = busy || rewarded || stage !== enabledStage;
+  }
   if (busy || rewarded) return;
   root.querySelector(".customized-set-button").disabled = stage !== "ChooseSet";
   root.querySelectorAll(".customized-set-popover button").forEach((control) => {
     control.disabled = stage !== "ChooseSet";
   });
-  root.querySelector(".customized-part .dd-btn").disabled = stage !== "ChoosePart";
-  root.querySelector(".customized-main .dd-btn").disabled = stage !== "ChooseProp";
   if (start) start.disabled = stage !== "RefreshSubProp" || !customizedEquipRuleStatus(state).valid;
   root.querySelectorAll(".customized-choice-btn").forEach((control) => {
     control.disabled = stage !== "ChooseSubProp";
@@ -3507,27 +4146,48 @@ function setCustomizedEquipBusy(root, busy) {
   syncCustomizedEquipControls(root);
 }
 
+function renderCustomizedChoice(slot, cls, options, value, placeholder, editable, onPick) {
+  const visible = editable || Boolean(value);
+  slot.parentElement.classList.toggle("hidden", !visible);
+  if (!visible) {
+    if (slot.firstElementChild) slot.replaceChildren();
+    return;
+  }
+  const selected = options.find((option) => option.val === value);
+  if (!editable) {
+    slot.innerHTML = `<div class="dropdown ${cls}" data-val="${filterEscape(value)}">
+      <button type="button" class="dd-btn" disabled><span class="dd-cur">${selected?.label ?? placeholder}</span><span class="dd-caret">▾</span></button>
+    </div>`;
+    return;
+  }
+  slot.innerHTML = dropdownHTML(cls, [{ val: "", label: placeholder }, ...options], value, placeholder);
+  bindDropdown(slot.firstElementChild, (choice) => { if (choice) onPick(choice); });
+}
+
 function updateCustomizedEquipWidget(id, state, message = "") {
   const root = $(`customizedequip-${id}`);
   if (!root) return;
+  const previous = root._customizedState;
   root._customizedState = state || {};
   const setAnchor = root.querySelector(".customized-set-anchor");
   const oldPopover = root.querySelector(".customized-set-popover");
   setAnchor.querySelector(".customized-set-button").outerHTML = customizedEquipSetButtonHTML(state);
   if (oldPopover) oldPopover.classList.add("hidden");
-  const partOptions = [{ val: "", label: "选择部位" }, ...CUSTOMIZED_EQUIP_PARTS.map(({ val, label }) => ({ val, label }))];
   const partSlot = root.querySelector(".customized-part-slot");
-  partSlot.innerHTML = dropdownHTML("customized-part", partOptions, state?.part || "", "选择部位");
+  const part = state?.part || "";
+  const choosePart = state?.stage === "ChoosePart";
+  if (partSlot.firstElementChild?.dataset.val !== part || choosePart !== (previous?.stage === "ChoosePart")) {
+    renderCustomizedChoice(partSlot, "customized-part", CUSTOMIZED_EQUIP_PARTS, part, "选择部位", choosePart,
+      (value) => customizedEquipAction(id, "choosePart", { part: value }));
+  }
   const mainSlot = root.querySelector(".customized-main-slot");
-  const mainOptions = [{ val: "", label: "选择主属性" }, ...customizedEquipMainOptions(state?.slot)];
-  mainSlot.innerHTML = dropdownHTML("customized-main", mainOptions, state?.main || "", "选择主属性");
+  const main = state?.main || "";
+  const chooseMain = state?.stage === "ChooseProp";
+  if (mainSlot.firstElementChild?.dataset.val !== main || previous?.slot !== state?.slot || chooseMain !== (previous?.stage === "ChooseProp")) {
+    renderCustomizedChoice(mainSlot, "customized-main", customizedEquipMainOptions(state?.slot), main, "选择主属性", chooseMain,
+      (value) => customizedEquipAction(id, "chooseMain", { part: root._customizedState.part, main: value }));
+  }
   root.querySelector(".customized-equip-card-area").innerHTML = customizedEquipCardHTML(state);
-  bindDropdown(partSlot.querySelector(".customized-part"), (part) => {
-    if (part) customizedEquipAction(id, "choosePart", { part });
-  });
-  bindDropdown(mainSlot.querySelector(".customized-main"), (main) => {
-    if (main) customizedEquipAction(id, "chooseMain", { part: state?.part, main });
-  });
   bindCustomizedSetButton(id);
   root.querySelectorAll(".customized-choice-btn").forEach((button) => {
     button.addEventListener("click", () => customizedEquipAction(id, "chooseSub", {
@@ -3832,42 +4492,50 @@ window.visualViewport?.addEventListener("scroll", repositionDropdowns);
 
 function renderSweepWidget(t) {
   const cfg = getSweepCfg(t.id);
-  const sceneFields = `<div class="shop-row col">
-      <div class="act-option-head"><span class="shop-lbl">选择属性</span><button type="button" class="act-options-refresh sweep-options-refresh" title="重新加载${t.name}选项" aria-label="重新加载${t.name}选项"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-rotate-cw"></use></svg></button></div>
-      <div class="dd-slot sweep-element-slot"><div class="dd-loading">加载中…</div></div>
-    </div>
-    <div class="shop-row col">
-      <span class="shop-lbl">选择关卡</span>
-      <div class="dd-slot sweep-scene-slot"><div class="dd-loading">加载中…</div></div>
-    </div>`;
-  return `<div class="shop-widget sweep-host" id="sweep-${t.id}" data-kind="${t.sweepKind || "hunt"}">
+  const key = `sweep-${t.id}`;
+  return `<div class="shop-widget sweep-host story-options-layout" id="${key}" data-sweep-task="${t.id}" data-kind="${t.sweepKind || "hunt"}">
     <div class="shop-head">
       <div class="ticon">${taskIconHTML(t.id, "⚔️")}</div>
       <div class="tinfo"><div class="tname">${t.name}</div><div class="tdesc">${t.desc}</div></div>
-      <button type="button" class="mini sweep-toggle">选项 ▸</button>
+      <button type="button" class="mini sweep-toggle" aria-controls="${key}-options">选项 ▸</button>
     </div>
-    <div class="shop-body hidden">
-      ${sceneFields}
-      <div class="shop-row col">
-        <span class="shop-lbl">队伍</span>
-        <div class="dd-slot sweep-team-slot"><div class="dd-loading">加载中…</div></div>
+    <div class="shop-body hidden" id="${key}-options">
+      <div class="settings-row">
+        <div class="settings-row-copy"><b id="${key}-element-label">属性</b></div>
+        <div class="settings-row-content dd-slot sweep-element-slot" role="group" aria-labelledby="${key}-element-label"><div class="dd-loading">加载中…</div></div>
       </div>
-      <div class="shop-row">
-        <span class="shop-lbl">扫荡次数</span>
+      <div class="settings-row">
+        <div class="settings-row-copy"><b id="${key}-scene-label">关卡</b><div class="sweep-option-update" role="status"></div></div>
+        <div class="settings-row-content dd-slot sweep-scene-slot" role="group" aria-labelledby="${key}-scene-label" aria-live="polite"><div class="dd-loading">加载中…</div></div>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-copy"><b id="${key}-team-label">队伍</b></div>
+        <div class="settings-row-content dd-slot sweep-team-slot" role="group" aria-labelledby="${key}-team-label"><div class="dd-loading">加载中…</div></div>
+      </div>
+      <div class="settings-row">
+        <label class="settings-row-copy" for="${key}-count"><b>扫荡次数</b></label>
         <div class="count-box">
           <button type="button" class="count-btn" data-d="-1" aria-label="减少扫荡次数"><svg aria-hidden="true"><use href="#ui-minus"></use></svg></button>
-          <input type="text" inputmode="numeric" class="count-in sweep-count" value="${cfg.count}">
+          <input type="number" inputmode="numeric" min="1" max="999" step="1" class="count-in sweep-count" id="${key}-count" value="${cfg.count}">
           <span class="count-unit">次</span>
           <button type="button" class="count-btn" data-d="1" aria-label="增加扫荡次数"><svg aria-hidden="true"><use href="#ui-plus"></use></svg></button>
         </div>
       </div>
-      <label class="quick-ticket-toggle target-score-toggle sweep-quick-row">
-        <input type="checkbox" role="switch" class="sweep-quick" ${cfg.quick ? "checked" : ""}>
-        <span class="target-score-switch" aria-hidden="true"></span>
-        <span>使用快速战斗券</span>
-      </label>
-      ${saleSwitchHTML(cfg.autoSale)}
-      <button type="button" class="btn primary sweep-start">▶ 开始扫荡</button>
+      <div class="settings-row">
+        <label class="settings-row-copy" for="${key}-quick"><b>使用快速战斗券</b></label>
+        <label class="target-score-toggle">
+          <input type="checkbox" role="switch" class="sweep-quick" id="${key}-quick" ${cfg.quick ? "checked" : ""}>
+          <span class="target-score-switch" aria-hidden="true"></span>
+        </label>
+      </div>
+      <div class="settings-row">
+        <label class="settings-row-copy" for="${key}-sale"><b>装备自动分解</b></label>
+        <label class="target-score-toggle">
+          <input type="checkbox" role="switch" class="auto-equipment-sale" id="${key}-sale" ${cfg.autoSale ? "checked" : ""}>
+          <span class="target-score-switch" aria-hidden="true"></span>
+        </label>
+      </div>
+      <div class="story-panel-actions"><button type="button" class="btn primary sweep-start" disabled>▶ 开始扫荡</button></div>
       <div class="sweep-summary" id="sweepSummary-${t.id}"></div>
     </div>
   </div>`;
@@ -3876,14 +4544,11 @@ function renderSweepWidget(t) {
 async function bindSweepWidget(id) {
   const root = $(`sweep-${id}`);
   if (!root) return;
+  root._sweepAccount = activeAccount;
   const body = root.querySelector(".shop-body");
   const toggle = root.querySelector(".sweep-toggle");
-  bindAccountPanel(toggle, body, `manual:${id}`, { onOpen: async () => {
-    if (!root.dataset.loaded) await loadSweepOptions(id);
-  }, onRestore: async () => {
-    if (accountOptionCache(`sweep:${id}`) && !root.dataset.loaded) await loadSweepOptions(id);
-  }});
-  root.querySelector(".sweep-options-refresh").addEventListener("click", () => loadSweepOptions(id, true));
+  const load = () => loadSweepOptions(root);
+  bindAccountPanel(toggle, body, `manual:${id}`, { onOpen: load, onRestore: load });
 
   const cntIn = root.querySelector(".sweep-count");
   cntIn.addEventListener("input", () => { cntIn.value = cntIn.value.replace(/[^0-9]/g, "").slice(0, 3); });
@@ -3904,86 +4569,97 @@ async function bindSweepWidget(id) {
       if (sweepRunningTask[activeAccount] === id) requestSweepStop(id, activeAccount);
       return;
     }
-    else runSweep(id);
+    if (root.dataset.loaded) runSweep(id);
   });
-  if (sweepRunning[activeAccount] && sweepRunningTask[activeAccount] === id) {
-    const button = root.querySelector(".sweep-start");
-    const stopping = !!sweepStopRequested[activeAccount];
-    button.disabled = stopping;
-    button.classList.add("task-stop-button");
-    button.textContent = stopping ? "停止中…" : "停止";
-  }
+  updateSweepButton(root);
 }
 
-async function loadSweepOptions(id, refresh = false) {
-  const root = $(`sweep-${id}`);
-  if (!root || root.dataset.loading === "1") return;
-  const kind = root.dataset.kind || "hunt";
-  const email = activeAccount;
-  const cacheKey = `sweep:${id}`;
-  const cached = !refresh && accountOptionCache(cacheKey, email);
+function renderSweepOptions(root, { elements = [], scenes = [], teams = [] }) {
+  const id = root.dataset.sweepTask;
   const elementSlot = root.querySelector(".sweep-element-slot");
   const sceneSlot = root.querySelector(".sweep-scene-slot");
   const teamSlot = root.querySelector(".sweep-team-slot");
-  const refreshButton = root.querySelector(".sweep-options-refresh");
+  const cfg = getSweepCfg(id);
+  const teamOpts = teams.length
+    ? teams.map((t) => ({ val: t.id, label: t.name }))
+    : [{ val: "", label: "（无已保存的队伍）" }];
+  const teamVal = teams.some((t) => t.id === cfg.teamId) ? cfg.teamId : teamOpts[0].val;
+  const elementOpts = elements.map((e) => ({ val: e.id, label: e.name, element: e.id }));
+  const savedScene = scenes.find((scene) => scene.id === cfg.sceneId);
+  const elementVal = elements.some((e) => e.id === cfg.element)
+    ? cfg.element : savedScene?.element || elementOpts[0]?.val || "";
+
+  const renderSceneSelect = (element, preferredScene = "") => {
+    const sceneOpts = elements.length
+      ? scenes.filter((s) => s.element === element).map((s) => ({ val: s.id, label: s.name }))
+      : scenes.map((s) => ({ val: s.id, label: s.name, element: s.element }));
+    const sceneVal = sceneOpts.some((s) => s.val === preferredScene) ? preferredScene : sceneOpts[0]?.val || "";
+    sceneSlot.innerHTML = dropdownHTML("sweep-scene", sceneOpts, sceneVal, "暂无已解锁关卡");
+    bindDropdown(sceneSlot.querySelector(".dropdown"), (value) => setSweepCfg(id, { sceneId: value }));
+    setSweepCfg(id, { ...(elements.length && { element }), sceneId: sceneVal });
+  };
+
+  elementSlot.innerHTML = dropdownHTML("sweep-element", elementOpts, elementVal, "暂无可选属性");
+  bindDropdown(elementSlot.querySelector(".dropdown"), (value) => renderSceneSelect(value));
+  renderSceneSelect(elementVal, cfg.sceneId);
+  teamSlot.innerHTML = dropdownHTML("sweep-team", teamOpts, teamVal);
+  bindDropdown(teamSlot.querySelector(".dropdown"), (value) => setSweepCfg(id, { teamId: value }));
+  setSweepCfg(id, { teamId: teamVal });
+  root.dataset.loaded = "1";
+  updateSweepButton(root);
+}
+
+function reloadSweepAfterStateSync(email) {
+  setAccountOptionCache("sweepOptionsVersion", {}, email);
+  if (email !== activeAccount) return;
+  document.querySelectorAll("[data-sweep-task]").forEach((root) => {
+    if (!root.querySelector(".shop-body").classList.contains("hidden")) void loadSweepOptions(root);
+  });
+}
+
+async function loadSweepOptions(root) {
+  const email = root._sweepAccount;
+  const isCurrent = () => root.isConnected && activeAccount === email;
+  if (!isCurrent() || root.dataset.loading) return;
+  const cacheKey = `sweep:${root.dataset.sweepTask}`;
+  const cacheVersion = () => accountOptionCache("sweepOptionsVersion", email);
+  const version = cacheVersion();
+  const cached = accountOptionCache(cacheKey, email);
+  if (cached && !root.dataset.loaded) renderSweepOptions(root, cached.options);
+  if (cached && cached.version === version) return;
+
+  const sceneSlot = root.querySelector(".sweep-scene-slot");
+  const update = root.querySelector(".sweep-option-update");
+  const hasOptions = !!root.dataset.loaded;
   root.dataset.loading = "1";
-  refreshButton.disabled = true;
-  refreshButton.classList.add("loading");
+  if (!hasOptions) {
+    for (const slot of root.querySelectorAll(".dd-slot")) showOptionLoadFeedback(slot, "加载中…");
+  } else if (update.childElementCount) {
+    showOptionLoadFeedback(update, "加载中…");
+  }
   try {
-    const options = cached || await api(`/api/sweep/options?kind=${encodeURIComponent(kind)}`);
-    if (activeAccount !== email || !root.isConnected) return;
-    if (!cached) setAccountOptionCache(cacheKey, options, email);
-    const { elements = [], scenes = [], teams = [] } = options;
-    const cfg = getSweepCfg(id);
-
-    const teamOpts = teams.length
-      ? teams.map((t) => ({ val: t.id, label: t.name }))
-      : [{ val: "", label: "（无已保存的队伍）" }];
-
-    const teamVal = cfg.teamId && teams.some((t) => t.id === cfg.teamId) ? cfg.teamId : teamOpts[0]?.val || "";
-    if (elementSlot && elements.length) {
-      const elementOpts = elements.map((e) => ({ val: e.id, label: e.name, element: e.id }));
-      const savedScene = scenes.find((scene) => scene.id === cfg.sceneId);
-      const elementVal = elements.some((e) => e.id === cfg.element)
-        ? cfg.element
-        : savedScene?.element || elementOpts[0]?.val || "";
-
-      const renderSceneSelect = (element, preferredScene = "") => {
-        const matching = scenes.filter((scene) => scene.element === element);
-        const sceneOpts = matching.map((scene) => ({ val: scene.id, label: scene.name }));
-        const sceneVal = matching.some((scene) => scene.id === preferredScene)
-          ? preferredScene
-          : sceneOpts[0]?.val || "";
-        sceneSlot.innerHTML = dropdownHTML("sweep-scene", sceneOpts, sceneVal, "暂无已解锁关卡");
-        bindDropdown(sceneSlot.querySelector(".dropdown"), (value) => setSweepCfg(id, { sceneId: value }));
-        setSweepCfg(id, { element, sceneId: sceneVal });
-      };
-
-      elementSlot.innerHTML = dropdownHTML("sweep-element", elementOpts, elementVal, "请选择属性");
-      bindDropdown(elementSlot.querySelector(".dropdown"), (value) => renderSceneSelect(value));
-      renderSceneSelect(elementVal, cfg.sceneId);
-    } else {
-      const sceneOpts = scenes.map((s) => ({ val: s.id, label: s.name, element: s.element }));
-      const sceneVal = cfg.sceneId && scenes.some((s) => s.id === cfg.sceneId) ? cfg.sceneId : sceneOpts[0]?.val || "";
-      sceneSlot.innerHTML = dropdownHTML("sweep-scene", sceneOpts, sceneVal);
-      bindDropdown(sceneSlot.querySelector(".dropdown"), (v) => setSweepCfg(id, { sceneId: v }));
-      setSweepCfg(id, { sceneId: sceneVal });
-    }
-    setSweepCfg(id, { teamId: teamVal });
-    teamSlot.innerHTML = dropdownHTML("sweep-team", teamOpts, teamVal);
-    bindDropdown(teamSlot.querySelector(".dropdown"), (v) => setSweepCfg(id, { teamId: v }));
-    root.dataset.loaded = "1";
+    const options = await api(`/api/sweep/options?kind=${encodeURIComponent(root.dataset.kind)}&account=${encodeURIComponent(email)}`);
+    if (!isCurrent() || version !== cacheVersion()) return;
+    renderSweepOptions(root, options);
+    setAccountOptionCache(cacheKey, { options, version }, email);
+    showOptionLoadFeedback(update, "");
   } catch (e) {
-    if (activeAccount !== email || !root.isConnected) return;
-    delete root.dataset.loaded;
-    if (elementSlot) elementSlot.innerHTML = `<div class="dd-loading err">加载失败</div>`;
-    sceneSlot.innerHTML = `<div class="dd-loading err">加载失败</div>`;
-    teamSlot.innerHTML = `<div class="dd-loading err">加载失败</div>`;
-    log(`加载扫荡选项失败：${e.message}`, "err");
+    if (!isCurrent() || version !== cacheVersion()) return;
+    const retry = () => loadSweepOptions(root);
+    if (hasOptions) {
+      showOptionLoadFeedback(update, "更新失败", retry, true);
+    } else {
+      showOptionLoadFeedback(sceneSlot, "加载失败", retry);
+      for (const slot of root.querySelectorAll(".sweep-element-slot, .sweep-team-slot")) {
+        showOptionLoadFeedback(slot, "等待重新加载");
+      }
+    }
+    logTo(email, `加载扫荡选项失败：${e.message}`, "err");
   } finally {
     delete root.dataset.loading;
-    refreshButton.disabled = false;
-    refreshButton.classList.remove("loading");
+    if (isCurrent() && version !== cacheVersion() && !root.querySelector(".shop-body").classList.contains("hidden")) {
+      void loadSweepOptions(root);
+    }
   }
 }
 
@@ -3991,6 +4667,17 @@ async function loadSweepOptions(id, refresh = false) {
 const sweepRunning = {};  // email -> bool
 const sweepRunningTask = {};  // email -> 当前运行的扫荡任务 id
 const sweepStopRequested = {};
+
+function updateSweepButton(root) {
+  const email = root._sweepAccount;
+  const running = sweepRunning[email] && sweepRunningTask[email] === root.dataset.sweepTask;
+  const stopping = running && sweepStopRequested[email];
+  const button = root.querySelector(".sweep-start");
+  button.disabled = running ? !!stopping : !root.dataset.loaded;
+  button.classList.toggle("task-stop-button", !!running);
+  button.textContent = stopping ? "停止中…" : running ? "停止" : "▶ 开始扫荡";
+}
+
 async function runSweep(id) {
   const email = activeAccount;
   if (sweepRunning[email]) return;
@@ -3998,14 +4685,11 @@ async function runSweep(id) {
   if (!cfg.sceneId || !cfg.teamId) return log("请先选择关卡和队伍", "err");
   const root = $(`sweep-${id}`);
   const taskName = (TASKS.find((x) => x.id === id) || {}).name || "扫荡";
-  const startBtn = root.querySelector(".sweep-start");
   const summary = $(`sweepSummary-${id}`);
   sweepRunning[email] = true;
   sweepRunningTask[email] = id;
   sweepStopRequested[email] = false;
-  startBtn.disabled = false;
-  startBtn.classList.add("task-stop-button");
-  startBtn.textContent = "停止";
+  updateSweepButton(root);
   const sceneName = (root.querySelector(".sweep-scene .dd-cur")?.textContent || cfg.sceneId).trim();
   logTo(email, `开始${taskName}：${sceneName} × ${cfg.count} 次`);
   let batchId;
@@ -4022,7 +4706,7 @@ async function runSweep(id) {
       const r = await api("/api/sweep/run", { account: email, sceneId: cfg.sceneId, teamId: cfg.teamId, quick: cfg.quick,
         ...(batchId && {batchId}) });
       if (r.status) applyStatus(email, r.status, r.nextClaims);
-      if (r.precheckStop) { logTo(email, `[${taskName}] ${r.detail}，结束扫荡`, "warn"); break; }
+      if (r.precheckStop) { logTo(email, `[${taskName}] ${r.detail}`, "warn"); break; }
       logResult({ ...r, name: taskName }, `第${i}次·`, email);
       if (sweepStopRequested[email]) {
         stopped = true;
@@ -4040,11 +4724,8 @@ async function runSweep(id) {
     sweepRunning[email] = false;
     delete sweepRunningTask[email];
     delete sweepStopRequested[email];
-    if (email === activeAccount && startBtn.isConnected) {
-      startBtn.disabled = false;
-      startBtn.classList.remove("task-stop-button");
-      startBtn.textContent = "▶ 开始扫荡";
-    }
+    const currentRoot = $(`sweep-${id}`);
+    if (email === activeAccount && currentRoot?._sweepAccount === email) updateSweepButton(currentRoot);
     refreshAccountStatus(email);
   }
 }
@@ -4054,44 +4735,45 @@ function requestSweepStop(id, email) {
   if (sweepRunningTask[email] && sweepRunningTask[email] !== id) return;
   sweepStopRequested[email] = true;
   const root = $(`sweep-${id}`);
-  const button = root?.querySelector(".sweep-start");
-  if (button) {
-    button.disabled = true;
-    button.classList.add("task-stop-button");
-    button.textContent = "停止中…";
-  }
+  if (root?._sweepAccount === email) updateSweepButton(root);
 }
 
 // ---------- 虚构深渊：两波自由配队 ----------
 // 这里只保存角色引用；开始时由后端按当前登录快照补齐装备/神器等战斗字段。
 const ABYSS_LS = "ark_abyss_cfg";
-const abyssLsKey = () => `${ABYSS_LS}::${activeAccount || "_"}`;
+const ABYSS_FIRST_SCENE = "MysteriousRealm_1";
+const ABYSS_DEFAULT_REPEAT_COUNT = 1500;
+const abyssModeKey = (email = activeAccount) => `ark_abyss_page::${email || "_"}`;
+const abyssMode = () => frontendStorageGet(abyssModeKey()) === "repeat" ? "repeat" : "challenge";
+const abyssLsKey = (mode = abyssMode()) => `${mode === "repeat" ? "ark_abyss_repeat" : ABYSS_LS}::${activeAccount || "_"}`;
 const abyssRunning = {};
 const abyssCancelling = {};
 const abyssBattleState = {};
 const abyssRequests = {};
+const abyssRepeatProgress = {};
 const abyssRewarding = {};
 const abyssState = {};
 const abyssPickerFilters = new Map();
 let abyssPickerState = null;
 
-function getAbyssCfg() {
-  try {
-    const value = JSON.parse(frontendStorageGet(abyssLsKey())) || {};
-    const wave = (key) => {
-      const input = value[key];
-      if (Array.isArray(input)) return Array.from({ length: 4 }, (_, i) => input[i] || null);
-      if (input && typeof input === "object") return Array.from({ length: 4 }, (_, i) => input[String(i)] || null);
-      return [null, null, null, null];
-    };
-    return { sceneId: value.sceneId || "", upper: wave("upper"), lower: wave("lower"), autoAdvance: value.autoAdvance === true };
-  } catch {
-    return { sceneId: "", upper: [null, null, null, null], lower: [null, null, null, null], autoAdvance: false };
-  }
+function storedAbyssCfg(mode) {
+  try { return JSON.parse(frontendStorageGet(abyssLsKey(mode))) || {}; } catch { return {}; }
 }
-function setAbyssCfg(patch) {
-  const current = getAbyssCfg();
-  frontendStorageSet(abyssLsKey(), JSON.stringify({ ...current, ...patch }));
+function getAbyssCfg(mode = abyssMode(), savedRepeat = {}) {
+  const value = storedAbyssCfg(mode);
+  const wave = key => Array.from({length: 4}, (_, i) => (value?.[key] ?? savedRepeat.waves?.[key])?.[i] || null);
+  const repeatCount = value?.repeatCount ?? savedRepeat.repeatCount;
+  return {
+    sceneId: mode === "repeat" ? ABYSS_FIRST_SCENE : value?.sceneId || "",
+    upper: wave("upper"), lower: wave("lower"), autoAdvance: mode === "challenge" && value?.autoAdvance === true,
+    ...(mode === "repeat" && {
+      repeatCount: Number.isSafeInteger(repeatCount) && repeatCount > 0 ? repeatCount : ABYSS_DEFAULT_REPEAT_COUNT,
+      stopWhenAffinityMaxed: (value?.stopWhenAffinityMaxed ?? savedRepeat.stopWhenAffinityMaxed) !== false,
+    }),
+  };
+}
+function setAbyssCfg(patch, mode = abyssMode()) {
+  frontendStorageSet(abyssLsKey(mode), JSON.stringify({ ...storedAbyssCfg(mode), ...patch }));
 }
 function abyssRoleId(role) {
   const raw = role?.roleId ?? role?._id ?? role?.id ?? role?.RoleID ?? "";
@@ -4101,15 +4783,30 @@ function abyssRoleId(role) {
 function abyssRoleName(role) { return role?.name || role?.Name || role?.id || role?._id || "未知角色"; }
 function abyssRoleAvatar(role) { return role?.avatar || role?.Avatar || role?.icon || role?.Icon || ""; }
 function abyssRoleList(data) {
-  const source = data?.roles || data?.heroes || data?.characters || data?.roster?.heroes || [];
+  const source = data?.roles ?? data?.heroes ?? data?.characters ?? data?.roster?.heroes ?? activeAcc()?.roster?.heroes;
   return Array.isArray(source) ? source.filter((role) => abyssRoleId(role)) : [];
 }
-function abyssRoleCard(role, selected, disabled, position = "") {
+function abyssAffinityDisplay(intimacy) {
+  const { level, points, next } = intimacy || {};
+  const known = Number.isInteger(level) && level > 0 && Number.isFinite(points) && Number.isFinite(next) && next >= 0;
+  const label = known ? `亲密度 ${level} 级，${next === 0 ? "已满级" : `${points}/${next}`}` : "亲密度暂无数据";
+  const fill = !known ? 0 : next === 0 ? 100 : Math.min(100, Math.max(0, 100 * points / next));
+  const semantics = known
+    ? `role="meter" aria-label="亲密度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(fill)}" aria-valuetext="${label}"`
+    : `role="img" aria-label="${label}"`;
+  const html = `<span class="abyss-affinity" ${semantics} title="${label}">
+    <svg class="abyss-affinity-heart" viewBox="0 0 24 24" aria-hidden="true"><use href="#nav-heart"></use><text x="12" y="10.26">${known ? level : "—"}</text></svg>
+    <span class="abyss-affinity-bar" aria-hidden="true"><i style="width:${fill}%"></i></span></span>`;
+  return { label, html };
+}
+function abyssRoleCard(role, selected, disabled, position = "", training = false) {
   const id = abyssRoleId(role), name = abyssRoleName(role), avatar = abyssRoleAvatar(role);
   const wave = position ? (position.startsWith("上") ? "upper" : "lower") : "";
-  const label = [name, role.level != null ? `等级 ${role.level}` : "", role.grade ? `潜能 ${role.grade}` : "", position ? `已编入${position}，再次点击移除` : "", disabled ? "暂不可选择" : ""].filter(Boolean).join("，");
+  const affinity = training ? abyssAffinityDisplay(role.intimacy) : null;
+  const label = [name, role.level != null ? `等级 ${role.level}` : "", role.grade ? `潜能 ${role.grade}` : "", affinity?.label, position ? `已编入${position}，再次点击移除` : "", disabled ? "暂不可选择" : ""].filter(Boolean).join("，");
   return `<button type="button" class="hero-card abyss-role-option${selected ? " selected" : ""}" data-role-id="${filterEscape(id)}" data-abyss-wave="${wave}" aria-label="${filterEscape(label)}" title="${filterEscape(label)}" aria-pressed="${selected}" ${disabled ? "disabled" : ""}>
     ${heroPortraitHTML({ ...role, id, name, avatar })}${selected ? `<span class="abyss-role-check${position ? " has-position" : ""}" aria-hidden="true">${filterEscape(position || "✓")}</span>` : ''}
+    ${training ? `<span class="abyss-role-name">${filterEscape(name)}</span>${affinity.html}` : ""}
   </button>`;
 }
 function renderAbyssWidget(t) {
@@ -4120,7 +4817,15 @@ function renderAbyssWidget(t) {
       <div class="tinfo"><div class="tname">${t.name}</div><div class="tdesc">${t.desc}</div></div>
       <button type="button" class="mini abyss-toggle">选项 ▸</button></div>
     <div class="shop-body hidden">
-      <div class="shop-row col"><div class="act-option-head"><span class="shop-lbl">深渊关卡</span><button type="button" class="act-options-refresh abyss-options-refresh" title="重新加载深渊选项" aria-label="重新加载深渊选项"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-rotate-cw"></use></svg></button></div>
+      <div class="abyss-page-head"><div class="b-tabs act-tabs" role="tablist" aria-label="虚构深渊模式">
+        <button type="button" class="b-tab" role="tab" data-abyss-mode="challenge">关卡挑战</button>
+        <button type="button" class="b-tab" role="tab" data-abyss-mode="repeat">重复战斗</button>
+      </div><button type="button" class="act-options-refresh abyss-options-refresh" title="重新加载深渊选项" aria-label="重新加载深渊选项"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-rotate-cw"></use></svg></button></div>
+      <div class="abyss-repeat-head" data-abyss-page="repeat">
+        <p class="abyss-repeat-intro">重复挑战第一关，提升团员亲密度。</p>
+        <button type="button" class="mini abyss-autofill" title="按亲密度从高到低填入未满的培养团员">自动填入</button>
+      </div>
+      <div class="shop-row col" data-abyss-page="challenge"><span class="shop-lbl">深渊关卡</span>
         <div class="dd-slot abyss-scene-slot"><div class="dd-loading">展开时加载…</div></div></div>
       <details class="abyss-effects hidden" ${window.innerWidth > 680 ? "open" : ""}>
         <summary><span>关卡特殊效果</span><span class="abyss-effects-scene"></span><svg class="abyss-effects-chevron" viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-chevron-down"></use></svg></summary>
@@ -4130,12 +4835,31 @@ function renderAbyssWidget(t) {
         ${abyssWaveHTML(t.id, "upper", "上半", cfg.upper)}
         ${abyssWaveHTML(t.id, "lower", "下半", cfg.lower)}
       </div>
-      <label class="quick-ticket-toggle target-score-toggle abyss-auto-row">
+      <label class="quick-ticket-toggle target-score-toggle abyss-auto-row" data-abyss-page="challenge">
         <input type="checkbox" role="switch" class="abyss-auto-advance" ${cfg.autoAdvance ? "checked" : ""} ${running || rewarding ? "disabled" : ""}>
         <span class="target-score-switch" aria-hidden="true"></span><span>自动推关</span>
       </label>
+      <div class="abyss-repeat-settings story-options-layout" data-abyss-page="repeat">
+        <div class="settings-row">
+          <label class="settings-row-copy" for="abyss-count-${t.id}"><b>重复次数</b></label>
+          <div class="count-box">
+            <button type="button" class="count-btn" data-d="-1" aria-label="减少重复次数"><svg aria-hidden="true"><use href="#ui-minus"></use></svg></button>
+            <input type="number" inputmode="numeric" min="1" step="1" class="count-in abyss-repeat-count" id="abyss-count-${t.id}">
+            <span class="count-unit">次</span>
+            <button type="button" class="count-btn" data-d="1" aria-label="增加重复次数"><svg aria-hidden="true"><use href="#ui-plus"></use></svg></button>
+          </div>
+        </div>
+        <div class="settings-row">
+          <label class="settings-row-copy" for="abyss-stop-affinity-${t.id}"><b>亲密满后自动停止</b></label>
+          <label class="target-score-toggle">
+            <input type="checkbox" role="switch" class="abyss-stop-affinity" id="abyss-stop-affinity-${t.id}">
+            <span class="target-score-switch" aria-hidden="true"></span>
+          </label>
+        </div>
+      </div>
+      <div class="abyss-repeat-status" data-abyss-page="repeat" role="status"></div>
       <div class="abyss-actions">
-        <button type="button" class="btn abyss-rewards" ${running || rewarding ? "disabled" : ""}><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-gift"></use></svg><span>${rewarding ? "领取中…" : "奖励领取"}</span></button>
+        <button type="button" class="btn abyss-rewards" data-abyss-page="challenge" ${running || rewarding ? "disabled" : ""}><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-gift"></use></svg><span>${rewarding ? "领取中…" : "奖励领取"}</span></button>
         <button type="button" class="btn primary abyss-start${running ? " task-stop-button" : ""}" ${cancelling || rewarding ? "disabled" : ""}>${cancelling ? "中止中…" : running ? "中止挑战" : "▶ 开始挑战"}</button>
       </div>
       <div class="sweep-summary abyss-summary" id="abyssSummary-${t.id}"></div>
@@ -4149,7 +4873,7 @@ function renderAbyssEffects(id) {
   if (!host) return;
   const state = abyssState[id];
   const scene = state?.account === activeAccount
-    ? state.scenes?.find((item) => item.id === getAbyssCfg().sceneId) : null;
+    && abyssMode() === "challenge" ? state.scenes?.find((item) => item.id === getAbyssCfg("challenge").sceneId) : null;
   host.classList.toggle("hidden", !scene);
   const content = host.querySelector(".abyss-effects-content");
   host.querySelector(".abyss-effects-scene").textContent = scene?.name || "";
@@ -4189,9 +4913,62 @@ function abyssBattleHTML(progress, labels = {}) {
     <div class="abyss-battle-side enemies"><span class="abyss-battle-label">敌方</span><div class="abyss-battle-members">${cards(progress.enemies)}</div></div>
     <div class="abyss-battle-side allies"><span class="abyss-battle-label">我方</span><div class="abyss-battle-members">${cards(progress.allies)}</div></div>`;
 }
+
+function renderStoryBattle(host, battle, stageName = "") {
+  const html = battle ? abyssBattleHTML(battle, { sceneLabel: stageName, waveLabel: `第 ${Number(battle.wave) + 1} 波` }) : "";
+  if (host._battleHTML !== html) {
+    host.innerHTML = html;
+    host._battleHTML = html;
+  }
+  host.classList.toggle("hidden", !battle);
+}
+
+function abyssAverageTimeText(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "";
+  const total = Math.round(seconds);
+  const minutes = Math.floor(total / 60);
+  const duration = minutes ? `${minutes}分${String(total % 60).padStart(2, "0")}秒` : `${total}秒`;
+  return ` · 场均耗时 ${duration}`;
+}
 function renderAbyssBattle(id) {
   const root = $(`abyss-${id}`);
   if (!root) return;
+  const mode = abyssMode(), repeat = mode === "repeat";
+  const busy = !!(abyssRunning[activeAccount] || abyssRewarding[activeAccount]);
+  const filling = root.dataset.autofill === "1";
+  const state = abyssState[id], counter = abyssRepeatProgress[activeAccount];
+  let teamChanged = false;
+  if (repeat && state?.account === activeAccount && counter?.members) {
+    for (const member of counter.members) {
+      const role = state.roleMap[member.roleId];
+      if (!role || (role.level === member.level && role.intimacy?.level === member.intimacy?.level
+        && role.intimacy?.points === member.intimacy?.points && role.intimacy?.next === member.intimacy?.next)) continue;
+      role.level = member.level;
+      role.intimacy = member.intimacy;
+      teamChanged = true;
+    }
+  }
+  if (root.dataset.mode !== mode) {
+    root.dataset.mode = mode;
+    root.querySelectorAll("[data-abyss-page]").forEach(el => el.classList.toggle("hidden", el.dataset.abyssPage !== mode));
+    root.querySelectorAll("[data-abyss-mode]").forEach(tab => {
+      const selected = tab.dataset.abyssMode === mode;
+      tab.classList.toggle("active", selected);
+      tab.setAttribute("aria-selected", String(selected));
+    });
+    root.querySelector(".abyss-summary").textContent = "";
+    renderAbyssEffects(id);
+    teamChanged = true;
+  }
+  if (teamChanged) renderAbyssSlots(id);
+  const firstOpen = state?.account === activeAccount && state.scenes.some(scene => scene.id === ABYSS_FIRST_SCENE);
+  const note = root.querySelector(".abyss-repeat-status");
+  const total = counter?.repeatCount == null ? "" : `/${counter.repeatCount}`;
+  const nextNote = !repeat ? "" : counter && abyssRunning[activeAccount] ? `已完成 ${counter.completed}${total} 场${counter.maxedTargets == null ? "" : ` · 亲密已满 ${counter.maxedTargets}/6 人`}${abyssAverageTimeText(counter.avgBattleSeconds)}`
+    : root.dataset.loadError ? "关卡读取失败，可点击右上角刷新" : root.dataset.loaded && !firstOpen ? "第一关尚未开放" : "";
+  if (note.textContent !== nextNote) note.textContent = nextNote;
+  root.querySelectorAll("[data-abyss-mode], .abyss-slot").forEach(el => el.disabled = busy || filling);
+  root.querySelector(".abyss-autofill").disabled = busy || filling || root.dataset.loading === "1";
   const progress = abyssBattleState[activeAccount];
   const host = root.querySelector(".abyss-battle-progress");
   const html = abyssBattleHTML(progress);
@@ -4202,9 +4979,9 @@ function renderAbyssBattle(id) {
   }
   const button = root.querySelector(".abyss-start");
   if (button) {
-    button.disabled = !!(abyssCancelling[activeAccount] || abyssRewarding[activeAccount]);
+    button.disabled = !!(abyssCancelling[activeAccount] || abyssRewarding[activeAccount] || (repeat && !busy && (!firstOpen || filling)));
     button.classList.toggle("task-stop-button", !!abyssRunning[activeAccount]);
-    button.textContent = abyssCancelling[activeAccount] ? "中止中…" : abyssRunning[activeAccount] ? "中止挑战" : "▶ 开始挑战";
+    button.textContent = abyssCancelling[activeAccount] ? "中止中…" : abyssRunning[activeAccount] ? "中止挑战" : repeat ? "▶ 开始重复战斗" : "▶ 开始挑战";
   }
   const rewards = root.querySelector(".abyss-rewards");
   if (rewards) {
@@ -4216,14 +4993,41 @@ function renderAbyssBattle(id) {
     autoAdvance.checked = getAbyssCfg().autoAdvance;
     autoAdvance.disabled = !!(abyssRunning[activeAccount] || abyssRewarding[activeAccount]);
   }
+  if (repeat) {
+    const cfg = getAbyssCfg("repeat");
+    const count = root.querySelector(".abyss-repeat-count");
+    if (document.activeElement !== count || busy) count.value = counter?.repeatCount ?? cfg.repeatCount;
+    root.querySelector(".abyss-stop-affinity").checked = counter?.stopWhenAffinityMaxed ?? cfg.stopWhenAffinityMaxed;
+    root.querySelectorAll(".abyss-repeat-settings :is(button, input)").forEach(el => el.disabled = busy);
+  }
 }
 function applyAbyssBattle(email, battle) {
   if (!battle || typeof battle.running !== "boolean") return;
+  const externalRepeatEnded = !battle.running && abyssRepeatProgress[email] && !abyssRequests[email];
   abyssRunning[email] = !!(battle.running || abyssRequests[email]);
+  if (battle.running) {
+    const mode = battle.mode === "repeat" ? "repeat" : "challenge";
+    if (frontendStorageGet(abyssModeKey(email)) !== mode) frontendStorageSet(abyssModeKey(email), mode);
+    if (mode === "repeat") abyssRepeatProgress[email] = {
+      repeatCount: battle.repeatCount ?? abyssRepeatProgress[email]?.repeatCount,
+      stopWhenAffinityMaxed: battle.stopWhenAffinityMaxed ?? abyssRepeatProgress[email]?.stopWhenAffinityMaxed,
+      completed: battle.completed ?? 0, maxedTargets: battle.maxedTargets, members: battle.members,
+      avgBattleSeconds: battle.avgBattleSeconds,
+    };
+    if (abyssPickerState?.account === email) closeAbyssPicker(false);
+  } else if (!abyssRunning[email]) delete abyssRepeatProgress[email];
   if (!abyssRunning[email]) abyssCancelling[email] = false;
   if (battle.running && battle.progress) abyssBattleState[email] = battle.progress;
   else delete abyssBattleState[email];
   if (email === activeAccount) document.querySelectorAll(".abyss-widget").forEach((root) => renderAbyssBattle(root.id.slice(6)));
+  if (externalRepeatEnded) {
+    setAccountOptionCache("abyss:abyss_auto", null, email);
+    const root = email === activeAccount && $("abyss-abyss_auto");
+    if (root) {
+      delete root.dataset.loaded;
+      if (!root.querySelector(".shop-body").classList.contains("hidden")) void loadAbyssOptions("abyss_auto", true);
+    }
+  }
 }
 function abyssSceneStarsHTML(scene) {
   const stars = Array.isArray(scene?.stars) ? scene.stars : [];
@@ -4232,15 +5036,19 @@ function abyssSceneStarsHTML(scene) {
   return `<span class="abyss-scene-stars" aria-label="通关星级 ${count} / 4">${earned.map((hasStar) => `<span class="${hasStar ? "earned" : "unearned"}" aria-hidden="true">${hasStar ? "★" : "☆"}</span>`).join("")}</span>`;
 }
 function abyssSlotHTML(id, wave, index, roleId) {
-  const role = roleId ? (abyssState[id]?.roleMap?.[roleId]
+  const role = roleId ? ((abyssState[id]?.account === activeAccount && abyssState[id].roleMap?.[roleId])
     || activeAcc()?.roster?.heroes?.find((item) => abyssRoleId(item) === roleId)) : null;
   const name = role ? abyssRoleName(role) : roleId || "空槽";
   const roleMarkup = roleId
     ? heroPortraitHTML({ ...role, id: roleId, name: role ? name : "?", avatar: abyssRoleAvatar(role) })
     : '<span class="abyss-slot-plus">＋</span>';
   const detail = role ? [role.level != null ? `等级 ${role.level}` : "", role.grade ? `潜能 ${role.grade}` : ""].filter(Boolean).join("，") : "";
-  const label = `${wave === "upper" ? "上半" : "下半"}位置 ${index + 1}：${name}${detail ? `，${detail}` : ""}`;
-  return `<button type="button" class="abyss-slot${roleId ? " filled" : ""}" data-wave="${wave}" data-index="${index}" data-role-id="${filterEscape(roleId || "")}" aria-label="${filterEscape(label)}" title="${filterEscape(label)}">${roleMarkup}</button>`;
+  const purpose = index ? `培养 ${index}` : "主力";
+  const repeat = abyssMode() === "repeat";
+  const affinity = repeat && roleId ? abyssAffinityDisplay(role?.intimacy) : null;
+  const label = [`${wave === "upper" ? "上半" : "下半"}${repeat ? purpose : `位置 ${index + 1}`}：${name}`, detail, affinity?.label].filter(Boolean).join("，");
+  const slot = `<button type="button" class="abyss-slot${roleId ? " filled" : ""}" data-wave="${wave}" data-index="${index}" data-role-id="${filterEscape(roleId || "")}" aria-label="${filterEscape(label)}" title="${filterEscape(label)}">${roleMarkup}</button>`;
+  return repeat ? `<div class="abyss-training-slot"><span>${purpose}</span>${slot}${affinity?.html || ""}</div>` : slot;
 }
 function abyssWaveHTML(id, wave, label, picks) {
   return `<section class="abyss-wave" data-wave="${wave}"><div class="abyss-wave-title"><span>${label}</span></div><div class="abyss-slots">${picks.map((roleId, index) => abyssSlotHTML(id, wave, index, roleId)).join("")}</div></section>`;
@@ -4265,8 +5073,14 @@ function abyssEnsurePicker() {
       <div class="abyss-picker-top">
       <div class="abyss-picker-teams" aria-label="上下半队伍"></div>
       <div class="encyclopedia-filter-panel abyss-picker-filters" aria-label="角色筛选器">
-        <div class="encyclopedia-filter-group"><span class="encyclopedia-filter-label">属性</span><div class="encyclopedia-filter-options" data-abyss-filter-options="element"></div></div>
-        <div class="encyclopedia-filter-group"><span class="encyclopedia-filter-label">职业</span><div class="encyclopedia-filter-options" data-abyss-filter-options="job"></div></div>
+        <div class="encyclopedia-search-row" data-abyss-search-row>
+          <div class="encyclopedia-search">
+            <svg aria-hidden="true"><use href="#ui-search"></use></svg>
+            <input data-abyss-search type="search" autocomplete="off" spellcheck="false" aria-label="搜索团员" placeholder="搜索角色名、别名、ID 或拼音">
+            <button type="button" class="encyclopedia-search-clear" data-abyss-search-clear aria-label="清除搜索" hidden><svg aria-hidden="true"><use href="#ui-x"></use></svg></button>
+          </div>
+        </div>
+        <div class="encyclopedia-filter-groups" data-abyss-filter-groups></div>
         <div class="encyclopedia-filter-group encyclopedia-status-filter-group"><span class="encyclopedia-filter-label">状态</span><div class="encyclopedia-status-filter-controls">
           <button type="button" class="encyclopedia-status-filter-button" data-abyss-status-filter aria-haspopup="dialog" aria-expanded="false" aria-controls="encyclopediaStatusModal"><span>选择状态</span><svg aria-hidden="true"><use href="#ui-chevron-down"></use></svg></button>
           <div class="encyclopedia-status-selected-icons" data-abyss-status-icons role="list" aria-label="已选状态"></div>
@@ -4278,6 +5092,11 @@ function abyssEnsurePicker() {
       <div class="abyss-picker-footer"><p class="abyss-picker-hint" role="status" aria-live="polite"></p><div class="abyss-picker-actions"><button type="button" class="btn primary" data-abyss-close>完成</button></div></div>
     </div>`;
   document.body.appendChild(modal);
+  bindCharacterSearchInput(modal.querySelector("[data-abyss-search]"), modal.querySelector("[data-abyss-search-clear]"), value => {
+    if (abyssPickerState?.mode !== "repeat") return;
+    abyssPickerState.filters.query = value;
+    renderAbyssPicker();
+  });
   modal.addEventListener("click", (event) => {
     if (Date.now() < (abyssPickerState?.suppressClickUntil || 0)) { event.preventDefault(); return; }
     if (event.target.closest("[data-abyss-close]")) return closeAbyssPicker();
@@ -4303,7 +5122,7 @@ function abyssEnsurePicker() {
     }
     const filter = event.target.closest("[data-abyss-filter]");
     if (filter && !filter.disabled) {
-      context.filters[filter.dataset.abyssFilter] = filter.dataset.value || "ALL";
+      updateCharacterFilter(context.filters, filter.dataset.abyssFilter, filter.dataset.value);
       renderAbyssPicker();
       modal.querySelector(`[data-abyss-filter="${filter.dataset.abyssFilter}"][data-value="${filter.dataset.value}"]`)?.focus();
       return;
@@ -4398,10 +5217,15 @@ function abyssEnsurePicker() {
   return modal;
 }
 function openAbyssPicker(id, wave, index) {
+  if (abyssRunning[activeAccount] || abyssRewarding[activeAccount]) return;
   const modal = abyssEnsurePicker();
-  if (!abyssPickerFilters.has(activeAccount)) abyssPickerFilters.set(activeAccount, { element: "ALL", job: "ALL", statuses: [] });
+  const mode = abyssMode(), key = JSON.stringify([activeAccount, mode]);
+  modal.classList.toggle("abyss-training-picker", mode === "repeat");
+  modal.querySelector("#abyssPickerTitle").textContent = mode === "repeat" ? "重复战斗队伍" : "编辑深渊队伍";
+  if (!abyssPickerFilters.has(key)) abyssPickerFilters.set(key, mode === "repeat"
+    ? { statuses: [], query: "" } : { element: "ALL", job: "ALL", statuses: [] });
   const catalog = encyclopediaCharacterState();
-  const context = abyssPickerState = { id, wave, index, originWave: wave, originIndex: index, account: activeAccount, filters: abyssPickerFilters.get(activeAccount), returnFocus: document.activeElement, ui: catalog.ui || {}, loading: !catalog.index, metadata: new Map((catalog.index || []).map((entry) => [entry.id, entry])) };
+  const context = abyssPickerState = { id, mode, wave, index, originWave: wave, originIndex: index, account: activeAccount, filters: abyssPickerFilters.get(key), returnFocus: document.activeElement, ui: catalog.ui || {}, search: catalog.search, loading: !catalog.index, metadata: new Map((catalog.index || []).map((entry) => [entry.id, entry])) };
   renderAbyssPicker();
   modal.classList.remove("hidden");
   document.body.classList.add("abyss-picker-open");
@@ -4426,7 +5250,9 @@ async function loadAbyssPickerFilters(context) {
   renderAbyssPicker();
   try {
     const index = await loadEncyclopediaIndex({ collection: "characters" });
-    context.ui = encyclopediaCharacterState().ui || {};
+    const catalog = encyclopediaCharacterState();
+    context.ui = catalog.ui || {};
+    context.search = catalog.search;
     context.metadata = new Map(index.map((entry) => [entry.id, entry]));
   } catch (error) {
     context.error = true;
@@ -4441,25 +5267,41 @@ function renderAbyssPicker() {
   if (!context || !modal || context.account !== activeAccount) return;
   cancelAbyssPickerDrag(context);
   const { id, filters, metadata } = context;
-  const roles = abyssState[id]?.roles || [];
+  const roles = abyssState[id]?.account === activeAccount ? abyssState[id].roles : [];
   const cfg = getAbyssCfg(), positions = new Map();
   for (const wave of ["upper", "lower"]) cfg[wave].forEach((roleId, index) => {
     if (roleId) positions.set(roleId, `${wave === "upper" ? "上" : "下"}${index + 1}`);
   });
   renderAbyssPickerTeams();
-  for (const [type, options] of [["element", ENCYCLOPEDIA_ELEMENTS], ["job", ENCYCLOPEDIA_JOBS]]) {
-    const host = modal.querySelector(`[data-abyss-filter-options="${type}"]`);
-    host.innerHTML = options.map((option) => encyclopediaFilterButtonHTML(option, type, filters[type] === option.id, "abyss")).join("");
-    host.querySelectorAll("button").forEach((button) => { button.disabled = context.loading || context.error; });
+  const repeat = context.mode === "repeat";
+  const searchInput = modal.querySelector("[data-abyss-search]");
+  modal.querySelector("[data-abyss-search-row]").classList.toggle("hidden", !repeat);
+  if (searchInput.value !== (filters.query || "")) searchInput.value = filters.query || "";
+  modal.querySelector("[data-abyss-search-clear]").hidden = !searchInput.value;
+  const host = modal.querySelector("[data-abyss-filter-groups]");
+  renderCharacterFilterGroups(host, filters, "abyss", "characters", repeat ? null : ["element", "job"]);
+  const entries = roles.map(role => {
+    const id = role.staticId || role.StaticID || role.id, entry = metadata.get(id);
+    return { ...role, ...entry, id, name: entry?.name || role.name, star: entry?.star ?? role.initialStar };
+  });
+  const localOnly = !metadata.size && (context.loading || context.error);
+  let availableFilters = filters;
+  if (localOnly) {
+    const localTypes = CHARACTER_FILTER_GROUPS.map(group => group.type).filter(type => entries.some(entry => entry[type] != null));
+    availableFilters = Object.fromEntries(localTypes.map(type => [type, filters[type]]));
+    for (const button of host.querySelectorAll("[data-abyss-filter]")) {
+      button.disabled = !localTypes.includes(button.dataset.abyssFilter);
+    }
   }
   const statusButton = modal.querySelector("[data-abyss-status-filter]"), statusOptions = encyclopediaStatusOptions(context.ui);
-  statusButton.disabled = context.loading || context.error || !(statusOptions.buff.length + statusOptions.debuff.length);
+  statusButton.disabled = localOnly || !(statusOptions.buff.length + statusOptions.debuff.length);
   statusButton.classList.toggle("active", filters.statuses.length > 0);
   statusButton.setAttribute("aria-label", filters.statuses.length ? `状态筛选，已选 ${filters.statuses.length} 种状态` : "选择状态，不限状态");
   modal.querySelector("[data-abyss-status-icons]").innerHTML = characterStatusIconsHTML(filters.statuses, context.ui);
-  const filtered = context.loading || context.error ? roles : roles.filter((role) => characterMatchesFilters(metadata.get(role.staticId || role.StaticID || role.id) || role, filters));
+  const matches = characterListMatcher(availableFilters, filters.query, context.search);
+  const filtered = roles.filter((_, index) => matches(entries[index], metadata.has(entries[index].id)));
   modal.querySelector(".abyss-picker-list").innerHTML = filtered.length
-    ? filtered.map((role) => abyssRoleCard(role, positions.has(abyssRoleId(role)), context.index == null && !positions.has(abyssRoleId(role)), positions.get(abyssRoleId(role)))).join("")
+    ? filtered.map((role) => abyssRoleCard(role, positions.has(abyssRoleId(role)), context.index == null && !positions.has(abyssRoleId(role)), positions.get(abyssRoleId(role)), context.mode === "repeat")).join("")
     : `<div class="roster-empty abyss-picker-empty">${roles.length ? "暂无符合筛选条件的角色" : "暂无可用角色，请先刷新账号数据"}</div>`;
   modal.querySelector("[data-abyss-filter-retry]").classList.toggle("hidden", !context.error);
 }
@@ -4514,11 +5356,14 @@ function renderAbyssPickerTeams() {
       const role = abyssState[context.id]?.roleMap?.[roleId];
       const active = context.wave === wave && context.index === index;
       const name = role ? abyssRoleName(role) : roleId || "空槽";
-      return `<div class="abyss-editor-cell"><button type="button" class="abyss-editor-slot${roleId ? " filled" : ""}${active ? " active" : ""}" data-abyss-team-slot data-wave="${wave}" data-index="${index}" aria-pressed="${active}" aria-label="${filterEscape(`${label}位置 ${index + 1}，${name}`)}" title="${filterEscape(name)}">${role ? heroPortraitHTML({ ...role, name, avatar: abyssRoleAvatar(role) }) : roleId ? `<span class="abyss-slot-label">${filterEscape(roleId)}</span>` : '<span class="abyss-slot-plus">＋</span>'}<span class="abyss-editor-position" aria-hidden="true">${index + 1}</span></button>${roleId ? `<button type="button" class="abyss-editor-remove" data-abyss-remove-slot data-wave="${wave}" data-index="${index}" aria-label="${filterEscape(`移除${label}位置 ${index + 1}的${name}`)}" title="移除角色"><svg aria-hidden="true"><use href="#ui-x"></use></svg></button>` : ""}</div>`;
+      const position = context.mode === "repeat" ? (index ? `培养${index}` : "主力") : index + 1;
+      return `<div class="abyss-editor-cell"><button type="button" class="abyss-editor-slot${roleId ? " filled" : ""}${active ? " active" : ""}" data-abyss-team-slot data-wave="${wave}" data-index="${index}" aria-pressed="${active}" aria-label="${filterEscape(`${label}位置 ${position}，${name}`)}" title="${filterEscape(name)}">${role ? heroPortraitHTML({ ...role, name, avatar: abyssRoleAvatar(role) }) : roleId ? `<span class="abyss-slot-label">${filterEscape(roleId)}</span>` : '<span class="abyss-slot-plus">＋</span>'}<span class="abyss-editor-position" aria-hidden="true">${position}</span></button>${roleId ? `<button type="button" class="abyss-editor-remove" data-abyss-remove-slot data-wave="${wave}" data-index="${index}" aria-label="${filterEscape(`移除${label}位置 ${position}的${name}`)}" title="移除角色"><svg aria-hidden="true"><use href="#ui-x"></use></svg></button>` : ""}</div>`;
     }).join("")}</div></section>`;
   }).join("");
   const hint = modal.querySelector(".abyss-picker-hint");
-  hint.textContent = context.index == null ? "两队已满。可拖动调整位置，或点击已选角色移除。"
+  hint.textContent = context.index != null && context.mode === "repeat"
+    ? `${context.wave === "upper" ? "上半" : "下半"} · ${context.index === 0 ? "选择一位高练度主力" : `选择培养团员 ${context.index}`}`
+    : context.index == null ? "两队已满。可拖动调整位置，或点击已选角色移除。"
     : `${context.wave === "upper" ? "上半" : "下半"} ${context.index + 1}：${cfg[context.wave][context.index] ? "点击角色替换" : "点击角色加入"}；拖动队伍头像调整位置。`;
 }
 function renderAbyssSlots(id) {
@@ -4530,24 +5375,59 @@ function renderAbyssSlots(id) {
   });
   root.querySelectorAll(".abyss-slot").forEach((slot) => slot.addEventListener("click", () => openAbyssPicker(id, slot.dataset.wave, Number(slot.dataset.index))));
 }
+async function autofillAbyssTraining(id) {
+  const root = $(`abyss-${id}`), account = activeAccount;
+  if (!root || abyssMode() !== "repeat" || root.dataset.autofill || abyssRunning[account] || abyssRewarding[account]) return;
+  root.dataset.autofill = "1";
+  renderAbyssBattle(id);
+  try {
+    const state = await loadAbyssOptions(id, true);
+    if (!state || !root.isConnected || activeAccount !== account || abyssMode() !== "repeat"
+        || abyssRunning[account] || abyssRewarding[account]) return;
+    const cfg = getAbyssCfg("repeat");
+    const mains = [cfg.upper[0], cfg.lower[0]];
+    // 同一团员的多个实例共享亲密度，只占一个培养位；主力也会获得亲密度。
+    const used = new Set(mains.map(roleId => state.roleMap[roleId]?.staticId));
+    const candidates = state.roles.filter(role => role.staticId && role.intimacy?.next > 0)
+      .sort((a, b) => b.intimacy.level - a.intimacy.level || b.intimacy.points - a.intimacy.points);
+    const picks = [];
+    for (const role of candidates) {
+      if (used.has(role.staticId) || mains.includes(abyssRoleId(role))) continue;
+      used.add(role.staticId);
+      picks.push(abyssRoleId(role));
+      if (picks.length === 6) break;
+    }
+    for (const [index, wave] of ["upper", "lower"].entries()) {
+      for (let slot = 1; slot <= 3; slot++) cfg[wave][slot] = picks[index * 3 + slot - 1] ?? null;
+    }
+    setAbyssCfg({ upper: cfg.upper, lower: cfg.lower }, "repeat");
+    renderAbyssSlots(id);
+    if (picks.length < 6) showMessageToast(`已填入 ${picks.length}/6 位培养团员，剩余位置可手动选择`, "info");
+  } finally {
+    delete root.dataset.autofill;
+    if (root.isConnected && activeAccount === account) renderAbyssBattle(id);
+  }
+}
 async function loadAbyssOptions(id, refresh = false) {
   const root = $(`abyss-${id}`); if (!root || (root.dataset.loading === "1" && !refresh)) return;
   const account = activeAccount;
   const cacheKey = `abyss:${id}`;
   const cached = !refresh && accountOptionCache(cacheKey, account);
+  const request = root._abyssOptionsRequest = {};
   root.dataset.loading = "1";
+  root.querySelector(".abyss-autofill").disabled = true;
   const sceneSlot = root.querySelector(".abyss-scene-slot"), refreshBtn = root.querySelector(".abyss-options-refresh");
   if (refreshBtn) { refreshBtn.disabled = true; refreshBtn.classList.add("loading"); }
   try {
     const data = cached || await api("/api/abyss/options");
-    if (activeAccount !== account || !root.isConnected) return;
+    if (activeAccount !== account || !root.isConnected || root._abyssOptionsRequest !== request) return;
     if (!cached) setAccountOptionCache(cacheKey, data, account);
     const scenes = Array.isArray(data.scenes) ? data.scenes : (Array.isArray(data.levels) ? data.levels : []);
-    let cfg = getAbyssCfg();
+    const cfg = getAbyssCfg("challenge");
     // 账号配置也保存在后端，首次在新设备打开时用后端快照恢复本地配队。
     // 已存在本地配置时优先保留用户当前浏览器里的编辑内容。
     const saved = data?.config;
-    if (frontendStorageGet(abyssLsKey()) == null) cfg.autoAdvance = saved?.autoAdvance === true;
+    if (frontendStorageGet(abyssLsKey("challenge")) == null) cfg.autoAdvance = saved?.autoAdvance === true;
     if (!cfg.sceneId && saved?.sceneId) cfg.sceneId = saved.sceneId;
     if (!cfg.upper.some(Boolean) && Array.isArray(saved?.waves?.upper)) {
       cfg.upper = Array.from({ length: 4 }, (_, i) => saved.waves.upper[i] || null);
@@ -4555,7 +5435,8 @@ async function loadAbyssOptions(id, refresh = false) {
     if (!cfg.lower.some(Boolean) && Array.isArray(saved?.waves?.lower)) {
       cfg.lower = Array.from({ length: 4 }, (_, i) => saved.waves.lower[i] || null);
     }
-    setAbyssCfg(cfg);
+    setAbyssCfg(cfg, "challenge");
+    if (data.repeatConfig) setAbyssCfg(getAbyssCfg("repeat", data.repeatConfig), "repeat");
     const autoAdvance = root.querySelector(".abyss-auto-advance");
     if (autoAdvance) autoAdvance.checked = cfg.autoAdvance;
     const sceneOpts = scenes.map((scene) => ({
@@ -4563,20 +5444,24 @@ async function loadAbyssOptions(id, refresh = false) {
       label: `<span class="abyss-scene-label"><span class="abyss-scene-name">${filterEscape(scene.name || scene.label || scene.id)}</span>${abyssSceneStarsHTML(scene)}</span>`,
     }));
     const sceneVal = cfg.sceneId && sceneOpts.some((s) => s.val === cfg.sceneId) ? cfg.sceneId : sceneOpts[0]?.val || "";
-    setAbyssCfg({ sceneId: sceneVal });
+    setAbyssCfg({ sceneId: sceneVal }, "challenge");
     sceneSlot.innerHTML = dropdownHTML("abyss-scene", sceneOpts, sceneVal, "暂无已解锁的虚构深渊关卡");
     bindDropdown(sceneSlot.querySelector(".dropdown"), (value) => {
-      setAbyssCfg({ sceneId: value });
+      setAbyssCfg({ sceneId: value }, "challenge");
       renderAbyssEffects(id);
     });
-    const roles = abyssRoleList(data).length ? abyssRoleList(data) : (activeAcc()?.roster?.heroes || []);
+    const roles = abyssRoleList(data);
     const roleMap = Object.fromEntries(roles.map((role) => [abyssRoleId(role), role]));
     abyssState[id] = { roles, roleMap, scenes, account };
     renderAbyssEffects(id);
     renderAbyssSlots(id);
     root.dataset.loaded = "1";
+    delete root.dataset.loadError;
+    return abyssState[id];
   } catch (error) {
-    if (activeAccount !== account || !root.isConnected) return;
+    if (activeAccount !== account || !root.isConnected || root._abyssOptionsRequest !== request) return;
+    root.dataset.loadError = "1";
+    delete root.dataset.loaded;
     sceneSlot.innerHTML = `<div class="dd-loading err">加载失败：${filterEscape(error.message)}</div>`;
     const roles = activeAcc()?.roster?.heroes || [];
     abyssState[id] = { roles, roleMap: Object.fromEntries(roles.map((role) => [abyssRoleId(role), role])), scenes: [], account };
@@ -4584,22 +5469,46 @@ async function loadAbyssOptions(id, refresh = false) {
     renderAbyssSlots(id);
     log(`加载虚构深渊选项失败：${error.message}`, "err");
   } finally {
-    root.dataset.loading = "0";
-    if (refreshBtn) { refreshBtn.disabled = false; refreshBtn.classList.remove("loading"); }
+    if (root._abyssOptionsRequest === request) {
+      root.dataset.loading = "0";
+      if (refreshBtn) { refreshBtn.disabled = false; refreshBtn.classList.remove("loading"); }
+      if (activeAccount === account && root.isConnected) {
+        renderAbyssBattle(id);
+        if (abyssPickerState?.id === id) renderAbyssPicker();
+      }
+    }
   }
 }
 function bindAbyssWidget(id) {
   const root = $(`abyss-${id}`); if (!root) return;
   const body = root.querySelector(".shop-body"), toggle = root.querySelector(".abyss-toggle");
-  bindAccountPanel(toggle, body, `manual:${id}`, { onOpen: async () => {
+  const load = async () => {
     if (!root.dataset.loaded) await loadAbyssOptions(id);
-  }, onRestore: async () => {
-    if (accountOptionCache(`abyss:${id}`) && !root.dataset.loaded) await loadAbyssOptions(id);
-  }});
+  };
+  bindAccountPanel(toggle, body, `manual:${id}`, { onOpen: load, onRestore: load });
   root.querySelector(".abyss-options-refresh")?.addEventListener("click", () => loadAbyssOptions(id, true));
+  root.querySelector(".abyss-autofill").addEventListener("click", () => autofillAbyssTraining(id));
   root.querySelector(".abyss-start")?.addEventListener("click", () => runAbyss(id));
   root.querySelector(".abyss-rewards")?.addEventListener("click", () => claimAbyssRewards(id));
+  root.querySelectorAll("[data-abyss-mode]").forEach(tab => tab.addEventListener("click", () => {
+    if (abyssRunning[activeAccount] || abyssRewarding[activeAccount]) return;
+    frontendStorageSet(abyssModeKey(), tab.dataset.abyssMode);
+    renderAbyssBattle(id);
+  }));
   root.querySelector(".abyss-auto-advance")?.addEventListener("change", (event) => setAbyssCfg({ autoAdvance: event.target.checked }));
+  const count = root.querySelector(".abyss-repeat-count");
+  const saveCount = (delta = 0) => {
+    const current = getAbyssCfg("repeat").repeatCount;
+    const value = count.valueAsNumber;
+    const next = Math.max(1, (Number.isSafeInteger(value) ? value : current) + delta);
+    count.value = Number.isSafeInteger(next) ? next : current;
+    setAbyssCfg({ repeatCount: count.valueAsNumber }, "repeat");
+  };
+  count.addEventListener("change", () => saveCount());
+  root.querySelectorAll(".abyss-repeat-settings .count-btn").forEach(btn =>
+    btn.addEventListener("click", () => saveCount(Number(btn.dataset.d))));
+  root.querySelector(".abyss-stop-affinity").addEventListener("change", event =>
+    setAbyssCfg({ stopWhenAffinityMaxed: event.target.checked }, "repeat"));
   renderAbyssBattle(id);
 }
 async function claimAbyssRewards(id) {
@@ -4645,29 +5554,37 @@ async function runAbyss(id) {
       abyssCancelling[email] = false;
       logTo(email, `中止深渊失败：${error.message}`, "err");
     } finally {
-      if (activeAccount === email && !abyssCancelling[email]) {
-        const current = $(`abyss-${id}`)?.querySelector(".abyss-start");
-        if (current) { current.disabled = false; current.textContent = abyssRunning[email] ? "中止挑战" : "▶ 开始挑战"; }
-      }
+      if (activeAccount === email && !abyssCancelling[email]) renderAbyssBattle(id);
     }
     return;
   }
   const cfg = getAbyssCfg();
+  const repeat = abyssMode() === "repeat";
+  if (repeat && (cfg.upper.includes(null) || cfg.lower.includes(null))) {
+    return showMessageToast("请为上半和下半各选择 1 位主力和 3 位培养团员", "warn");
+  }
   if (!cfg.sceneId) return logTo(email, "请先选择深渊关卡", "err");
   if (!cfg.upper.some(Boolean) || !cfg.lower.some(Boolean)) return logTo(email, "上半和下半都至少需要 1 名角色", "err");
   const picks = abyssPicks(cfg); if (new Set(picks).size !== picks.length) return logTo(email, "上下半不能使用重复角色", "err");
   const root = $(`abyss-${id}`), button = root?.querySelector(".abyss-start"), summary = root?.querySelector(".abyss-summary");
   const request = {};
   abyssRequests[email] = request;
+  if (repeat) {
+    abyssRepeatProgress[email] = { completed: 0, repeatCount: cfg.repeatCount, stopWhenAffinityMaxed: cfg.stopWhenAffinityMaxed };
+    logTo(email, `[深渊重复战斗] 开始挑战第一关，最多 ${cfg.repeatCount} 场，亲密满后自动停止${cfg.stopWhenAffinityMaxed ? "已开启" : "已关闭"}`);
+  }
   delete abyssBattleState[email];
   if (summary) summary.textContent = "";
   abyssRunning[email] = true; if (button) { button.disabled = false; button.textContent = "中止挑战"; button.classList.add("task-stop-button"); }
   renderAbyssBattle(id);
   try {
-    const result = await api("/api/abyss/run", { ...abyssPayload(cfg), account: email });
+    const result = await api("/api/abyss/run", { ...abyssPayload(cfg), account: email,
+      ...(repeat && { mode: "repeat", repeatCount: cfg.repeatCount, stopWhenAffinityMaxed: cfg.stopWhenAffinityMaxed }) });
     if (result.status) applyStatus(email, result.status, result.nextClaims);
-    logResult({ ...result, name: (TASKS.find((task) => task.id === id) || {}).name || "虚构深渊" }, "", email);
-    if (summary?.isConnected && activeAccount === email) summary.textContent = result.detail || (result.ok ? "挑战完成" : "挑战失败");
+    const detail = (result.detail || (result.ok ? "挑战完成" : "挑战失败"))
+      + (repeat ? abyssAverageTimeText(result.result?.avgBattleSeconds) : "");
+    logResult({ ...result, detail, name: repeat ? "深渊重复战斗" : (TASKS.find((task) => task.id === id) || {}).name || "虚构深渊" }, "", email);
+    if (summary?.isConnected && activeAccount === email) summary.textContent = detail;
   } catch (error) {
     logTo(email, `虚构深渊执行失败：${error.message}`, "err");
     if (summary?.isConnected && activeAccount === email) summary.textContent = "执行失败";
@@ -4676,6 +5593,8 @@ async function runAbyss(id) {
     abyssRunning[email] = false;
     abyssCancelling[email] = false;
     delete abyssBattleState[email];
+    delete abyssRepeatProgress[email];
+    setAccountOptionCache(`abyss:${id}`, null, email);
     if (activeAccount === email) {
       renderAbyssBattle(id);
       if ($(`abyss-${id}`)?.dataset.loaded === "1") await loadAbyssOptions(id, true);
@@ -4698,13 +5617,14 @@ function getActCfg() {
     return {
       count: v.count || 5, sceneId: v.sceneId || "", teamId: v.teamId || "",
       mode: ["progress", "rewards"].includes(v.mode) ? v.mode : "sweep", family: v.family || "",
-      supportCuid: v.supportCuid || "", quick: v.quick !== false, autoSale: v.autoSale === true,
+      supportCuid: v.supportCuid || "", supportName: v.supportName || "", supportHero: v.supportHero || null,
+      quick: v.quick !== false, autoSale: v.autoSale === true,
       urgentEnabled: v.urgentEnabled !== false,
       urgentSpecializations,
     };
   } catch {
     return {
-      count: 5, sceneId: "", teamId: "", supportCuid: "", quick: true,
+      count: 5, sceneId: "", teamId: "", supportCuid: "", supportName: "", supportHero: null, quick: true,
       mode: "sweep", family: "",
       urgentEnabled: true, urgentSpecializations: ["gold", "catalyst"],
     };
@@ -4715,107 +5635,109 @@ function setActCfg(patch) {
 }
 
 function closeActivityUrgentHelp(scope = document) {
-  scope.querySelectorAll(".act-urgent-option.help-open").forEach((item) => item.classList.remove("help-open"));
   scope.querySelectorAll("[data-urgent-help-text]").forEach((item) => item.classList.add("hidden"));
   scope.querySelectorAll("[data-urgent-help]").forEach((item) => item.setAttribute("aria-expanded", "false"));
 }
 
 function renderActivityWidget(t) {
   const cfg = getActCfg();
-  return `<div class="shop-widget sweep-host" id="act-${t.id}">
+  const urgentModes = [
+    ["gold", "金币特化", "赏金任务"],
+    ["catalyst", "催化剂特化", "催化剂特化任务"],
+  ];
+  return `<div class="shop-widget sweep-host story-options-layout activity-story-widget" id="act-${t.id}" data-activity-task="${t.id}">
     <div class="shop-head">
       <div class="ticon">${taskIconHTML(t.id, "🎫")}</div>
       <div class="tinfo"><div class="tname">${t.name}</div><div class="tdesc">${t.desc}</div></div>
       <button type="button" class="mini act-toggle">选项 ▸</button>
     </div>
     <div class="shop-body hidden">
-      <div class="act-option-head"><div class="b-tabs act-tabs" role="tablist" aria-label="活动关卡模式">
+      <div class="b-tabs act-tabs" role="tablist" aria-label="活动关卡模式">
         <button type="button" class="b-tab${cfg.mode === "sweep" ? " active" : ""}" role="tab" aria-selected="${cfg.mode === "sweep"}" data-act-mode="sweep">扫荡</button>
         <button type="button" class="b-tab${cfg.mode === "progress" ? " active" : ""}" role="tab" aria-selected="${cfg.mode === "progress"}" data-act-mode="progress">自动推关</button>
         <button type="button" class="b-tab${cfg.mode === "rewards" ? " active" : ""}" role="tab" aria-selected="${cfg.mode === "rewards"}" data-act-mode="rewards">奖励领取</button>
-      </div><button type="button" class="act-options-refresh" title="重新加载活动关卡选项" aria-label="重新加载活动关卡选项"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-rotate-cw"></use></svg></button></div>
+      </div>
       <div class="act-rewards-only act-reward-actions${cfg.mode === "rewards" ? "" : " hidden"}">
         <div class="act-story-tracks"></div>
         <button type="button" class="btn primary" data-act-reward="story">领取故事奖励</button>
         <div class="act-achievements">
-          <div class="act-achievement-head">
-            <button type="button" class="mini act-achievement-toggle" aria-controls="act-achievements-${t.id}">成就任务 ▸</button>
-            <span class="act-reward-count" data-act-reward-count="achievement">加载中…</span>
+          <div class="settings-row">
+            <div class="settings-row-copy"><b>成就任务</b><small data-act-reward-count="achievement">加载中…</small></div>
+            <button type="button" class="mini act-achievement-toggle" aria-label="成就任务详情" aria-controls="act-achievements-${t.id}">详情 ▸</button>
           </div>
           <div class="act-achievement-bar" aria-hidden="true"><span></span><i></i></div>
           <div class="act-achievement-table hidden" id="act-achievements-${t.id}"></div>
         </div>
         <button type="button" class="btn primary" data-act-reward="achievement">领取成就奖励</button>
-      </div>
-      <div class="shop-row col act-progress-only${cfg.mode === "progress" ? "" : " hidden"}">
-        <span class="shop-lbl">活动</span>
-        <div class="dd-slot act-family-slot"><div class="dd-loading">加载中…</div></div>
-        <p class="act-progress-hint">从首个未通关关卡继续，直至当前已开放的最后一关。剧情关自动使用指定队伍。</p>
-      </div>
-      <div class="shop-row col">
-        <div class="act-option-head">
-          <span class="shop-lbl">活动关卡</span>
-        </div>
-        <div class="dd-slot act-scene-slot"><div class="dd-loading">加载中…</div></div>
-      </div>
-      <div class="shop-row col">
-        <span class="shop-lbl">队伍</span>
-        <div class="dd-slot act-team-slot"><div class="dd-loading">加载中…</div></div>
+        <div class="act-reward-feedback" role="status"></div>
       </div>
       <div class="act-battle-only">
-        <div class="shop-row col">
-          <span class="shop-lbl">助战好友</span>
-          <div class="act-support-slot"><div class="dd-loading">加载中…</div></div>
+        <div class="settings-row act-progress-only">
+          <div class="settings-row-copy"><b>活动</b><div class="act-option-update" role="status"></div></div>
+          <div class="settings-row-content dd-slot act-family-slot"><div class="dd-loading">加载中…</div></div>
         </div>
-        <div class="shop-row">
-          <span class="shop-lbl">扫荡次数</span>
+        <div class="settings-row act-sweep-only">
+          <div class="settings-row-copy"><b>活动关卡</b><div class="act-option-update" role="status"></div></div>
+          <div class="settings-row-content dd-slot act-scene-slot"><div class="dd-loading">加载中…</div></div>
+        </div>
+        <div class="settings-row">
+          <div class="settings-row-copy"><b>队伍</b></div>
+          <div class="settings-row-content dd-slot act-team-slot"><div class="dd-loading">加载中…</div></div>
+        </div>
+        <div class="settings-row">
+          <div class="settings-row-copy" id="act-support-label-${t.id}"><b>助战好友</b></div>
+          <div class="settings-row-content" role="group" aria-labelledby="act-support-label-${t.id}">${supportSelectionHTML(`act-${t.id}`)}</div>
+        </div>
+        <div class="settings-row act-sweep-only">
+          <label class="settings-row-copy" for="act-count-${t.id}"><b>扫荡次数</b></label>
           <div class="count-box">
             <button type="button" class="count-btn" data-d="-1" aria-label="减少扫荡次数"><svg aria-hidden="true"><use href="#ui-minus"></use></svg></button>
-            <input type="text" inputmode="numeric" class="count-in act-count" value="${cfg.count}">
+            <input type="number" inputmode="numeric" min="1" max="999" step="1" class="count-in act-count" id="act-count-${t.id}" value="${cfg.count}">
             <span class="count-unit">次</span>
             <button type="button" class="count-btn" data-d="1" aria-label="增加扫荡次数"><svg aria-hidden="true"><use href="#ui-plus"></use></svg></button>
           </div>
         </div>
-        <label class="quick-ticket-toggle target-score-toggle act-quick-row">
-          <input type="checkbox" role="switch" class="act-quick" ${cfg.quick ? "checked" : ""}>
-          <span class="target-score-switch" aria-hidden="true"></span>
-          <span>使用快速战斗券</span>
-        </label>
-        ${saleSwitchHTML(cfg.autoSale)}
-        <div class="act-urgent-control${cfg.urgentEnabled ? " enabled" : ""}">
-          <label class="act-urgent-toggle target-score-toggle">
-            <input type="checkbox" role="switch" class="act-urgent-enabled" ${cfg.urgentEnabled ? "checked" : ""}>
+        <div class="settings-row act-quick-row act-sweep-only">
+          <label class="settings-row-copy" for="act-quick-${t.id}"><b>使用快速战斗券</b></label>
+          <label class="target-score-toggle">
+            <input type="checkbox" role="switch" class="act-quick" id="act-quick-${t.id}" ${cfg.quick ? "checked" : ""}>
             <span class="target-score-switch" aria-hidden="true"></span>
-            <span>自动清理紧急任务</span>
           </label>
-          <div class="act-urgent-modes${cfg.urgentEnabled ? "" : " hidden"}" role="group" aria-label="紧急任务特化类型，可多选">
-            <div class="act-urgent-option${cfg.urgentSpecializations.includes("gold") ? " selected" : ""}">
-              <label class="act-urgent-choice">
-                <input type="checkbox" data-urgent-mode="gold" ${cfg.urgentSpecializations.includes("gold") ? "checked" : ""}>
-                ${checkboxUIHTML()}
-                <span>金币特化</span>
+        </div>
+        <div class="settings-row">
+          <label class="settings-row-copy" for="act-sale-${t.id}"><b>装备自动分解</b></label>
+          <label class="target-score-toggle">
+            <input type="checkbox" role="switch" class="auto-equipment-sale" id="act-sale-${t.id}" ${cfg.autoSale ? "checked" : ""}>
+            <span class="target-score-switch" aria-hidden="true"></span>
+          </label>
+        </div>
+        <div class="act-urgent-control act-sweep-only">
+          <div class="settings-row">
+            <label class="settings-row-copy" for="act-urgent-${t.id}"><b>清理紧急任务</b></label>
+            <label class="target-score-toggle">
+              <input type="checkbox" role="switch" class="act-urgent-enabled" id="act-urgent-${t.id}" aria-controls="act-urgent-modes-${t.id}" ${cfg.urgentEnabled ? "checked" : ""}>
+              <span class="target-score-switch" aria-hidden="true"></span>
+            </label>
+          </div>
+          <div class="act-urgent-modes${cfg.urgentEnabled ? "" : " hidden"}" id="act-urgent-modes-${t.id}" role="group" aria-label="紧急任务特化类型，可多选">
+            ${urgentModes.map(([mode, name, task]) => `<div class="settings-row act-urgent-option">
+              <div class="settings-row-copy act-urgent-copy">
+                <label for="act-urgent-${mode}-${t.id}"><b>${name}</b></label>
+                <button type="button" class="act-urgent-help" data-urgent-help="${mode}" aria-label="查看${name}说明" aria-expanded="false" aria-controls="act-urgent-help-${mode}-${t.id}">
+                  <svg aria-hidden="true"><use href="#ui-circle-help"></use></svg>
+                </button>
+                <small class="hidden" id="act-urgent-help-${mode}-${t.id}" data-urgent-help-text="${mode}">发现${task}时立即完成；其它任务最多暂存两个以提高目标出现概率，本轮活动结束后统一清理。</small>
+              </div>
+              <label class="target-score-toggle">
+                <input type="checkbox" role="switch" data-urgent-mode="${mode}" id="act-urgent-${mode}-${t.id}" ${cfg.urgentSpecializations.includes(mode) ? "checked" : ""}>
+                <span class="target-score-switch" aria-hidden="true"></span>
               </label>
-              <button type="button" class="act-urgent-help" data-urgent-help="gold" aria-label="查看金币特化说明" aria-expanded="false" title="查看说明">
-                <svg aria-hidden="true"><use href="#ui-circle-help"></use></svg>
-              </button>
-              <p class="act-urgent-help-text hidden" data-urgent-help-text="gold">发现赏金任务时立即完成；其它任务最多暂存两个以提高目标出现概率，本轮活动结束后统一清理。</p>
-            </div>
-            <div class="act-urgent-option${cfg.urgentSpecializations.includes("catalyst") ? " selected" : ""}">
-              <label class="act-urgent-choice">
-                <input type="checkbox" data-urgent-mode="catalyst" ${cfg.urgentSpecializations.includes("catalyst") ? "checked" : ""}>
-                ${checkboxUIHTML()}
-                <span>催化剂特化</span>
-              </label>
-              <button type="button" class="act-urgent-help" data-urgent-help="catalyst" aria-label="查看催化剂特化说明" aria-expanded="false" title="查看说明">
-                <svg aria-hidden="true"><use href="#ui-circle-help"></use></svg>
-              </button>
-              <p class="act-urgent-help-text hidden" data-urgent-help-text="catalyst">发现催化剂任务时立即完成；其它任务最多暂存两个以提高目标出现概率，本轮活动结束后统一清理。</p>
-            </div>
+            </div>`).join("")}
           </div>
         </div>
+        <div class="story-panel-actions"><button type="button" class="btn primary act-start">▶ 开始扫荡</button></div>
+        <div class="sweep-summary" id="actSummary-${t.id}"></div>
       </div>
-      <button type="button" class="btn primary act-start act-battle-only">▶ 开始扫荡</button>
-      <div class="sweep-summary act-battle-only" id="actSummary-${t.id}"></div>
       <div class="act-progress-status hidden" aria-live="polite"></div>
       <div class="act-battle-progress abyss-battle-progress hidden" aria-label="活动战斗进度"></div>
     </div>
@@ -4857,14 +5779,10 @@ function updateActivityMode(id) {
     button.disabled = false;
     button.classList.remove("task-stop-button");
   }
-  if (!busy) button.disabled = !root.dataset.loaded || (!!getActCfg().supportCuid && !root.dataset.supportsLoaded);
-  const loading = rewards ? !!root.dataset.rewardsLoading : !!(root.dataset.loading || root.dataset.supportsLoading);
-  const refresh = root.querySelector(".act-options-refresh");
-  refresh.disabled = busy || loading;
-  refresh.classList.toggle("loading", loading);
+  if (!busy) button.disabled = !root.dataset.loaded;
   root.querySelectorAll("[data-act-reward]").forEach((button) => {
     const kind = button.dataset.actReward;
-    button.disabled = busy || root.dataset.rewardsLoading === "1";
+    button.disabled = busy || root.dataset.rewardsLoading === "1" || !actRewardState[activeAccount];
     button.textContent = actRewarding[activeAccount] === kind ? "领取中…" : kind === "story" ? "领取故事奖励" : "领取成就奖励";
     const state = actRewardState[activeAccount]?.[kind];
     if (kind === "achievement") {
@@ -4901,9 +5819,10 @@ function updateActivityMode(id) {
       }
     }
   });
-  root.querySelectorAll(".dd-slot, .act-support-slot").forEach((node) => {
-    node.inert = !!(running || actRunning[activeAccount]);
+  root.querySelectorAll(".dd-slot, .act-option-update, .act-reward-feedback").forEach((node) => {
+    node.inert = busy;
   });
+  root.querySelector(".support-open").disabled = busy;
   const status = root.querySelector(".act-progress-status");
   const state = actProgressState[activeAccount];
   status.classList.toggle("hidden", !progress || !state);
@@ -4912,30 +5831,76 @@ function updateActivityMode(id) {
     status.textContent = `已通关 ${state.completed}/${state.total}${state.stageName ? ` · ${state.stageName}` : ""}${wave} · ${state.detail || ""}`;
   }
   const battle = progress && running ? state?.battle : null;
-  const host = root.querySelector(".act-battle-progress");
-  const html = battle ? abyssBattleHTML(battle, { sceneLabel: state.stageName || "",
-    waveLabel: `第 ${Number(battle.wave) + 1} 波` }) : "";
-  if (host._battleHTML !== html) {
-    host.innerHTML = html;
-    host._battleHTML = html;
+  renderStoryBattle(root.querySelector(".act-battle-progress"), battle, state?.stageName);
+}
+
+function showOptionLoadFeedback(container, message, retry, compact = false) {
+  container.replaceChildren();
+  if (!message) return;
+  const feedback = document.createElement("div");
+  if (!retry) {
+    feedback.className = "dd-loading";
+    feedback.textContent = message;
+    container.append(feedback);
+    return;
   }
-  host.classList.toggle("hidden", !battle);
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "act-options-retry";
+  button.textContent = compact ? `${message} · 重试` : "重试";
+  button.addEventListener("click", retry);
+  if (compact) {
+    container.append(button);
+  } else {
+    feedback.className = "act-load-error";
+    const label = document.createElement("span");
+    label.textContent = message;
+    button.setAttribute("aria-label", `${message} · 重试`);
+    feedback.append(label, button);
+    container.append(feedback);
+  }
+}
+
+function reloadActivityAfterStateChange(email, id = "activity_scene") {
+  setAccountOptionCache(`activity:${id}`, null, email);
+  if (email !== activeAccount) return;
+  const root = $(`act-${id}`);
+  if (root?._activityAccount !== email) return;
+  root.dataset.stagesStale = "1";
+  if (root.querySelector(".shop-body").classList.contains("hidden")) return;
+  if (getActCfg().mode === "rewards") {
+    root.dataset.rewardsStale = "1";
+    void loadActivityRewards(id);
+  } else {
+    void loadActivityStages(id);
+  }
 }
 
 async function loadActivityRewards(id) {
   const root = $(`act-${id}`);
   const email = activeAccount;
-  if (!root || root.dataset.rewardsLoading === "1") return;
+  if (!root || root.dataset.rewardsLoading === "1" || actRewarding[email]) return;
+  delete root.dataset.rewardsStale;
   root.dataset.rewardsLoading = "1";
+  const feedback = root.querySelector(".act-reward-feedback");
+  showOptionLoadFeedback(feedback, actRewardState[email] && !feedback.childElementCount ? "" : "加载中…");
   updateActivityMode(id);
   try {
     const state = await api(`/api/activity/rewards/options?account=${encodeURIComponent(email)}`);
+    if (activeAccount !== email || !root.isConnected || root.dataset.rewardsStale) return;
     actRewardState[email] = state;
+    showOptionLoadFeedback(feedback, "");
   } catch (error) {
+    if (activeAccount !== email || !root.isConnected || root.dataset.rewardsStale) return;
+    showOptionLoadFeedback(feedback, actRewardState[email] ? "更新失败" : "加载失败", () => loadActivityRewards(id));
     logTo(email, `加载活动奖励失败：${error.message}`, "err");
   } finally {
     delete root.dataset.rewardsLoading;
-    if (activeAccount === email && root.isConnected) updateActivityMode(id);
+    if (activeAccount === email && root.isConnected) {
+      updateActivityMode(id);
+      if (root.dataset.rewardsStale && getActCfg().mode === "rewards"
+          && !root.querySelector(".shop-body").classList.contains("hidden")) void loadActivityRewards(id);
+    }
   }
 }
 
@@ -4947,23 +5912,33 @@ async function claimActivityRewards(id, kind) {
   try {
     const result = await api("/api/activity/rewards/claim", { account: email, kind });
     if (result.status) applyStatus(email, result.status, result.nextClaims);
-    if (result.rewards) actRewardState[email] = result.rewards;
+    if (result.rewards) {
+      actRewardState[email] = result.rewards;
+      if (email === activeAccount) $(`act-${id}`)?.querySelector(".act-reward-feedback")?.replaceChildren();
+    }
     logResult({ ...result, name: kind === "story" ? "活动故事奖励" : "活动成就奖励" }, "", email);
   } catch (error) {
     logTo(email, `活动奖励领取失败：${error.message}`, "err");
   } finally {
     delete actRewarding[email];
-    if (activeAccount === email) updateActivityMode(id);
+    if (activeAccount === email) {
+      updateActivityMode(id);
+      const root = $(`act-${id}`);
+      if (root?.dataset.rewardsStale && getActCfg().mode === "rewards"
+          && !root.querySelector(".shop-body").classList.contains("hidden")) void loadActivityRewards(id);
+    }
     refreshAccountStatus(email);
   }
 }
 
 function applyActivityProgress(email, snapshot) {
-  if (!snapshot) return;
+  if (!snapshot) return false;
+  const wasRunning = actProgressRunning[email];
   actProgressRunning[email] = !!(snapshot.running || actProgressRequests[email]);
   if (!actProgressRunning[email]) delete actProgressStopping[email];
   if (snapshot.progress) actProgressState[email] = snapshot.progress;
   if (activeAccount === email) updateActivityMode("activity_scene");
+  return !!wasRunning && !actProgressRunning[email];
 }
 
 async function runActivityProgress(id) {
@@ -5000,51 +5975,316 @@ async function runActivityProgress(id) {
     actProgressRunning[email] = false;
     delete actProgressStopping[email];
     if (email === activeAccount) updateActivityMode(id);
+    reloadActivityAfterStateChange(email, id);
     refreshAccountStatus(email);
   }
 }
 
-// 助战好友卡片（信息页 hero-card 风格：圆头像+名，附 UID）。选中高亮。
-// fav=已收藏（星标实心）；offline=收藏夹里但当前不在助战列表（用存档快照打）。
-function supportCardHTML(f, selected, fav = false, offline = false) {
-  const h = f.hero || {};
-  const init = (h.name || h.id || "?").slice(0, 1);
-  const av = h.avatar
-    ? `<img src="${h.avatar}" alt="" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'hero-ph',textContent:'${init}'}))">`
-    : `<span class="hero-ph">${init}</span>`;
-  const lv = h.level != null ? `<span class="hero-lv">${h.level}</span>` : "";
-  // 潜能字形（同信息页团员卡：右下角角标）。imprint=0 的不挂。
-  const grade = h.grade
-    ? `<img class="hero-grade" src="${GRADE_ICON}${h.grade}.png" alt="${h.grade}" title="潜能 ${h.grade}">` : "";
-  const star = `<button type="button" class="sup-star${fav ? " on" : ""}" data-cuid="${f.cuid}"
-    title="${fav ? "取消收藏" : "加入收藏夹"}">${fav ? "★" : "☆"}</button>`;
-  const off = offline ? `<span class="sup-off" title="当前不在助战列表，将使用收藏时保存的数据">存档</span>` : "";
-  return `<div class="sup-card${selected ? " sel" : ""}" data-cuid="${f.cuid}">
-    <div class="hero-pic">${av}${lv}${grade}</div>
-    <div class="sup-meta">
-      <div class="sup-name"><span class="sup-nm">${f.name || "(无名)"}</span>${off}</div>
-      <div class="sup-uid">UID ${f.cuid}</div>
-      <div class="sup-hero">${h.name || h.id || ""}</div>
-    </div>
-    ${star}
+function supportIdentityHTML(f, badge = "") {
+  const cuid = filterEscape(f.cuid);
+  const name = filterEscape(f.name || "无名");
+  return `${heroPortraitHTML(f.hero || {})}
+    <span class="sup-meta">
+      <span class="sup-name"><span class="sup-nm">${name}</span>${badge}</span>
+      <span class="sup-uid">UID ${cuid}</span>
+    </span>`;
+}
+
+function supportCardHTML(f, selected, fav = false) {
+  const cuid = filterEscape(f.cuid);
+  const name = filterEscape(f.name || "无名");
+  const starLabel = fav ? "取消收藏" : "加入收藏夹";
+  const off = fav && !f.online ? `<span class="sup-off" title="当前不在助战列表，将使用收藏时保存的数据">存档</span>` : "";
+  return `<div class="sup-card${selected ? " sel" : ""}" data-cuid="${cuid}">
+    <button type="button" class="sup-pick" aria-label="选择 ${name}，UID ${cuid}" aria-pressed="${selected}">
+      ${supportIdentityHTML(f, off)}
+    </button>
+    <button type="button" class="sup-star${fav ? " on" : ""}" aria-label="${starLabel} ${name}" title="${starLabel}" aria-pressed="${fav}">${fav ? "★" : "☆"}</button>
   </div>`;
 }
+
+function supportSelectionHTML(id) {
+  return `<div class="support-selection">
+    <span class="support-current" aria-live="polite">未选择</span>
+    <button type="button" class="mini support-open" aria-haspopup="dialog" aria-controls="${id}-support-dialog">
+      <span class="support-open-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#ui-support-swap"></use></svg><span class="support-open-spinner"></span></span>
+      <span class="support-open-label" aria-live="polite">选择</span>
+    </button>
+    <dialog class="support-dialog" id="${id}-support-dialog" aria-labelledby="${id}-support-title">
+      <h3 id="${id}-support-title">选择助战好友</h3>
+      <div class="support-status" role="status"></div>
+      <div class="support-list"></div>
+      <footer><button type="button" class="mini support-confirm" autofocus>确认</button></footer>
+    </dialog>
+  </div>`;
+}
+
+function supportSelectionLabel({ cuid, name }) {
+  return cuid ? name || `UID ${cuid}` : "不使用助战";
+}
+
+function findSupport(options, cuid) {
+  if (!cuid) return;
+  const matches = entry => String(entry.cuid) === String(cuid);
+  return options?.favorites.find(matches) || options?.supports.find(matches);
+}
+
+const BATTLE_SUPPORT_FRESH_MS = 10_000;
+const BATTLE_SUPPORT_LOAD = "battleSupportLoad";
+
+function loadBattleSupports(email, maxAge) {
+  let state = accountOptionCache(BATTLE_SUPPORT_LOAD, email);
+  if (!state) {
+    state = { pending: null, loadedAt: null };
+    setAccountOptionCache(BATTLE_SUPPORT_LOAD, state, email);
+  }
+  if (state.pending) return state.pending;
+  const cached = accountOptionCache("battleSupports", email);
+  if (cached && state.loadedAt !== null && Date.now() - state.loadedAt < maxAge) return Promise.resolve(cached);
+
+  state.loadedAt = null;
+  const publish = data => {
+    if (activeAccount === email && accountOptionCache(BATTLE_SUPPORT_LOAD, email) === state) {
+      window.dispatchEvent(new CustomEvent("lucima:support-list-change", { detail: data }));
+    }
+  };
+  let currentData;
+  state.pending = api(`/api/activity/supports?account=${encodeURIComponent(email)}`).then(data => {
+    if (accountOptionCache(BATTLE_SUPPORT_LOAD, email) === state) {
+      setAccountOptionCache("battleSupports", data, email);
+      state.loadedAt = Date.now();
+      currentData = data;
+    }
+    return data;
+  }).catch(error => {
+    logTo(email, `加载好友助战失败：${error.message}`, "err");
+    throw error;
+  }).finally(() => {
+    state.pending = null;
+    publish(currentData);
+  });
+  publish();
+  return state.pending;
+}
+
+function bindSupportPicker(root, getSelection, setSelection) {
+  const email = activeAccount;
+  const trigger = root.querySelector(".support-open");
+  const current = root.querySelector(".support-current");
+  const dialog = root.querySelector(".support-dialog");
+  const status = dialog.querySelector(".support-status");
+  const list = dialog.querySelector(".support-list");
+  let request;
+  let draftCuid = "";
+  let loaded = false;
+  let backdropPress = false;
+  const recentKey = `${root.id}:recentSupport`;
+  let initialSupports = accountOptionCache("battleSupports", email);
+  let savedFavorites = null;
+  let displayedOptions;
+  const pickerOptions = () => accountOptionCache("battleSupports", email) || { supports: [], favorites: savedFavorites || [] };
+
+  const isCurrent = () => root.isConnected && activeAccount === email;
+  const updateCurrent = () => {
+    const selection = getSelection();
+    const visible = !!selection.cuid && (savedFavorites !== null || !!findSupport(initialSupports, selection.cuid));
+    current.classList.toggle("has-support", visible);
+    current.innerHTML = visible ? supportIdentityHTML(selection) : "未选择";
+    current.title = visible ? supportSelectionLabel(selection) : "";
+  };
+  const select = entry => {
+    const next = entry ? { cuid: String(entry.cuid), name: entry.name || "", hero: entry.hero || null }
+      : { cuid: "", name: "", hero: null };
+    const previous = getSelection();
+    if (JSON.stringify({ cuid: String(previous.cuid || ""), name: previous.name || "", hero: previous.hero || null }) !== JSON.stringify(next)) {
+      setSelection(next);
+    }
+    updateCurrent();
+  };
+  const render = ({ supports, favorites }) => {
+    displayedOptions = { supports, favorites };
+    const favoriteIds = new Set(favorites.map(friend => String(friend.cuid)));
+    const group = (title, entries, favorite, empty) => `<section>
+      <h4 class="sup-group">${title}</h4>
+      ${entries.length ? `<div class="sup-friends">${entries.map(friend => supportCardHTML(friend, String(friend.cuid) === draftCuid, favorite)).join("")}</div>`
+        : `<p class="sup-empty">${empty}</p>`}
+    </section>`;
+    const available = supports.filter(friend => !favoriteIds.has(String(friend.cuid)));
+    const recent = accountOptionCache(recentKey, email);
+    const recentIndex = available.findIndex(friend => String(friend.cuid) === recent);
+    if (recentIndex > 0) available.unshift(...available.splice(recentIndex, 1));
+    list.innerHTML = group("收藏好友", favorites, true, "暂无收藏好友") +
+      group("助战列表", available, false, supports.length ? "列表中的好友均已收藏" : "暂无可选助战好友");
+  };
+  const syncSelection = data => {
+    const cuid = String(getSelection().cuid || "");
+    if (!cuid) return;
+    const entry = findSupport(data, cuid);
+    if (!entry) {
+      setAccountOptionCache(recentKey, cuid, email);
+      if (draftCuid === cuid) draftCuid = "";
+    }
+    select(entry);
+  };
+  const showLoading = loading => {
+    trigger.classList.toggle("loading", loading);
+    trigger.querySelector(".support-open-label").textContent = loading ? "加载中" : "选择";
+  };
+  root._syncBattleSupports = data => {
+    if (!isCurrent()) return;
+    showLoading(!!accountOptionCache(BATTLE_SUPPORT_LOAD, email)?.pending);
+    if (data && savedFavorites !== null) {
+      savedFavorites = data.favorites;
+      syncSelection(data);
+    }
+  };
+  const showCached = () => {
+    const data = pickerOptions();
+    loaded = savedFavorites !== null || !!accountOptionCache("battleSupports", email);
+    render(data);
+  };
+  const load = async (force = false) => {
+    request?.abort();
+    const attempt = new AbortController();
+    request = attempt;
+    showCached();
+    status.textContent = "正在加载好友助战…";
+    try {
+      const data = await loadBattleSupports(email, force ? 0 : Infinity);
+      if (attempt.signal.aborted || !dialog.open || !isCurrent()) return;
+      loaded = true;
+      if (!findSupport(data, draftCuid)) draftCuid = "";
+      status.textContent = "";
+      render(data);
+    } catch (error) {
+      if (attempt.signal.aborted || !dialog.open || !isCurrent()) return;
+      status.innerHTML = '<div class="act-load-error"><span>助战加载失败</span><button type="button" class="act-options-retry">重试</button></div>';
+      status.querySelector("button").addEventListener("click", () => void load(true));
+    } finally {
+      if (request === attempt) request = null;
+    }
+  };
+
+  updateCurrent();
+  trigger.addEventListener("click", () => {
+    if (!isCurrent() || dialog.open) return;
+    draftCuid = String(getSelection().cuid || "");
+    loaded = false;
+    backdropPress = false;
+    dialog.showModal();
+    void load();
+  });
+  const confirm = () => {
+    if (loaded && isCurrent()) {
+      const entry = findSupport(displayedOptions, draftCuid);
+      if (entry) setAccountOptionCache(recentKey, null, email);
+      select(entry);
+    }
+    dialog.close();
+  };
+  dialog.querySelector(".support-confirm").addEventListener("click", confirm);
+  const isBackdrop = event => {
+    if (event.target !== dialog) return false;
+    const { left, top, right, bottom } = dialog.getBoundingClientRect();
+    return event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom;
+  };
+  dialog.addEventListener("pointerdown", event => { backdropPress = isBackdrop(event); });
+  dialog.addEventListener("click", event => {
+    if (backdropPress && isBackdrop(event)) confirm();
+    backdropPress = false;
+  });
+  dialog.addEventListener("close", () => {
+    if (!dialog.open) request?.abort();
+  });
+  list.addEventListener("click", async event => {
+    const card = event.target.closest(".sup-card");
+    if (!card || !isCurrent()) return;
+    const cuid = card.dataset.cuid;
+    if (event.target.closest(".sup-pick")) {
+      if (!findSupport(displayedOptions, cuid)) return;
+      draftCuid = draftCuid === cuid ? "" : cuid;
+      for (const row of list.querySelectorAll(".sup-card")) {
+        const selected = row.dataset.cuid === draftCuid;
+        row.classList.toggle("sel", selected);
+        row.querySelector(".sup-pick").setAttribute("aria-pressed", String(selected));
+      }
+      return;
+    }
+    const star = event.target.closest(".sup-star");
+    if (!star) return;
+    const remove = star.classList.contains("on");
+    star.disabled = true;
+    try {
+      const path = remove ? "/api/support/unfavorite" : "/api/support/favorite";
+      const result = await api(path, { account: email, cuid });
+      const data = pickerOptions();
+      data.favorites = data.favorites.filter(friend => String(friend.cuid) !== cuid);
+      if (!remove) {
+        data.favorites.push(result.favorite);
+        data.favorites.sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
+      }
+      if (!isCurrent()) return;
+      savedFavorites = data.favorites;
+      window.dispatchEvent(new CustomEvent("lucima:support-list-change", { detail: data }));
+      if (draftCuid === cuid && !findSupport(data, cuid)) draftCuid = "";
+      if (dialog.open) {
+        if (!request) status.textContent = "";
+        render(data);
+        list.querySelector(`.sup-card[data-cuid="${CSS.escape(cuid)}"] .sup-star`)?.focus({ preventScroll: true });
+      }
+    } catch (error) {
+      if (dialog.open && isCurrent()) status.textContent = "更新收藏失败，请重试";
+      logTo(email, `收藏助战失败：${error.message}`, "err");
+    } finally {
+      star.disabled = false;
+    }
+  });
+  return {
+    installFavorites(favorites) {
+      const first = savedFavorites === null;
+      savedFavorites = favorites;
+      syncSelection(first ? { supports: initialSupports?.supports || [], favorites } : pickerOptions());
+      if (first) syncSelection(pickerOptions());
+      if (dialog.open && request) showCached();
+    },
+    preload() {
+      if (!isCurrent()) return;
+      if (savedFavorites === null) initialSupports = accountOptionCache("battleSupports", email);
+      root._syncBattleSupports();
+      void loadBattleSupports(email, BATTLE_SUPPORT_FRESH_MS).catch(() => {});
+    },
+    resume: root._syncBattleSupports,
+  };
+}
+
+window.addEventListener("lucima:account-change", () => {
+  document.querySelectorAll(".support-dialog[open]").forEach(dialog => dialog.close());
+});
+window.addEventListener("lucima:support-list-change", event => {
+  $("main_story")?._syncBattleSupports?.(event.detail);
+  document.querySelector("[data-activity-task]")?._syncBattleSupports?.(event.detail);
+});
 
 async function bindActivityWidget(id) {
   const root = $(`act-${id}`);
   if (!root) return;
+  root._activityAccount = activeAccount;
   const body = root.querySelector(".shop-body");
   const toggle = root.querySelector(".act-toggle");
   const renderAchievements = () => updateActivityMode(id);
   bindAccountPanel(root.querySelector(".act-achievement-toggle"), root.querySelector(".act-achievement-table"),
-    `manual:${id}:achievements`, { label: "成就任务", onOpen: renderAchievements, onRestore: renderAchievements });
-  const sceneRow = root.querySelector(".act-scene-slot").closest(".shop-row");
-  const countRow = root.querySelector(".act-count").closest(".shop-row");
-  [sceneRow, countRow, root.querySelector(".act-quick-row"), root.querySelector(".act-urgent-control")]
-    .forEach((node) => node.classList.add("act-sweep-only"));
-  [root.querySelector(".act-team-slot"), root.querySelector(".act-support-slot")]
-    .forEach((node) => node.closest(".shop-row").classList.add("act-battle-only"));
-  const loadTab = () => getActCfg().mode === "rewards" ? loadActivityRewards(id) : loadActivityOptions(id);
+    `manual:${id}:achievements`, { label: "详情", onOpen: renderAchievements, onRestore: renderAchievements });
+  const supportPicker = bindSupportPicker(root, () => {
+    const { supportCuid: cuid, supportName: name, supportHero: hero } = getActCfg();
+    return { cuid, name, hero };
+  }, ({ cuid, name, hero }) => setActCfg({ supportCuid: cuid, supportName: name, supportHero: hero }));
+  root._installSupportFavorites = supportPicker.installFavorites;
+  const loadTab = (preload = true) => {
+    if (getActCfg().mode === "rewards") return loadActivityRewards(id);
+    if (preload) supportPicker.preload();
+    else supportPicker.resume();
+    return loadActivityStages(id);
+  };
   root.querySelectorAll("[data-act-mode]").forEach((button) => button.addEventListener("click", () => {
     if (actRunning[activeAccount] || actProgressRunning[activeAccount] || actRewarding[activeAccount]) return;
     setActCfg({ mode: button.dataset.actMode });
@@ -5052,12 +6292,8 @@ async function bindActivityWidget(id) {
     void loadTab();
   }));
   updateActivityMode(id);
-  bindAccountPanel(toggle, body, `manual:${id}`, { onOpen: loadTab, onRestore: loadTab });
+  bindAccountPanel(toggle, body, `manual:${id}`, { onOpen: loadTab, onRestore: () => loadTab(false) });
 
-  root.querySelector(".act-options-refresh").addEventListener("click", () => {
-    if (getActCfg().mode === "rewards") void loadActivityRewards(id);
-    else void loadActivityOptions(id, true);
-  });
   root.querySelectorAll("[data-act-reward]").forEach((button) => button.addEventListener("click", () => {
     void claimActivityRewards(id, button.dataset.actReward);
   }));
@@ -5076,18 +6312,15 @@ async function bindActivityWidget(id) {
   const quick = root.querySelector(".act-quick");
   if (quick) quick.addEventListener("change", () => setActCfg({ quick: quick.checked }));
 
-  const urgentControl = root.querySelector(".act-urgent-control");
   const urgentToggle = root.querySelector(".act-urgent-enabled");
   const urgentModes = root.querySelector(".act-urgent-modes");
   urgentToggle.addEventListener("change", () => {
-    urgentControl.classList.toggle("enabled", urgentToggle.checked);
     urgentModes.classList.toggle("hidden", !urgentToggle.checked);
     if (!urgentToggle.checked) closeActivityUrgentHelp(root);
     setActCfg({ urgentEnabled: urgentToggle.checked });
   });
   root.querySelectorAll("[data-urgent-mode]").forEach((input) => {
     input.addEventListener("change", () => {
-      input.closest(".act-urgent-option")?.classList.toggle("selected", input.checked);
       const modes = [...root.querySelectorAll("[data-urgent-mode]:checked")]
         .map((item) => item.dataset.urgentMode);
       setActCfg({ urgentSpecializations: modes });
@@ -5099,7 +6332,6 @@ async function bindActivityWidget(id) {
       const willOpen = text?.classList.contains("hidden");
       closeActivityUrgentHelp(root);
       if (willOpen && text) {
-        button.closest(".act-urgent-option")?.classList.add("help-open");
         text.classList.remove("hidden");
         button.setAttribute("aria-expanded", "true");
       }
@@ -5120,27 +6352,32 @@ async function bindActivityWidget(id) {
   }
 }
 
-function loadActivityOptions(id, refresh = false) {
-  return Promise.all([loadActivityStages(id, refresh), loadActivitySupports(id, refresh)]);
-}
-
 async function loadActivityStages(id, refresh = false) {
   const root = $(`act-${id}`);
+  refresh ||= !!root?.dataset.stagesStale;
   if (!root || root.dataset.loading || (root.dataset.loaded && !refresh)) return;
+  delete root.dataset.stagesStale;
   const sceneSlot = root.querySelector(".act-scene-slot");
+  const familySlot = root.querySelector(".act-family-slot");
   const teamSlot = root.querySelector(".act-team-slot");
+  const updates = root.querySelectorAll(".act-option-update");
   const email = activeAccount;
   const cacheKey = `activity:${id}`;
   const cached = !refresh && accountOptionCache(cacheKey, email);
+  if (!root.dataset.loaded) {
+    for (const slot of [sceneSlot, familySlot, teamSlot]) showOptionLoadFeedback(slot, "加载中…");
+  }
+  for (const update of updates) {
+    if (update.childElementCount) showOptionLoadFeedback(update, "加载中…");
+  }
   root.dataset.loading = "1";
   updateActivityMode(id);
   try {
     const options = cached || await api("/api/activity/options");
-    if (activeAccount !== email || !root.isConnected) return false;
+    if (activeAccount !== email || !root.isConnected || root.dataset.stagesStale) return false;
     if (!cached) setAccountOptionCache(cacheKey, options, email);
-    const { scenes = [], teams = [], activities = [] } = options;
+    const { scenes = [], teams = [], activities = [], supportFavorites = [] } = options;
     const cfg = getActCfg();
-    const familySlot = root.querySelector(".act-family-slot");
     const family = activities.some((a) => a.id === cfg.family) ? cfg.family : activities[0]?.id || "";
     setActCfg({ family });
     familySlot.innerHTML = dropdownHTML("act-family", activities.length
@@ -5165,135 +6402,28 @@ async function loadActivityStages(id, refresh = false) {
     bindDropdown(sceneSlot.querySelector(".dropdown"), (v) => setActCfg({ sceneId: v }));
     bindDropdown(teamSlot.querySelector(".dropdown"), (v) => setActCfg({ teamId: v }));
 
+    root._installSupportFavorites(supportFavorites);
+    for (const update of updates) showOptionLoadFeedback(update, "");
     root.dataset.loaded = "1";
     return true;
   } catch (e) {
-    if (activeAccount !== email || !root.isConnected) return false;
-    delete root.dataset.loaded;
-    sceneSlot.innerHTML = `<div class="act-load-error"><span>加载失败</span><button type="button" class="act-options-retry">重新加载</button></div>`;
-    teamSlot.innerHTML = `<div class="dd-loading err">等待重新加载</div>`;
-    const familySlot = root.querySelector(".act-family-slot");
-    familySlot.innerHTML = `<div class="act-load-error"><span>加载失败</span><button type="button" class="act-options-retry">重新加载</button></div>`;
-    familySlot.querySelector(".act-options-retry").addEventListener("click", () => loadActivityStages(id, true));
-    sceneSlot.querySelector(".act-options-retry").addEventListener("click", () => loadActivityStages(id, true));
+    if (activeAccount !== email || !root.isConnected || root.dataset.stagesStale) return false;
+    const retry = () => loadActivityStages(id, true);
+    if (root.dataset.loaded) {
+      for (const update of updates) showOptionLoadFeedback(update, "更新失败", retry, true);
+    } else {
+      for (const slot of [sceneSlot, familySlot]) showOptionLoadFeedback(slot, "加载失败", retry);
+      teamSlot.innerHTML = '<div class="dd-loading err">等待重新加载</div>';
+    }
     log(`加载活动关卡选项失败：${e.message}`, "err");
     return false;
   } finally {
     delete root.dataset.loading;
-    if (activeAccount === email && root.isConnected) updateActivityMode(id);
-  }
-}
-
-// 助战选择区：收藏夹 + 助战列表两组 + "不使用助战"。点选即存 supportCuid。
-// 收藏夹按账号存（后端 settings.json 的 accounts[email].support_favs），收藏过的人
-// 只出现在收藏组、不在下面重复。最近一次拉到的选项缓存下来，星标增删后可就地重渲染
-// 而不用重发请求；缓存按账号分键，换号不会串用上一个号的收藏夹。
-async function loadActivitySupports(id, refresh = false) {
-  const root = $(`act-${id}`);
-  if (!root || root.dataset.supportsLoading || (root.dataset.supportsLoaded && !refresh)) return;
-  const email = activeAccount;
-  const key = `activitySupports:${id}`;
-  const slot = root.querySelector(".act-support-slot");
-  const showStatus = (failed) => {
-    slot.innerHTML = `<div class="${failed ? "act-load-error" : "dd-loading"}"><span>${failed ? "助战加载失败" : "正在加载好友助战…"}</span>
-      ${failed ? '<button type="button" class="act-options-retry">重试</button>' : ''}
-      ${getActCfg().supportCuid ? '<button type="button" class="btn ghost act-support-skip">不使用助战</button>' : ''}</div>`;
-    slot.querySelector(".act-options-retry")?.addEventListener("click", () => loadActivitySupports(id, true));
-    slot.querySelector(".act-support-skip")?.addEventListener("click", () => {
-      setActCfg({ supportCuid: "" });
-      showStatus(failed);
+    if (activeAccount === email && root.isConnected) {
       updateActivityMode(id);
-    });
-  };
-  root.dataset.supportsLoading = "1";
-  delete root.dataset.supportsLoaded;
-  try {
-    const cached = !refresh && accountOptionCache(key, email);
-    if (!cached) showStatus(false);
-    updateActivityMode(id);
-    const data = cached || await api("/api/activity/supports");
-    if (activeAccount !== email || !root.isConnected) return;
-    renderSupportPicker(id, data.supports, data.favorites);
-    setAccountOptionCache(key, data, email);
-    root.dataset.supportsLoaded = "1";
-  } catch (error) {
-    if (activeAccount !== email || !root.isConnected) return;
-    setAccountOptionCache(key, null, email);
-    showStatus(true);
-    logTo(email, `加载好友助战失败：${error.message}`, "err");
-  } finally {
-    delete root.dataset.supportsLoading;
-    if (activeAccount === email && root.isConnected) updateActivityMode(id);
-  }
-}
-
-function renderSupportPicker(id, supports, favorites) {
-  const root = $(`act-${id}`);
-  if (!root) return;
-  const supSlot = root.querySelector(".act-support-slot");
-  const favs = favorites || [];
-  const favIds = new Set(favs.map((f) => String(f.cuid)));
-  const rest = supports.filter((f) => !favIds.has(String(f.cuid)));
-  const cfg = getActCfg();
-  // 存的 cuid 既不在收藏夹也不在助战列表则清空（好友变动/取消收藏）
-  const pickable = [...favs, ...rest].map((f) => String(f.cuid));
-  const cur = cfg.supportCuid && pickable.includes(String(cfg.supportCuid))
-    ? String(cfg.supportCuid) : "";
-  setActCfg({ supportCuid: cur });
-
-  const none = `<div class="sup-card sup-none${cur ? "" : " sel"}" data-cuid=""><div class="sup-none-txt">不使用助战</div></div>`;
-  let html = "";
-  if (favs.length) {
-    html += `<div class="sup-group">★ 收藏夹</div><div class="sup-grid">${
-      favs.map((f) => supportCardHTML(f, String(f.cuid) === cur, true, !f.online)).join("")}</div>`;
-  }
-  html += `<div class="sup-group">助战列表${favs.length ? "" : "（点 ☆ 加入收藏夹）"}</div>`;
-  html += rest.length || !favs.length
-    ? `<div class="sup-grid">${none}${rest.map((f) => supportCardHTML(f, String(f.cuid) === cur)).join("")}</div>`
-    : `<div class="sup-grid">${none}</div><div class="sup-empty">助战列表里的好友都已收藏</div>`;
-  if (!favs.length && !rest.length) {
-    html = `<div class="sup-empty">暂无可选助战好友（需先在游戏内加好友）</div>`;
-  }
-  supSlot.innerHTML = html;
-
-  supSlot.querySelectorAll(".sup-card").forEach((card) =>
-    card.addEventListener("click", () => {
-      supSlot.querySelectorAll(".sup-card").forEach((c) => c.classList.toggle("sel", c === card));
-      setActCfg({ supportCuid: card.dataset.cuid || "" });
-    })
-  );
-  // 星标：阻止冒泡（否则会连带选中该卡）
-  supSlot.querySelectorAll(".sup-star").forEach((btn) =>
-    btn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      toggleSupportFav(id, btn.dataset.cuid, btn.classList.contains("on"), btn);
-    })
-  );
-}
-
-// 星标增删。成功后就地更新缓存并重渲染（不重发 options 请求）。
-async function toggleSupportFav(id, cuid, isFav, btn) {
-  const email = activeAccount;
-  const key = `activitySupports:${id}`;
-  let favorite;
-  btn.disabled = true;
-  try {
-    if (isFav) {
-      await api("/api/support/unfavorite", { account: email, cuid });
-      logTo(email, `已从收藏夹移除助战 UID ${cuid}`);
-    } else {
-      const r = await api("/api/support/favorite", { account: email, cuid });
-      favorite = r.favorite;
-      logTo(email, `已收藏助战 ${r.favorite.name || cuid}（${r.favorite.hero?.name || ""}）`);
+      if (root.dataset.stagesStale && getActCfg().mode !== "rewards"
+          && !root.querySelector(".shop-body").classList.contains("hidden")) void loadActivityStages(id);
     }
-    const cache = accountOptionCache(key, email);
-    if (!cache) return;
-    cache.favorites = cache.favorites.filter(f => String(f.cuid) !== String(cuid));
-    if (favorite) cache.favorites = [...cache.favorites, favorite].sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
-    if (activeAccount === email && $(`act-${id}`)?.dataset.supportsLoaded) renderSupportPicker(id, cache.supports, cache.favorites);
-  } catch (e) {
-    btn.disabled = false;
-    logTo(email, `收藏助战失败：${e.message}`, "err");
   }
 }
 
@@ -5323,11 +6453,10 @@ async function runActivity(id) {
   startBtn.classList.add("task-stop-button");
   startBtn.textContent = "停止";
   const sceneName = (root.querySelector(".act-scene .dd-cur")?.textContent || cfg.sceneId).trim();
-  const supName = cfg.supportCuid
-    ? (root.querySelector(".sup-card.sel .sup-name")?.textContent || "").trim() : "";
+  const supName = cfg.supportCuid ? supportSelectionLabel({ cuid: cfg.supportCuid, name: cfg.supportName }) : "";
   const urgentModeNames = cfg.urgentSpecializations.map((mode) => mode === "catalyst" ? "催化剂特化" : "金币特化");
   const urgentModeText = urgentModeNames.length ? urgentModeNames.join("、") : "仅保留两个非目标任务";
-  logTo(email, `开始${taskName}：${sceneName} × ${cfg.count} 次${supName ? `（助战 ${supName}）` : "（无助战）"}${cfg.urgentEnabled ? `，自动清理紧急任务（${urgentModeText}）` : ""}`);
+  logTo(email, `开始${taskName}：${sceneName} × ${cfg.count} 次${supName ? `（助战 ${supName}）` : "（无助战）"}${cfg.urgentEnabled ? `，清理紧急任务（${urgentModeText}）` : ""}`);
   let batchId;
   let done = 0;
   let stopped = false;
@@ -5346,7 +6475,7 @@ async function runActivity(id) {
         urgentSpecializations, reserveUrgent: cfg.urgentEnabled, ...(batchId && {batchId}),
       });
       if (r.status) applyStatus(email, r.status, r.nextClaims);
-      if (r.precheckStop) { logTo(email, `[${taskName}] ${r.detail}，结束扫荡`, "warn"); break; }
+      if (r.precheckStop) { logTo(email, `[${taskName}] ${r.detail}`, "warn"); break; }
       logResult({ ...r, name: taskName }, `第${i}次·`, email);
       if (r.urgentCleanup) {
         logActivityUrgentResults(r.urgentCleanup, `第${i}次·紧急任务·`, email);
@@ -5391,6 +6520,7 @@ async function runActivity(id) {
       startBtn.textContent = "▶ 开始扫荡";
       updateActivityMode(id);
     }
+    if (done) reloadActivityAfterStateChange(email, id);
     refreshAccountStatus(email);
   }
 }
@@ -5407,247 +6537,26 @@ function requestActivityStop(id, email) {
   }
 }
 
-// ---------- 商店购买自定义控件（静态货架） ----------
-// 选中态按账号命名空间（各账号想买什么互不相干）：{tab, picks:{档位id: 份数}}
-const STORE_LS = "ark_store_buy_cfg";
-const storeLsKey = () => `${STORE_LS}::${activeAccount || "_"}`;
-function getStoreCfg() {
-  try {
-    const v = JSON.parse(frontendStorageGet(storeLsKey())) || {};
-    return { tab: v.tab || "", picks: (v.picks && typeof v.picks === "object") ? v.picks : {} };
-  } catch {
-    return { tab: "", picks: {} };
-  }
-}
-function setStoreCfg(patch) {
-  frontendStorageSet(storeLsKey(), JSON.stringify({ ...getStoreCfg(), ...patch }));
-}
-// 货架数据按账号缓存（展开时拉一次，切 tab 不重复请求）
-const STORE_DATA = {};   // email -> {stores, wallet}
+
 const itemIcon = (sid) => `/assets/${/^E\d{4}$/.test(String(sid)) ? 'equip' : 'items'}/${sid}.png`;
 const fmtNum2 = (n) => (n == null ? "—" : Number(n).toLocaleString("en-US"));
-const STORE_RESET_LABEL = { Day: "每日", Week: "每周", Month: "每月", Hour: "每小时" };
-
 function applyStateSyncMeta(email, data) {
   const a = ACCOUNTS[email];
   if (!a || !data) return false;
   const oldRevision = a.stateRevision;
+  if (data.stateRevision != null && data.stateRevision < oldRevision) return false;
   const oldError = a.stateSyncError;
   if (data.stateRevision != null) a.stateRevision = data.stateRevision;
   if (data.stateSyncedAt != null) a.stateSyncedAt = data.stateSyncedAt;
   a.stateSyncError = data.stateSyncError || null;
-  return (data.stateRevision != null && data.stateRevision !== oldRevision)
+  const snapshotChanged = (data.stateRevision != null && data.stateRevision !== oldRevision)
     || a.stateSyncError !== oldError;
-}
-
-async function reloadStoreAfterStateSync(email) {
-  delete STORE_DATA[email];
-  if (email !== activeAccount) return;
-  const root = $("store-store_buy");
-  if (!root || !root.dataset.loaded) return;
-  const body = root.querySelector(".shop-body");
-  if (!body || body.classList.contains("hidden")) {
-    delete root.dataset.loaded;
-    return;
+  if (snapshotChanged && !a.stateSyncError) {
+    reloadMainStoryAfterStateSync(email);
+    reloadActivityAfterStateChange(email);
+    reloadSweepAfterStateSync(email);
   }
-  await loadStoreOptions("store_buy");
-}
-
-function renderStoreWidget(t) {
-  return `<div class="shop-widget store-host" id="store-${t.id}">
-    <div class="shop-head">
-      <div class="ticon">${taskIconHTML(t.id, "🛍️")}</div>
-      <div class="tinfo"><div class="tname">${t.name}</div><div class="tdesc">${t.desc}</div></div>
-      <button type="button" class="mini store-toggle">选项 ▸</button>
-    </div>
-    <div class="shop-body hidden">
-      <div class="store-panes"><div class="dd-loading">加载中…</div></div>
-    </div>
-  </div>`;
-}
-
-async function bindStoreWidget(id) {
-  const root = $(`store-${id}`);
-  if (!root) return;
-  const body = root.querySelector(".shop-body");
-  const toggle = root.querySelector(".store-toggle");
-  bindAccountPanel(toggle, body, `manual:${id}`, { onOpen: async () => {
-    if (!root.dataset.loaded) {
-      await loadStoreOptions(id);
-      root.dataset.loaded = "1";
-    }
-  }, onRestore: async () => {
-    if (STORE_DATA[activeAccount] && !root.dataset.loaded) {
-      await loadStoreOptions(id);
-      root.dataset.loaded = "1";
-    }
-  }});
-}
-
-async function loadStoreOptions(id, refresh = false) {
-  const root = $(`store-${id}`);
-  const pane = root.querySelector(".store-panes");
-  const email = activeAccount;
-  try {
-    const data = !refresh && STORE_DATA[email] ? STORE_DATA[email] : await api("/api/store/options");
-    if (activeAccount !== email || !root.isConnected) return;
-    STORE_DATA[email] = data;
-    applyStateSyncMeta(email, data);
-    renderStorePanes(id);
-  } catch (e) {
-    if (activeAccount !== email || !root.isConnected) return;
-    pane.innerHTML = `<div class="dd-loading err">加载失败</div>`;
-    logTo(email, `加载商店货架失败：${e.message}`, "err");
-  }
-}
-
-// 勾选一档时的默认份数：能买几次就买几次（剩余额度），限购未知时按 1
-const storeDefaultQty = (g) => (g.remain != null ? Math.max(1, g.remain) : 1);
-
-// 已选商品的花费合计 {货币id: 总额}
-function storeTotals() {
-  const data = STORE_DATA[activeAccount];
-  const { picks } = getStoreCfg();
-  const sum = {};
-  let n = 0;
-  (data ? data.stores : []).forEach((s) =>
-    s.goods.forEach((g) => {
-      const q = picks[g.id] || 0;
-      if (!q) return;
-      n += q;
-      sum[g.cost.item] = (sum[g.cost.item] || 0) + g.cost.count * q;
-    })
-  );
-  return { sum, n };
-}
-
-function renderStorePanes(id) {
-  const root = $(`store-${id}`);
-  const pane = root.querySelector(".store-panes");
-  const data = STORE_DATA[activeAccount];
-  if (!data) { pane.innerHTML = `<div class="dd-loading">加载中…</div>`; return; }
-
-  const cfg = getStoreCfg();
-  const cur = data.stores.find((s) => s.id === cfg.tab) || data.stores[0];
-  const picks = cfg.picks;
-
-  const tabs = data.stores.map((s) => {
-    const c = s.goods.filter((g) => picks[g.id]).length;
-    return `<button type="button" class="b-tab ${s.id === cur.id ? "active" : ""}" data-tab="${s.id}">
-      <img src="${itemIcon(s.currency)}" alt="" loading="lazy"><span>${s.name}</span>
-      ${c ? `<span class="n">${c}</span>` : ""}</button>`;
-  }).join("");
-
-  // 同一 tab 内是否有需要"内容行 / 步进器"的卡片。有才占位，保证同排卡片里
-  // 价格药丸与状态行齐平；整 tab 都不需要时就不留空行（免得卡片凭空变高）。
-  const anyGain = cur.goods.some((g) => g.gainText);
-  const anyStep = cur.goods.some((g) => g.limit == null || g.limit > 1);
-  const cards = cur.goods.map((g) => {
-    const art = `<img class="b-art" src="${itemIcon(g.icon)}" alt="" loading="lazy">`;
-    const cost = `<span class="b-cost"><img src="${itemIcon(g.cost.item)}" alt="">${fmtNum2(g.cost.count)}</span>`;
-    // 购买状态 = 游戏内的"剩余可购次数/上限"（"购买 1/1"=还能买 1 次，"购买 0/1"=已售罄）。
-    // 售罄不置灰：照发请求，服务器拒绝时把它的原话写进日志（用户定）。
-    const cycle = STORE_RESET_LABEL[g.resetType] || "";
-    const state = g.limit != null ? `${cycle ? `${cycle}限购 · ` : "限购 · "}剩余 ${g.remain}/${g.limit}`
-      : (g.bought ? `已购 ${g.bought}` : "");
-    // 可多次购买的档给次数步进器，默认买满剩余额度；限购 1 次的不给（没得选）
-    const q = picks[g.id];
-    const multi = g.limit == null || g.limit > 1;
-    const stepper = multi ? `<div class="b-step count-box" data-gid="${g.id}">
-        <button type="button" class="count-btn" data-d="-1" aria-label="减少购买数量"><svg aria-hidden="true"><use href="#ui-minus"></use></svg></button>
-        <span class="v count-value">${q || storeDefaultQty(g)}</span>
-        <button type="button" class="count-btn" data-d="1" aria-label="增加购买数量"><svg aria-hidden="true"><use href="#ui-plus"></use></svg></button>
-      </div>` : (anyStep ? `<div class="b-step-gap"></div>` : "");
-    return `<div class="b-card ${q ? "sel" : ""}" data-gid="${g.id}" title="${g.name}">
-      <span class="b-pick">✓</span>${art}
-      <div class="b-name">${g.name}</div>
-      ${anyGain ? `<div class="b-gain">${g.gainText}</div>` : ""}
-      ${cost}${stepper}
-      <div class="b-lim">${state}</div>
-    </div>`;
-  }).join("");
-
-  const { sum, n } = storeTotals();
-  const spend = Object.keys(sum).map((sid) => {
-    const short = (data.wallet[sid] || 0) < sum[sid];
-    return `<span class="w-item ${short ? "short" : ""}">
-      <img src="${itemIcon(sid)}" alt=""><b>${fmtNum2(sum[sid])}</b>
-      <span class="w-have">/ ${fmtNum2(data.wallet[sid] || 0)}</span></span>`;
-  }).join("");
-  pane.innerHTML = `<div class="b-tabs">${tabs}</div>
-    <div class="b-grid">${cards || '<div class="dd-loading">该商店暂无可显示的货架</div>'}</div>
-    <div class="b-cart">
-      <span class="cnt">已选 ${n} 件</span>
-      <div class="wallet">${spend || '<span class="a-sum">未选择商品</span>'}</div>
-      <button type="button" class="btn primary store-start" ${n ? "" : "disabled"}>▶ 开始购买</button>
-    </div>
-    <div class="sweep-summary" id="storeSummary-${id}"></div>`;
-
-  if (cur.id !== cfg.tab) setStoreCfg({ tab: cur.id });
-  pane.querySelectorAll(".b-tab").forEach((b) =>
-    b.addEventListener("click", () => { setStoreCfg({ tab: b.dataset.tab }); renderStorePanes(id); })
-  );
-  const goodsById = {};
-  data.stores.forEach((s) => s.goods.forEach((g) => { goodsById[g.id] = g; }));
-  // 点卡片：勾选/取消。勾选时份数默认买满剩余额度
-  pane.querySelectorAll(".b-card").forEach((c) =>
-    c.addEventListener("click", () => {
-      const gid = c.dataset.gid;
-      const p = { ...getStoreCfg().picks };
-      if (p[gid]) delete p[gid]; else p[gid] = storeDefaultQty(goodsById[gid]);
-      setStoreCfg({ picks: p });
-      renderStorePanes(id);
-    })
-  );
-  // 步进器：改份数（同时把该档勾上）；stopPropagation 免得冒泡成"点卡片=取消勾选"
-  pane.querySelectorAll(".b-step button").forEach((b) =>
-    b.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const gid = b.closest(".b-step").dataset.gid;
-      const p = { ...getStoreCfg().picks };
-      const cur = p[gid] || storeDefaultQty(goodsById[gid]);
-      p[gid] = Math.min(99, Math.max(1, cur + parseInt(b.dataset.d)));
-      setStoreCfg({ picks: p });
-      renderStorePanes(id);
-    })
-  );
-  const start = pane.querySelector(".store-start");
-  if (start) start.addEventListener("click", () => runStoreBuy(id));
-}
-
-// 购买：一次请求把所选各档交给后端顺序买（后端逐档独立处理，单档失败不影响其余）
-const storeRunning = {};  // email -> bool
-async function runStoreBuy(id) {
-  const email = activeAccount;
-  if (storeRunning[email]) return;
-  const { picks } = getStoreCfg();
-  const list = Object.keys(picks).map((gid) => ({ id: gid, count: picks[gid] }));
-  if (!list.length) return log("请先选择要购买的商品", "err");
-  const root = $(`store-${id}`);
-  const taskName = (TASKS.find((x) => x.id === id) || {}).name || "商店购买";
-  const btn = root.querySelector(".store-start");
-  storeRunning[email] = true;
-  if (btn) { btn.disabled = true; btn.textContent = "购买中…"; }
-  logTo(email, `开始${taskName}：${list.length} 档`);
-  try {
-    const r = await api("/api/store/buy", { account: email, picks: list });
-    if (r.status) applyStatus(email, r.status, r.nextClaims);
-    logResult({ ...r, name: taskName }, "", email);
-    // 买完货架的已购次数变了，重新拉一次让卡片状态跟服务器一致
-    if (email === activeAccount) {
-      await loadStoreOptions(id);
-      const sum = $(`storeSummary-${id}`);
-      if (sum) sum.textContent = r.detail || "";
-    }
-  } catch (e) {
-    logTo(email, `商店购买出错：${e.message}`, "err");
-  } finally {
-    storeRunning[email] = false;
-    if (email === activeAccount && btn && btn.isConnected) {
-      btn.disabled = false; btn.textContent = "▶ 开始购买";
-    }
-    refreshAccountStatus(email);
-  }
+  return snapshotChanged;
 }
 
 // 读缓存状态（不重登）：工具自己的领取/购买已由后端 NowItem 增量写回，读缓存即最新。
@@ -5749,9 +6658,10 @@ function updateAccountSwitcherUnread(email) {
 function updateAccountConnectionIndicator(email) {
   const account = ACCOUNTS[email];
   const box = $("accSwitcher");
-  if (!account || !box) return;
-  const connected = account.connection?.connected !== false;
-  const label = connected ? "已连接：游戏会话正常"
+  if (!box) return;
+  const connected = !!account && account.connection?.connected !== false;
+  const label = !account ? (loginPending.has(email) ? "登录中" : loginErrors.get(email) || "未登录")
+    : connected ? "已连接：游戏会话正常"
     : account.connection?.reason === "duplicate_login" ? "已断开：账号在其它地方登录"
     : account.connection?.reason === "maintenance" ? connectionBlockedMessage(account.connection)
     : "已断开：游戏会话已断开";
@@ -5778,9 +6688,7 @@ function updateAccountSwitcher(email) {
     const name = item.querySelector(".acc-name");
     const sub = item.querySelector(".acc-sub");
     if (avatar) {
-      avatar.innerHTML = account.avatar
-        ? `<img src="${account.avatar}" alt="">`
-        : `<span>${(account.name || email).slice(0, 1)}</span>`;
+      avatar.innerHTML = switcherAvatarHTML(account, email);
     }
     if (name) name.textContent = account.name || email;
     if (sub) sub.textContent = email;
@@ -5793,9 +6701,7 @@ function updateAccountSwitcher(email) {
       const name = current.querySelector(".acc-name");
       const sub = current.querySelector(".acc-sub");
       if (avatar) {
-        avatar.innerHTML = account.avatar
-          ? `<img src="${account.avatar}" alt="">`
-          : `<span>${(account.name || email || "?").slice(0, 1)}</span>`;
+        avatar.innerHTML = switcherAvatarHTML(account, email);
       }
       if (name) name.textContent = account.name || email || "未登录";
       if (sub) sub.textContent = email;
@@ -5828,42 +6734,53 @@ function positionAccountPopover() {
   menu.style.maxHeight = `${Math.floor(Math.min(360, upward ? above : below))}px`;
 }
 
-// 渲染左下角账号切换器（在线账号列表 + 添加账号）。
+function switcherAvatarHTML(account, email) {
+  return account.avatar ? `<img src="${filterEscape(account.avatar)}" alt="">`
+    : `<span>${filterEscape(Array.from(account.name || email || "?")[0])}</span>`;
+}
+
 function renderAccountSwitcher() {
   const box = $("accSwitcher");
   if (!box) return;
-  const emails = Object.keys(ACCOUNTS);
+  const oldMenu = $("accPop");
+  const keepOpen = oldMenu && !oldMenu.classList.contains("hidden");
+  const scrollTop = oldMenu?.scrollTop || 0;
+  const participating = new Set([...Object.keys(ACCOUNTS), ...loginPending, ...loginErrors.keys()]);
+  const savedEmails = SAVED_ACCTS.map(item => item.account).filter(email => participating.has(email));
+  const emails = [...new Set([...savedEmails, ...participating])];
   const cur = ACCOUNTS[activeAccount] || {};
-  const initial = (cur.name || activeAccount || "?").slice(0, 1);
-  const avatarHtml = cur.avatar
-    ? `<img src="${cur.avatar}" alt="">` : `<span>${initial}</span>`;
   // 顶部：当前账号胶囊（点击展开列表）
   let html = `<button class="acc-current" id="accCurrentBtn">
-      <div class="acc-portrait"><div class="acc-ava">${avatarHtml}</div>
+      <div class="acc-portrait"><div class="acc-ava">${switcherAvatarHTML(cur, activeAccount)}</div>
         <span class="acc-connection hidden" role="img"></span></div>
-      <div class="acc-meta"><div class="acc-name">${cur.name || activeAccount || "未登录"}</div>
-        <div class="acc-sub">${activeAccount || ""}</div></div>
+      <div class="acc-meta"><div class="acc-name">${filterEscape(cur.name || activeAccount || "未登录")}</div>
+        <div class="acc-sub">${filterEscape(activeAccount || "")}</div></div>
       <span class="acc-caret">▴</span>
     </button>`;
   // 弹出列表
   const items = emails.map((email) => {
-    const a = ACCOUNTS[email];
-    const av = a.avatar ? `<img src="${a.avatar}" alt="">` : `<span>${(a.name || email).slice(0, 1)}</span>`;
+    const a = ACCOUNTS[email] || savedAccount(email) || { name: email };
+    const escaped = filterEscape(email);
     const badge = a.logUnread ? `<span class="acc-unread">${a.logUnread > 99 ? "99+" : a.logUnread}</span>` : "";
-    return `<div class="acc-item ${email === activeAccount ? "on" : ""}" data-email="${email}">
-        <div class="acc-portrait"><div class="acc-ava sm">${av}</div>
+    const status = ACCOUNTS[email] ? "" : loginPending.has(email) ? "登录中" : "登录失败";
+    return `<div class="acc-item ${email === activeAccount ? "on" : ""}" data-email="${escaped}" tabindex="0" role="button">
+        <div class="acc-portrait"><div class="acc-ava sm">${switcherAvatarHTML(a, email)}</div>
           <span class="acc-connection hidden" role="img"></span></div>
-        <div class="acc-meta"><div class="acc-name">${a.name || email}</div><div class="acc-sub">${email}</div></div>
+        <div class="acc-meta"><div class="acc-name">${filterEscape(a.name || email)}</div><div class="acc-sub">${status ? status + " · " : ""}${escaped}</div></div>
         ${badge}
-        <button class="acc-x" data-del="${email}" title="退出并删除该账号">✕</button>
+        ${ACCOUNTS[email] ? `<button class="acc-x" data-del="${escaped}" title="退出并删除该账号">✕</button>` : ""}
       </div>`;
   }).join("");
-  html += `<div class="acc-pop hidden" id="accPop">
+  html += `<div class="acc-pop${keepOpen ? "" : " hidden"}" id="accPop">
       ${items}
       <button class="acc-add" id="accAddBtn"><span>＋</span> 添加账号</button>
     </div>`;
   box.innerHTML = html;
   emails.forEach(updateAccountConnectionIndicator);
+  if (keepOpen) {
+    positionAccountPopover();
+    $("accPop").scrollTop = scrollTop;
+  }
 
   $("accCurrentBtn").onclick = (e) => {
     e.stopPropagation();
@@ -5874,7 +6791,17 @@ function renderAccountSwitcher() {
     el.addEventListener("click", (e) => {
       if (e.target.closest(".acc-x")) return;
       $("accPop").classList.add("hidden");
-      switchAccount(el.dataset.email);
+      if (ACCOUNTS[el.dataset.email]) switchAccount(el.dataset.email);
+      else {
+        setDrawer(false);
+        openLoginPage("password", el.dataset.email);
+      }
+    });
+    el.addEventListener("keydown", e => {
+      if (e.target === el && (e.key === "Enter" || e.key === " ")) {
+        e.preventDefault();
+        el.click();
+      }
     });
   });
   box.querySelectorAll(".acc-x").forEach((b) =>
@@ -5892,17 +6819,9 @@ function renderAccountSwitcher() {
   $("accAddBtn").onclick = () => { $("accPop").classList.add("hidden"); openAddAccount(); };
 }
 
-// 打开"添加账号"（复用登录视图，作为叠加层；有在线账号时显示"取消"）
 function openAddAccount() {
-  setDrawer(false);   // 窄屏收起侧栏抽屉，否则登录页会被抽屉盖住
-  $("account").value = "";
-  $("password").value = "";
-  $("password").placeholder = "密码";
-  loginStatus("");   // 回到默认引导态
-  $("loginView").classList.remove("hidden");
-  const cancel = $("loginCancel");
-  if (cancel) cancel.classList.toggle("hidden", Object.keys(ACCOUNTS).length === 0);
-  renderSavedAccounts();
+  setDrawer(false);
+  openLoginPage("saved");
 }
 
 // 登录页"已保存账号"快捷选择：有 Token 时留空密码即可恢复登录。
@@ -5917,6 +6836,9 @@ function hasSavedToken(account) {
 function savedAcctItems() {
   return SAVED_ACCTS.filter((a) => !ACCOUNTS[a.account]);  // 排除已在线
 }
+function quickLoginAccounts() {
+  return savedAcctItems().filter(item => item.hasToken && !item.tokenError);
+}
 function renderSavedAccounts() {
   const box = $("savedAccts");
   const caret = $("acctCaret");
@@ -5927,13 +6849,14 @@ function renderSavedAccounts() {
     if (caret) caret.classList.add("hidden");
     return;
   }
-  if (caret) caret.classList.remove("hidden");
+  if (caret) caret.classList.toggle("hidden", !!loginTarget);
+  box.classList.add("hidden");
   box.innerHTML = items.map((a) => {
     const email = filterEscape(a.account);
     const name = a.name ? filterEscape(a.name) : "";
     return `<div class="sa-opt" data-email="${email}" data-hastoken="${a.hasToken && !a.tokenError ? 1 : 0}" data-tokenerror="${a.tokenError ? 1 : 0}">
        <span class="sa-meta"><span class="sa-em" title="${email}">${email}</span>${name ? `<span class="sa-name" title="${name}">${name}</span>` : ""}</span>
-       <button type="button" class="sa-del" data-del="${email}" title="删除已保存的账号">✕</button>
+       <button type="button" class="sa-del" data-del="${email}" title="删除已保存的账号" ${loginPending.has(a.account) ? "disabled" : ""}>✕</button>
      </div>`;
   }).join("");
   box.querySelectorAll(".sa-opt").forEach((row) =>
@@ -5941,6 +6864,7 @@ function renderSavedAccounts() {
       if (e.target.closest(".sa-del")) return;  // 点叉是删除，不填充
       $("account").value = row.dataset.email;
       $("password").value = "";
+      renderLoginControls();
       if (row.dataset.hastoken === "1") {
         $("password").placeholder = "使用临时token登录";
         $("loginBtn").focus();
@@ -5965,14 +6889,18 @@ async function deleteSavedAccount(email) {
     title: "删除已保存的账号？",
     message: `将清除 ${email} 的登录令牌与开关设置。`,
   });
-  if (!confirmed) return;
+  if (!confirmed || loginPending.has(email)) return;
   try { await api("/api/accounts/delete", { account: email }); }
   catch (error) {
     showMessageToast(`删除账号失败：${error.message}`, "err");
     return;
   }
   SAVED_ACCTS = SAVED_ACCTS.filter((a) => a.account !== email);
+  loginSelected.delete(email);
+  loginErrors.delete(email);
   renderSavedAccounts();
+  renderLoginControls();
+  if (activeAccount) renderAccountSwitcher();
 }
 function toggleSavedMenu() {
   const box = $("savedAccts");
@@ -5999,18 +6927,49 @@ async function pollAutoLogs() {
       ensureAccountStarted(email);
       const abyssRequest = abyssRequests[email];
       const activityRequest = actProgressRequests[email];
+      const mainStoryLive = accountOptionCache("mainStoryLive", email);
       try {
         const data = await api(`/api/logs/auto?account=${encodeURIComponent(email)}&since=${a.logSeq || 0}`);
         if (ACCOUNTS[email] !== a) continue;
         if (abyssRequest === abyssRequests[email]) applyAbyssBattle(email, data.abyssBattle);
-        if (activityRequest === actProgressRequests[email]) applyActivityProgress(email, data.activityProgress);
+        const activityFinished = activityRequest === actProgressRequests[email]
+          && applyActivityProgress(email, data.activityProgress);
+        if (mainStoryLive === accountOptionCache("mainStoryLive", email) && typeof data.mainStoryRunning === "boolean") {
+          applyMainStoryProgress(email, data.mainStoryRunning, data.mainStoryBattle, data.mainStoryStage);
+        }
         if (data.gacha) applyGachaJob(email, data.gacha);
+        if (Number.isSafeInteger(data.gachaHistoryRevision)) {
+          observeGachaHistoryRevision(email, data.gachaHistoryRevision);
+        }
+        if (data.mailClaim && a.toggles.auto_claim_mail) {
+          a.nextClaims ||= {};
+          a.nextClaims.auto_claim_mail = data.mailClaim;
+          if (email === activeAccount) {
+            NEXT_CLAIMS.auto_claim_mail = data.mailClaim;
+            renderNextClaims("auto_claim_mail");
+          }
+        }
+        if (data.friendSupportClaim && a.toggles.friend_support) {
+          a.nextClaims ||= {};
+          a.nextClaims.friend_support = data.friendSupportClaim;
+          if (email === activeAccount) {
+            NEXT_CLAIMS.friend_support = data.friendSupportClaim;
+            renderNextClaims("friend_support");
+          }
+        }
+        if (email === activeAccount && Number.isInteger(data.mailRevision)) {
+          $("mailbox-claim_mail")?._updateMailbox?.(data.mailRevision);
+        }
         const { entries, logSeq } = data;
         const snapshotChanged = applyStateSyncMeta(email, data);
+        if (activityFinished && (!snapshotChanged || data.stateSyncError)) reloadActivityAfterStateChange(email);
         if (entries && entries.length) {
           // 用后端给的产生时刻，而不是此刻——窗口冻结期间积压的记录到这里才被拉回
           entries.forEach((e) => handleAutoTaskResult(e.result, e.prefix, email, e.ts));
           a.logSeq = logSeq;
+          if ((!snapshotChanged || data.stateSyncError) && entries.some(entry => entry.result?.id === "main_story")) {
+            reloadMainStoryAfterStateSync(email);
+          }
           // 有新巡检日志 → 该账号状态多半变了，刷新其状态缓存
           refreshAccountStatus(email);
         }
@@ -6114,6 +7073,8 @@ function logout() {
 
 // ---------- 启动：只拉账号列表，登录由用户在登录页主动触发 ----------
 async function initAccounts() {
+  loadingSavedAccounts = true;
+  renderLoginControls();
   let accountPayload = {};
   try { accountPayload = await api("/api/accounts"); } catch (e) {}
   const list = accountPayload.accounts || [];
@@ -6131,6 +7092,7 @@ async function initAccounts() {
       });
       const restoredEmails = Object.keys(ACCOUNTS);
       if (restoredEmails.length) {
+        loadingSavedAccounts = false;
         SAVED_ACCTS = list;
         enterApp();
         let preferred = "";
@@ -6142,17 +7104,12 @@ async function initAccounts() {
       }
     }
   }
-  // 启动不恢复任何会话：即使后端已有在线账号，用户也要先在下拉框选择账号，
-  // 再主动点击“登录”触发 /api/login/saved。这样多账号场景不会误连或立即跑任务。
+  // 正常启动时由用户选择本次要登录的账号。
   SAVED_ACCTS = list;
+  loadingSavedAccounts = false;
   ACCOUNTS = {};
   activeAccount = null;
-  $("appView").classList.add("hidden");
-  $("loginView").classList.remove("hidden");
-  $("loginCancel") && $("loginCancel").classList.add("hidden");
-  if (updateStartupReady) loginStatus("");
-  else loginStatus("正在检查最新版本，请稍候…", "pending");
-  renderSavedAccounts();
+  openLoginPage("saved");
 }
 
 // ---------- 事件绑定 ----------
@@ -6166,11 +7123,9 @@ $("account").addEventListener("input", () => {
   $("password").placeholder = item?.tokenError
     ? "令牌不可用，请输入密码"
     : (item?.hasToken ? "使用临时token登录" : "密码");
+  renderLoginControls();
 });
-if ($("loginCancel")) $("loginCancel").onclick = () => {
-  $("loginView").classList.add("hidden");
-  if (!activeAccount && Object.keys(ACCOUNTS).length) switchAccount(Object.keys(ACCOUNTS)[0]);
-};
+if ($("loginCancel")) $("loginCancel").onclick = returnToLoggedInAccount;
 
 // 板块导航
 document.querySelectorAll("#sideNav .nav-item").forEach((n) =>
@@ -6578,7 +7533,7 @@ function checkUpdatesFromAbout(manual = true) {
       }
     } catch (error) {
       updateState = { ...(updateState || {}), checking: false, lastError: error?.message || "检查更新失败" };
-      if (manual) showMessageToast(error?.message || "检查更新失败", "err", 5200);
+      if (manual) showMessageToast(error?.message || "检查更新失败", "err");
     } finally {
       updateAboutChecking = false;
       updateAboutCheckPromise = null;
@@ -6684,10 +7639,8 @@ async function fetchFreshUpdateStatus() {
 
 function setLoginUpdateGate(ready, message = "") {
   updateStartupReady = !!ready;
-  const button = $("loginBtn");
-  if (button) button.disabled = !ready;
-  if (!ready && message) loginStatus(message, "pending");
-  else if (ready) loginStatus("");
+  loginGateMessage = message;
+  renderLoginControls();
 }
 
 async function runStartupUpdateCheck() {
@@ -6856,7 +7809,7 @@ async function checkGameDataFromDev() {
     showMessageToast(state.checking ? "游戏数据仍在后台更新" : state.phase === "waiting_server"
       ? "游戏数据已下载，等待维护结束后启用" : `游戏数据已更新至 ${state.version?.replace(/^catalog_/, "") || "当前版本"}`);
   } catch (error) {
-    showMessageToast(error?.message || "游戏数据更新失败，继续使用原有资料", "err", 5200);
+    showMessageToast(error?.message || "游戏数据更新失败，继续使用原有资料", "err");
   } finally {
     gameDataCheckPending = false;
     button.disabled = false;
@@ -6901,15 +7854,23 @@ function initUpdateUI() {
 }
 
 // ---------- 非阻塞消息弹窗 ----------
-function showMessageToast(message, type = "ok", duration = 4200) {
+function showMessageToast(message, type = "ok") {
   const region = $("messageToastRegion");
   if (!region || !message) return;
   while (region.children.length >= 3) region.firstElementChild?.remove();
 
+  const tones = {
+    ok: { duration: 3000, icon: "ui-circle-check" },
+    info: { duration: 3000, icon: "ui-circle-info" },
+    warn: { duration: 4000, icon: "ui-triangle-alert" },
+    err: { duration: 5000, icon: "ui-triangle-alert" },
+  };
+  const tone = Object.hasOwn(tones, type) ? type : "ok";
+  const { duration, icon } = tones[tone];
   const toast = document.createElement("div");
-  toast.className = `message-toast ${type === "err" ? "err" : "ok"}`;
-  toast.setAttribute("role", type === "err" ? "alert" : "status");
-  toast.innerHTML = `<svg class="message-toast-icon" aria-hidden="true"><use href="${type === "err" ? "#ui-triangle-alert" : "#ui-circle-check"}"></use></svg>
+  toast.className = `message-toast ${tone}`;
+  toast.setAttribute("role", tone === "err" ? "alert" : "status");
+  toast.innerHTML = `<svg class="message-toast-icon" aria-hidden="true"><use href="#${icon}"></use></svg>
     <span class="message-toast-text"></span>
     <button class="message-toast-close" type="button" title="关闭" aria-label="关闭消息"><svg aria-hidden="true"><use href="#ui-x"></use></svg></button>`;
   toast.querySelector(".message-toast-text").textContent = message;
@@ -6933,6 +7894,7 @@ async function saveDevLog() {
   const label = btn.querySelector("span");
   const original = label?.textContent || "保存";
   btn.disabled = true;
+  if (label) label.textContent = "导出中…";
   try {
     let result;
     if (runtimePlatform === "android" && window.LucimaFiles?.saveDeveloperLogs) {
@@ -6942,8 +7904,16 @@ async function saveDevLog() {
         gameDataVersion = String(resources.version || "").replace(/^catalog_/, "")
           || (resources.bundled ? "内置数据" : "未知");
       } catch { /* 数据版本无法读取时仍允许导出日志 */ }
-      const raw = window.LucimaFiles.saveDeveloperLogs(gameDataVersion);
-      result = typeof raw === "string" ? JSON.parse(raw) : raw;
+      let receive;
+      const finished = new Promise(resolve => { receive = event => resolve(event.detail); });
+      window.addEventListener("lucima:log-export", receive);
+      try {
+        const raw = window.LucimaFiles.saveDeveloperLogs(gameDataVersion);
+        const start = typeof raw === "string" ? JSON.parse(raw) : raw;
+        result = start?.pending ? await finished : start;
+      } finally {
+        window.removeEventListener("lucima:log-export", receive);
+      }
       if (!result?.ok) throw new Error(result?.detail || "保存开发者日志失败");
     } else {
       result = await api("/api/logs/save", {});
@@ -6954,7 +7924,7 @@ async function saveDevLog() {
   } catch (e) {
     if (label) label.textContent = "保存失败";
     btn.classList.add("save-failed");
-    showMessageToast(e.message || "保存开发者日志失败", "err", 5200);
+    showMessageToast(e.message || "保存开发者日志失败", "err");
   } finally {
     setTimeout(() => {
       btn.disabled = false;
@@ -7594,6 +8564,12 @@ const ENCYCLOPEDIA_STARS = [
   { id: "3", label: "3星" },
   { id: "2", label: "2星" },
 ];
+const CHARACTER_FILTER_GROUPS = [
+  { type: "element", label: "属性", options: ENCYCLOPEDIA_ELEMENTS, bonds: [] },
+  { type: "job", label: "职业", options: ENCYCLOPEDIA_JOBS,
+    bonds: [...ENCYCLOPEDIA_JOBS, { id: "Other", label: "通用", icon: "/assets/jobs/Other.png" }] },
+  { type: "star", label: "星级", options: ENCYCLOPEDIA_STARS, bonds: ENCYCLOPEDIA_STARS.filter(option => option.id !== "2") },
+];
 const ENCYCLOPEDIA_STATE = {
   collection: "characters",
   index: null,
@@ -7801,17 +8777,15 @@ async function loadEncyclopediaResourceConfig(entry) {
   return client.config(envelope);
 }
 
-function characterMatchesFilter(value, selection) {
+function characterMatchesFilter(value, selection = []) {
   return Array.isArray(selection)
     ? !selection.length || selection.includes(value)
     : selection === "ALL" || selection === value;
 }
 
 function characterMatchesFilters(entry, filters) {
-  return characterMatchesFilter(entry.element, filters.element)
-    && characterMatchesFilter(entry.job, filters.job)
-    && (!filters.star || characterMatchesFilter(String(entry.star), filters.star))
-    && (!filters.statuses.length || (entry.statuses || []).some((id) => filters.statuses.includes(id)));
+  return CHARACTER_FILTER_GROUPS.every(({ type }) => characterMatchesFilter(String(entry[type] ?? ""), filters[type]))
+    && (!filters.statuses?.length || (entry.statuses || []).some((id) => filters.statuses.includes(id)));
 }
 
 function normalizeEncyclopediaSearch(value) {
@@ -7825,8 +8799,7 @@ function encyclopediaSearchMatches(entry, query, candidates) {
   return terms.some((term) => normalizeEncyclopediaSearch(term).includes(query));
 }
 
-function encyclopediaSearchCandidates(query) {
-  const search = ENCYCLOPEDIA_STATE.search;
+function encyclopediaSearchCandidates(query, search) {
   if (!search || !["ids", "names", "aliases", "pinyin"].every((key) => search[key] && typeof search[key] === "object")) return null;
   const candidates = new Set();
   const pinyinQuery = query.replace(/\s+/gu, "");
@@ -7840,21 +8813,32 @@ function encyclopediaSearchCandidates(query) {
   return candidates;
 }
 
-function bindEncyclopediaSearch() {
-  const searchInput = $("encyclopediaSearchInput"), searchClear = $("encyclopediaSearchClear");
-  searchInput?.addEventListener("input", () => {
-    ENCYCLOPEDIA_STATE.searchQuery = searchInput.value;
-    if (searchClear) searchClear.hidden = !searchInput.value;
-    window.clearTimeout(encyclopediaSearchTimer);
-    encyclopediaSearchTimer = window.setTimeout(renderEncyclopediaGrid, 120);
+function characterListMatcher(filters, searchQuery, search) {
+  const query = normalizeEncyclopediaSearch(searchQuery);
+  const candidates = query ? encyclopediaSearchCandidates(query, search) : null;
+  return (entry, indexed = true) => encyclopediaSearchMatches(entry, query, indexed ? candidates : null)
+    && characterMatchesFilters(entry, filters);
+}
+
+function bindCharacterSearchInput(input, clear, onChange) {
+  input?.addEventListener("input", () => {
+    if (clear) clear.hidden = !input.value;
+    onChange(input.value, false);
   });
-  searchClear?.addEventListener("click", () => {
+  clear?.addEventListener("click", () => {
+    input.value = "";
+    clear.hidden = true;
+    onChange("", true);
+    input.focus();
+  });
+}
+
+function bindEncyclopediaSearch() {
+  bindCharacterSearchInput($("encyclopediaSearchInput"), $("encyclopediaSearchClear"), (value, cleared) => {
+    ENCYCLOPEDIA_STATE.searchQuery = value;
     window.clearTimeout(encyclopediaSearchTimer);
-    if (searchInput) searchInput.value = "";
-    ENCYCLOPEDIA_STATE.searchQuery = "";
-    searchClear.hidden = true;
-    renderEncyclopediaGrid();
-    searchInput?.focus();
+    if (cleared) renderEncyclopediaGrid();
+    else encyclopediaSearchTimer = window.setTimeout(renderEncyclopediaGrid, 120);
   });
 }
 
@@ -7879,18 +8863,31 @@ function encyclopediaFilterButtonHTML(option, type, active, scope = "encyclopedi
   </button>`;
 }
 
+function updateCharacterFilter(filters, type, value) {
+  const selected = filters[type] ?? [];
+  if (!Array.isArray(selected)) filters[type] = value;
+  else if (value === "ALL") filters[type] = [];
+  else filters[type] = selected.includes(value) ? selected.filter(item => item !== value) : [...selected, value];
+}
+
+function renderCharacterFilterGroups(host, filters, scope, collection, types = null) {
+  if (!host) return;
+  host.innerHTML = CHARACTER_FILTER_GROUPS.filter(group => !types || types.includes(group.type)).map(group => {
+    const { type, label } = group;
+    const options = collection === "bonds" ? group.bonds ?? group.options : group.options;
+    if (!options.length) return "";
+    const selected = filters[type] ?? [];
+    const buttons = options.map(option => {
+      const active = Array.isArray(selected) ? (option.id === "ALL" ? !selected.length : selected.includes(option.id)) : selected === option.id;
+      return encyclopediaFilterButtonHTML(option, type, active, scope);
+    }).join("");
+    return `<div class="encyclopedia-filter-group"><span class="encyclopedia-filter-label">${label}</span>
+      <div class="encyclopedia-filter-options" id="${scope}${type[0].toUpperCase()}${type.slice(1)}Filters">${buttons}</div></div>`;
+  }).join("");
+}
+
 function renderEncyclopediaFilters() {
-  const elementHost = $("encyclopediaElementFilters");
-  const jobHost = $("encyclopediaJobFilters");
-  const starHost = $("encyclopediaStarFilters");
-  const { element, job, star } = ENCYCLOPEDIA_STATE.filters;
-  const bond = ENCYCLOPEDIA_STATE.collection === "bonds";
-  elementHost?.closest(".encyclopedia-filter-group")?.classList.toggle("hidden", bond);
-  const jobs = bond ? [...ENCYCLOPEDIA_JOBS, { id: "Other", label: "通用", icon: "/assets/jobs/Other.png" }] : ENCYCLOPEDIA_JOBS;
-  const stars = bond ? ENCYCLOPEDIA_STARS.filter(option => option.id !== "2") : ENCYCLOPEDIA_STARS;
-  if (elementHost) elementHost.innerHTML = ENCYCLOPEDIA_ELEMENTS.map((option) => encyclopediaFilterButtonHTML(option, "element", option.id === "ALL" ? !element.length : element.includes(option.id))).join("");
-  if (jobHost) jobHost.innerHTML = jobs.map((option) => encyclopediaFilterButtonHTML(option, "job", option.id === "ALL" ? !job.length : job.includes(option.id))).join("");
-  if (starHost) starHost.innerHTML = stars.map((option) => encyclopediaFilterButtonHTML(option, "star", option.id === "ALL" ? !star.length : star.includes(option.id))).join("");
+  renderCharacterFilterGroups($("encyclopediaFilterGroups"), ENCYCLOPEDIA_STATE.filters, "encyclopedia", ENCYCLOPEDIA_STATE.collection);
   updateEncyclopediaStatusFilterButton();
 }
 
@@ -7989,10 +8986,8 @@ function applyEncyclopediaStatusFilter() {
 }
 
 function encyclopediaFilteredIndex() {
-  const query = normalizeEncyclopediaSearch(ENCYCLOPEDIA_STATE.searchQuery);
-  const candidates = query ? encyclopediaSearchCandidates(query) : null;
-  return (ENCYCLOPEDIA_STATE.index || []).filter((entry) => encyclopediaSearchMatches(entry, query, candidates)
-    && characterMatchesFilters(entry, ENCYCLOPEDIA_STATE.filters));
+  const matches = characterListMatcher(ENCYCLOPEDIA_STATE.filters, ENCYCLOPEDIA_STATE.searchQuery, ENCYCLOPEDIA_STATE.search);
+  return (ENCYCLOPEDIA_STATE.index || []).filter(entry => matches(entry));
 }
 
 function renderEncyclopediaGrid() {
@@ -8431,9 +9426,9 @@ async function saveEncyclopediaImage() {
       ? await saveEncyclopediaImageAndroid(`LucimaTools-encyclopedia-${entry.id}-${name}.png`, pngBase64)
       : await api("/api/encyclopedia/save-image", { characterId: entry.id, name, pngBase64 });
     if (!result?.ok) throw new Error(result?.detail || "保存图鉴图片失败");
-    showMessageToast(`图鉴图片已保存：${result.path}`, "ok", 5200);
+    showMessageToast(`图鉴图片已保存：${result.path}`, "ok");
   } catch (error) {
-    showMessageToast(`保存图鉴图片失败：${error.message || "未知错误"}`, "err", 5200);
+    showMessageToast(`保存图鉴图片失败：${error.message || "未知错误"}`, "err");
   } finally {
     ENCYCLOPEDIA_STATE.savingImage = false;
     if (ENCYCLOPEDIA_STATE.pendingCatalog && !ENCYCLOPEDIA_STATE.activeId) applyEncyclopediaCatalog(ENCYCLOPEDIA_STATE.pendingCatalog);
@@ -8510,19 +9505,15 @@ async function initEncyclopedia() {
   renderEncyclopediaFilters();
   setEncyclopediaMode(ENCYCLOPEDIA_STATE.mode, false);
   bindEncyclopediaSearch();
-  for (const [type, id] of [["element", "encyclopediaElementFilters"], ["job", "encyclopediaJobFilters"], ["star", "encyclopediaStarFilters"]]) {
-    $(id)?.addEventListener("click", (event) => {
-      const button = event.target.closest("[data-encyclopedia-filter]");
-      if (!button) return;
-      const value = button.dataset.value || "ALL";
-      const selected = ENCYCLOPEDIA_STATE.filters[type];
-      ENCYCLOPEDIA_STATE.filters[type] = value === "ALL" ? []
-        : selected.includes(value) ? selected.filter((item) => item !== value) : [...selected, value];
-      renderEncyclopediaFilters();
-      renderEncyclopediaGrid();
-      $(id)?.querySelector(`[data-value="${value}"]`)?.focus({ preventScroll: true });
-    });
-  }
+  $("encyclopediaFilterGroups")?.addEventListener("click", event => {
+    const button = event.target.closest("[data-encyclopedia-filter]");
+    if (!button) return;
+    const { encyclopediaFilter: type, value } = button.dataset;
+    updateCharacterFilter(ENCYCLOPEDIA_STATE.filters, type, value);
+    renderEncyclopediaFilters();
+    renderEncyclopediaGrid();
+    event.currentTarget.querySelector(`[data-encyclopedia-filter="${type}"][data-value="${value}"]`)?.focus({ preventScroll: true });
+  });
   $("encyclopediaStatusFilterButton")?.addEventListener("click", openEncyclopediaStatusFilter);
   bindCharacterStatusFilter();
   $("encyclopediaGrid")?.addEventListener("click", (event) => {
@@ -10436,10 +11427,10 @@ async function exportEquipmentFilterScheme(schemeId, button, method = "file") {
       result = await api("/api/equipment-filter/export", exportData);
     }
     showSchemeActionFeedback(button, true, "导出成功");
-    showMessageToast(`方案“${scheme.name}”已导出至 ${result.path}`, "ok", 5200);
+    showMessageToast(`方案“${scheme.name}”已导出至 ${result.path}`, "ok");
   } catch (error) {
     showSchemeActionFeedback(button, false, "导出失败");
-    showMessageToast(error.message || "导出装备筛选方案失败", "err", 5200);
+    showMessageToast(error.message || "导出装备筛选方案失败", "err");
   }
 }
 
@@ -10448,12 +11439,26 @@ let schemeImportReturnFocus = null;
 let confirmDialogResolve = null;
 let confirmDialogReturnFocus = null;
 
-function openConfirmDialog({ title, message, confirmLabel = "确认删除", icon = "ui-trash-2", tone = "danger", returnFocus = document.activeElement }) {
+function openConfirmDialog({ title, message, details = [], confirmLabel = "确认删除", icon = "ui-trash-2", tone = "danger", returnFocus = document.activeElement }) {
   const modal = $("confirmModal");
   if (!modal) return Promise.resolve(false);
   if (confirmDialogResolve) closeConfirmDialog(false);
   $("confirmTitle").textContent = title;
   $("confirmMessage").textContent = message;
+  const list = $("confirmDetails");
+  if (list) {
+    list.replaceChildren(...details.map(({label, value}) => {
+      const row = document.createElement("li");
+      const name = document.createElement("span");
+      name.textContent = label;
+      const description = document.createElement("span");
+      description.textContent = value;
+      row.append(name, description);
+      return row;
+    }));
+    list.classList.toggle("hidden", !details.length);
+    list.scrollTop = 0;
+  }
   $("confirmAction").textContent = confirmLabel;
   modal.dataset.tone = tone === "warning" ? "warning" : "danger";
   modal.querySelector('.confirm-icon use').setAttribute('href', `#${icon}`);
@@ -10572,7 +11577,7 @@ async function openEquipmentFilterImport(schemeId, returnFocus) {
     }
   } catch (error) {
     finishEquipmentFilterImport();
-    showMessageToast(error.message || "无法打开方案文件选择器", "err", 5200);
+    showMessageToast(error.message || "无法打开方案文件选择器", "err");
   }
 }
 
@@ -10637,7 +11642,7 @@ function handleEquipmentFilterImport(filename, text) {
   try {
     importEquipmentFilterScheme(text, filename || "方案文件");
   } catch (error) {
-    showMessageToast(error.message || "导入失败，请检查方案文件", "err", 5200);
+  showMessageToast(error.message || "导入失败，请检查方案文件", "err");
   } finally {
     finishEquipmentFilterImport();
   }
@@ -10648,7 +11653,7 @@ window.onLucimaEquipmentFilterFileSelected = (filename, contents) => {
 };
 
 window.onLucimaEquipmentFilterFileError = (message) => {
-  showMessageToast(message || "读取方案文件失败", "err", 5200);
+  showMessageToast(message || "读取方案文件失败", "err");
   finishEquipmentFilterImport();
 };
 
@@ -10987,14 +11992,14 @@ function initToolbox() {
     const file = event.target.files?.[0];
     if (!file) return;
     if (file.size > 1024 * 1024) {
-      showMessageToast("方案文件超过 1 MB，无法导入", "err", 5200);
+      showMessageToast("方案文件超过 1 MB，无法导入", "err");
       finishEquipmentFilterImport();
       return;
     }
     try {
       handleEquipmentFilterImport(file.name, await file.text());
     } catch (error) {
-      showMessageToast(error.message || "读取方案文件失败", "err", 5200);
+      showMessageToast(error.message || "读取方案文件失败", "err");
       finishEquipmentFilterImport();
     }
   });
@@ -11032,6 +12037,8 @@ function initToolbox() {
     } else if (!$("schemeRenameModal")?.classList.contains("hidden")) {
       event.preventDefault();
       closeEquipmentFilterRename();
+    } else if (returnToLoggedInAccount()) {
+      event.preventDefault();
     }
   });
 }

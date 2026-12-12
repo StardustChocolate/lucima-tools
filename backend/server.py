@@ -89,12 +89,18 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return appcore.customized_equip_ep(body.get("account"), body.get("action"), body)
         if path == "/api/store/buy":
             return appcore.store_buy_ep(body.get("account"), body.get("picks", []))
+        if path == "/api/activity-store/buy":
+            return appcore.activity_store_buy(body.get("account"), body.get("storeId"), body.get("itemId"),
+                                             body.get("count"), body.get("startMs"), picks=body.get("picks"))
         if path == "/api/equipment-sale/batch/start":
             return appcore.start_drop_batch(body.get("account"), body.get("rule"))
         if path == "/api/equipment-sale/batch/finish":
             return appcore.finish_drop_batch(body.get("account"), body.get("batchId"))
         if path in ("/api/equipment-sale/preview", "/api/equipment-sale/sell"):
             return appcore.equipment_sale_action(body.get("account"), body.get("rule"),
+                execute=path.endswith("/sell"), confirmation=body.get("confirmation"))
+        if path in ("/api/inventory-sale/preview", "/api/inventory-sale/sell"):
+            return appcore.inventory_sale_action(body.get("account"), body.get("kind"), body.get("rule"),
                 execute=path.endswith("/sell"), confirmation=body.get("confirmation"))
         if path == "/api/sweep/run":
             return appcore.sweep_run(body.get("account"), body["sceneId"], body["teamId"],
@@ -114,8 +120,18 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
                                                  body.get("teamId"), body.get("supportCuid"), body.get("saleRule"))
         if path == "/api/activity/progress/cancel":
             return appcore.activity_progress_cancel(body.get("account"))
+        if path == "/api/main-story/run":
+            return appcore.main_story_run(body.get("account"), body.get("teamId"), body.get("supportCuid"),
+                                          body.get("includeSide") is True, replay_incomplete=body.get("replayIncomplete") is True,
+                                          sale_rule=body.get("saleRule"))
+        if path == "/api/main-story/cancel":
+            return appcore.main_story_cancel(body.get("account"))
+        if path == "/api/main-story/rewards":
+            return appcore.main_story_rewards(body.get("account"))
         if path == '/api/gacha/selection':
             return appcore.gacha_selection(body)
+        if path == '/api/gacha/milestones/claim':
+            return appcore.gacha_claim_milestones(body.get('account'), body.get('poolId'))
         if path == '/api/gacha/start':
             return appcore.gacha_start(body.get('account'), body.get('params'), body.get('requestId'))
         if path == '/api/gacha/cancel':
@@ -125,18 +141,21 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
         if path == "/api/activity/urgent/clear":
             return appcore.activity_clear_urgent(
                 body.get("account"), body["teamId"], body.get("supportCuid"), body.get("saleRule"), body.get("batchId"))
-        if path == "/api/abyss/config":
+        if path in ("/api/abyss/config", "/api/abyss/run"):
             waves = body.get("waves")
             if waves is None:
                 waves = {"upper": body.get("upper"), "lower": body.get("lower")}
-            return appcore.abyss_set(
-                body.get("account"), body.get("sceneId"), waves, body.get("autoAdvance", False))
-        if path == "/api/abyss/run":
-            waves = body.get("waves")
-            if waves is None:
-                waves = {"upper": body.get("upper"), "lower": body.get("lower")}
-            return appcore.abyss_run(
-                body.get("account"), body.get("sceneId"), waves, body.get("autoAdvance", False))
+            action = appcore.abyss_set if path.endswith("/config") else appcore.abyss_run
+            mode = body.get("mode", "challenge")
+            if mode not in ("challenge", "repeat"):
+                raise appcore.ApiError(400, "未知深渊模式")
+            kwargs = {}
+            if mode == "repeat":
+                kwargs = {"repeat": True, "repeat_count": body.get("repeatCount", appcore.ABYSS_DEFAULT_REPEAT_COUNT),
+                          "stop_when_affinity_maxed": body.get("stopWhenAffinityMaxed", True)}
+            elif "repeatCount" in body or "stopWhenAffinityMaxed" in body:
+                raise appcore.ApiError(400, "仅重复战斗支持次数与亲密度选项")
+            return action(body.get("account"), body.get("sceneId"), waves, body.get("autoAdvance", False), **kwargs)
         if path == "/api/abyss/cancel":
             return appcore.abyss_cancel(body.get("account"))
         if path == "/api/abyss/rewards":
@@ -224,6 +243,8 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return appcore.list_accounts()
         if path == "/api/status":
             return appcore.status(query.get("account"))
+        if path == "/api/mail/options":
+            return appcore.mailbox_options(query.get("account"), query.get("refresh") == "1")
         if path == "/api/roster":
             return appcore.roster(query.get("account"))
         if path == "/api/inventory":
@@ -244,6 +265,9 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return appcore.activity_rewards_options(query.get("account"))
         if path == "/api/activity/options":
             return appcore.activity_options(query.get("account"))
+        if path == "/api/main-story/options":
+            return appcore.main_story_options(query.get("account"), query.get("includeSide") == "1",
+                                              replay_incomplete=query.get("replayIncomplete") == "1")
         if path == "/api/activity/supports":
             return appcore.activity_supports(query.get("account"))
         if path == "/api/abyss/options":

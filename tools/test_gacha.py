@@ -1,5 +1,6 @@
 """Offline summon settlement and cancellation tests; never contact the game."""
 from copy import deepcopy
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import tempfile
@@ -7,7 +8,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
 from backend import config, gacha, runtime_data
@@ -57,7 +58,7 @@ class ReplayClient(GameClient):
         return result
 
 
-class GachaTests(unittest.TestCase):
+class GachaTestCase(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -89,6 +90,28 @@ class GachaTests(unittest.TestCase):
             threading.Event().wait(.005)
         return self.manager.status(acc)
 
+
+class GachaTests(GachaTestCase):
+    def test_combination_checks_confirmed_targets_and_locks_after_draw(self):
+        sid = 'MultiSummonLimit1'
+        state = self.acc.client.account_state
+        state['ActivityDBSettingContainer']['SettingList'][0]['ActivityID'] = sid
+        saved = state['StoreRecordContainer']['Records'][0]
+        saved.update(StaticID=sid, SummonRoleIDs=['H119', 'H612'], BuyCount=0, FreeBuyCount=0)
+        with self.assertRaisesRegex(gacha.GameError, '选满'):
+            self.start(poolId=sid, selected=saved['SummonRoleIDs'])
+        saved['SummonRoleIDs'].append('H176')
+        with self.assertRaisesRegex(gacha.GameError, '组合已变化'):
+            self.start(poolId=sid, selected=['H119', 'H612', 'H173'])
+        saved['BuyCount'] = 1
+        with self.assertRaisesRegex(gacha.GameError, '锁定'):
+            self.manager.change_selection(self.acc, sid, 'H119', saved['SummonRoleIDs'], True)
+        self.assertFalse(self.acc.client.calls)
+        from backend.summon_history import service
+        with patch.object(service, 'remember_combination'):
+            job = self.start(poolId=sid, count=1, selected=saved['SummonRoleIDs'])
+        self.assertEqual((job['state'], job['completed']), ('done', 1))
+
     def test_capture_includes_virtual_up_and_exact_cost(self):
         pool = gacha.catalog()['pools'][POOL]
         for key, sample in FIXTURE['samples'].items():
@@ -97,10 +120,164 @@ class GachaTests(unittest.TestCase):
             self.assertEqual(result['id'], sample['expected'])
         self.assertTrue(gacha.results(FIXTURE['samples']['up']['response'])[0]['virtual'])
 
+    def test_confirmed_paid_draw_is_sent_to_history_even_when_it_is_auto_converted(self):
+        self.acc.client = ReplayClient('up')
+        history = self.acc.client.summon_result_callback = Mock()
+        self.assertEqual(self.start(count=1)['completed'], 1)
+        pool, response, found = history.call_args.args
+        self.assertEqual(history.call_count, 1)
+        self.assertEqual((pool['id'], response['CommodityRecord']['StaticID']), (POOL, POOL))
+        self.assertEqual([(row['id'], row['virtual']) for row in found],
+                         [(FIXTURE['samples']['up']['expected'], True)])
+        self.assertEqual(len(self.acc.client.calls), 1)
+
+    def test_local_history_write_failure_does_not_retry_a_confirmed_draw(self):
+        self.acc.client.summon_result_callback = Mock(side_effect=OSError('disk full'))
+        with patch.object(gacha.log, 'exception') as warning:
+            job = self.start(count=1)
+        self.assertEqual((job['state'], job['completed']), ('done', 1))
+        self.assertEqual(len(self.acc.client.calls), 1)
+        warning.assert_called_once()
+
+    def milestone_quest(self, *, count=120, received=(), up=True):
+        aid = ('ActivitySummonUPQuest' if up else 'ActivitySummonQuest') + 'H806'
+        state = self.acc.client.account_state
+        state['ActivityDBSettingContainer']['SettingList'].append({
+            'ActivityID': aid, 'StartTime': {'$date': (NOW - 60) * 1000},
+            'EndTime': {'$date': (NOW + 60) * 1000},
+        })
+        quest = {'StaticID': aid, 'Count': count, 'ReceivedList': list(received), 'IsFinish': False}
+        state['QuestContainer'] = {'Quests': [quest]}
+        self.acc.task_runtime = {}
+        self.acc._request_scope = nullcontext
+        return quest
+
+    def test_milestone_switches_between_up_and_rerun_and_checks_each_index(self):
+        for up, thresholds in [(True, [80, 110, 145]), (False, [30, 50, 70])]:
+            with self.subTest(up=up):
+                state = self.acc.client.account_state
+                del state['ActivityDBSettingContainer']['SettingList'][1:]
+                quest = self.milestone_quest(count=120, received=[0], up=up)
+                pool = gacha.catalog()['pools'][POOL]
+                view, = gacha.gacha_milestones.tracks(state, pool, NOW)
+                self.assertEqual([tier['target'] for tier in view['tiers'][:3]], thresholds)
+                self.assertEqual([tier['state'] for tier in view['tiers'][:2]], ['claimed', 'ready'])
+                self.assertEqual(view['count'], quest['Count'])
+
+    def test_manual_milestone_confirms_reward_and_holds_ambiguous_claim_until_sync(self):
+        quest = self.milestone_quest()
+
+        def claim(route, payload):
+            self.assertEqual(route, 'QuestHandler.RewardQuest')
+            info, = payload['RewardQuestInfos']
+            self.assertEqual(info['ID'], quest['StaticID'])
+            self.assertEqual(payload['CommodityID'], '')
+            index = info['Index']
+            if index == 1:
+                raise TimeoutError('offline fixture')
+            return {'Results': [{'Quests': [{**quest, 'ReceivedList': [index]}],
+                                 'Drop': {'Items': [{'Item': {'StaticID': '5', 'Count': 20}}]}}]}
+
+        with patch.object(self.acc.client, 'call', side_effect=claim) as request:
+            out = self.manager.claim_milestones(self.acc, POOL)
+            self.assertEqual(out['claimed'], 1)
+            self.assertIn('待确认', out['error'])
+            self.assertIn('80 抽', self.logs[0][1]['detail'])
+            self.assertEqual(self.manager.claim_milestones(self.acc, POOL), {'claimed': 0})
+            self.assertEqual(request.call_count, 2)
+            self.acc.state_revision += 1
+            self.manager.claim_milestones(self.acc, POOL)
+            self.assertEqual(request.call_count, 3)
+
+    def test_auto_claims_before_first_draw_and_after_the_final_draw(self):
+        quest = self.milestone_quest(count=144, received=[0])
+        client = self.acc.client
+        draw = client.call
+        sequence = []
+
+        def respond(route, payload):
+            if route == 'QuestHandler.RewardQuest':
+                index = payload['RewardQuestInfos'][0]['Index']
+                sequence.append(index)
+                return {'Results': [{'Quests': [{**quest, 'ReceivedList': [*quest['ReceivedList'], index]}]}]}
+            sequence.append('draw')
+            response = draw(route, payload)
+            response['Quests'] = [{**quest, 'Count': 145}]
+            client._apply_quest_updates(response)
+            return response
+
+        with patch.object(client, 'call', side_effect=respond):
+            job = self.start(count=1, autoMilestones=True)
+        self.assertEqual((job['state'], job['completed']), ('done', 1))
+        self.assertEqual(sequence, [1, 'draw', 2])
+        self.assertEqual([tier['state'] for tier in job['milestones'][0]['tiers'][:3]], ['claimed'] * 3)
+
     def test_virtual_and_real_copy_of_same_drop_are_deduplicated(self):
         value = deepcopy(FIXTURE['samples']['up']['response'])
         value['Drop']['Items'].extend(value['VirtualDrop']['Items'])
         self.assertEqual(len(gacha.results(value)), 1)
+
+    def test_missing_response_stars_use_role_and_artifact_official_fields(self):
+        for kind, sid, expected in [('RoleData', 'H044', 4), ('RoleData', 'H081', 3),
+                                    ('Artifact', 'A0048', 3), ('Artifact', 'Carnival006', 4),
+                                    ('Artifact', 'A0001', 5)]:
+            with self.subTest(sid=sid):
+                response = {'Drop': {'Items': [{kind: {'StaticID': sid}}]}}
+                self.assertEqual(gacha.results(response)[0]['star'], expected)
+        response['Drop']['Items'][0]['Artifact']['Star'] = 4
+        self.assertEqual(gacha.results(response)[0]['star'], 4)
+        for invalid in (0, -1, True, 'invalid'):
+            response['Drop']['Items'][0]['Artifact']['Star'] = invalid
+            self.assertEqual(gacha.results(response)[0]['star'], 5)
+
+    def test_stars_follow_battle_tables_in_the_pinned_snapshot(self):
+        store = runtime_data.registry
+        files = {path: {} for path in runtime_data.DATA_FILES}
+        files['assets/game_config.json'] = {'gacha': {'schema': 1, 'pools': {}}}
+        files['assets/abyss_battle_static.json'] = {'tables': {'Artifact': {'A0048': {'Star': '3'}}}}
+        store.publish('old', files, {'catalog': 'catalog_old'})
+        response = {'Drop': {'Items': [{'Artifact': {'StaticID': 'A0048'}}]}}
+        with runtime_data.pin():
+            self.assertEqual(gacha.results(response)[0]['star'], 3)
+            files['assets/game_config.json']['gacha']['stars'] = {'A0048': 4}
+            store.publish('new', files, {'catalog': 'catalog_new'})
+            self.assertEqual(gacha.results(response)[0]['star'], 3)
+        self.assertEqual(gacha.results(response)[0]['star'], 4)
+        self.assertNotIn('A0001', gacha.star_index())
+
+    def test_artifact_job_logs_actual_stars(self):
+        self.acc.client = ReplayClient('artifact')
+        self.assertEqual(self.start(count=1)['completed'], 1)
+        self.assertIn('3★ 羁绊·', self.logs[0][1]['detail'])
+
+    def test_older_pool_display_uses_the_official_snapshot_stars(self):
+        definitions = deepcopy(gacha.catalog())
+        definitions.pop('stars')
+        definitions['pools'][POOL]['artifacts'][0]['star'] = 1
+        definitions['pools'][POOL]['roles'][0]['star'] = 1
+        store = runtime_data.registry
+        files = {path: {} for path in runtime_data.DATA_FILES}
+        files['assets/game_config.json'] = {'gacha': definitions}
+        artifact = definitions['pools'][POOL]['artifacts'][0]['id']
+        files['assets/abyss_battle_static.json'] = {'tables': {
+            'Role': {'H806': {'IsHero': '1', 'InitStar': '5'}},
+            'Artifact': {artifact: {'Star': '5'}}}}
+        store.publish('old-pool', files, {})
+        pool = next(row for row in gacha.options(self.acc.client.account_state) if row['id'] == POOL)
+        self.assertEqual(pool['roles'][0]['star'], 5)
+        self.assertEqual(pool['artifacts'][0]['star'], 5)
+
+    def test_unknown_stars_do_not_invent_one_star_or_interrupt_settlement(self):
+        self.acc.client = ReplayClient('artifact')
+        def unknown(response, _):
+            response['Drop']['Items'] = [{'Artifact': {'StaticID': 'UnknownArtifact'}}]
+            return response
+        self.acc.client.transform = unknown
+        result = self.start(count=1)
+        self.assertEqual(result['completed'], 1)
+        self.assertIsNone(result['results'][0]['star'])
+        self.assertNotIn('★', self.logs[0][1]['detail'])
+        self.assertEqual(len(self.acc.client.calls), 1)
 
     def test_stops_at_requested_count_and_uses_latest_record(self):
         result = self.start()
@@ -230,9 +407,11 @@ class GachaTests(unittest.TestCase):
         self.assertEqual(self.start(count=1)['completed'], 1)
 
     def test_incomplete_settlement_never_retries(self):
+        history = self.acc.client.summon_result_callback = Mock()
         self.acc.client.transform = lambda response, data: {'Drop': response['Drop']}
         self.assertTrue(self.start()['blocked'])
         self.assertEqual(len(self.acc.client.calls), 1)
+        history.assert_not_called()
 
     def test_unexpected_currency_stops_and_blocks(self):
         def wrong_cost(response, data):
@@ -299,6 +478,41 @@ class GachaTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception, '已经结束'):
             self.start()
 
+    def test_options_only_return_pools_open_for_the_account(self):
+        def pool(pool_id, category, activities=()):
+            return {'id': pool_id, 'category': category, 'name': pool_id,
+                    'activities': list(activities), 'prices': [{'item': '5', 'name': '契约', 'count': 5}],
+                    'freeCount': 0, 'guarantee': 0, 'roles': [], 'artifacts': []}
+
+        definitions = {
+            'pools': {
+                'NormalSummon': pool('NormalSummon', 'normal'),
+                'GalaxySummon': pool('GalaxySummon', 'galaxy'),
+                'MysticCurrent': pool('MysticCurrent', 'mystic', ['MysticCurrent']),
+                'MysticEnded': pool('MysticEnded', 'mystic', ['MysticEnded']),
+                'FriendSummon2026': pool('FriendSummon2026', 'friend', ['FriendVersion']),
+            },
+            'activities': {'MysticCurrent': {'IsUnlimitTime': ''},
+                           'MysticEnded': {'IsUnlimitTime': ''},
+                           'FriendVersion': {'IsUnlimitTime': ''}},
+            'freeBonuses': {},
+        }
+        account = {'ActivityDBSettingContainer': {'SettingList': [
+            {'ActivityID': 'MysticCurrent', 'StartTime': {'$date': (NOW - 3600) * 1000},
+             'EndTime': {'$date': (NOW + 3600) * 1000}},
+            {'ActivityID': 'MysticEnded', 'StartTime': {'$date': (NOW - 7200) * 1000},
+             'EndTime': {'$date': (NOW - 3600) * 1000}},
+        ]}}
+        with patch.object(gacha, 'catalog', return_value=definitions):
+            visible = {row['id'] for row in gacha.options(account, now=NOW)}
+            self.assertEqual(visible, {'NormalSummon', 'GalaxySummon', 'MysticCurrent'})
+            account['ActivityDBSettingContainer']['SettingList'].append(
+                {'ActivityID': 'FriendVersion', 'StartTime': {'$date': (NOW - 3600) * 1000},
+                 'EndTime': {'$date': (NOW + 3600) * 1000}})
+            visible = {row['id'] for row in gacha.options(account, now=NOW)}
+        self.assertIn('FriendSummon2026', visible)
+        self.assertNotIn('MysticEnded', visible)
+
     def test_invalid_draw_counts_and_targets_send_no_requests(self):
         for count in [0, -1, True, 1.5, '1e3', 10000]:
             with self.assertRaises(Exception):
@@ -335,6 +549,23 @@ class GachaTests(unittest.TestCase):
         self.assertEqual(result['spent'], 10)
         self.assertEqual(gacha.balance(client.account_state, '5'), 40)
         self.assertEqual([data['SelcetCostItemID'] for _, data in client.calls], ['', '5', '5'])
+
+    def test_anniversary_bonus_is_shared_with_manual_gacha(self):
+        client = self.acc.client
+        saved = client.account_state['StoreRecordContainer']['Records'][0]
+        saved.update(StaticID='NormalSummon', FreeBuyCount=1)
+        client.account_state['StatusContainer'] = {'List': [
+            {'StaticID': 'SummonActivity', 'EndTime': {'$date': (NOW + 3600) * 1000}}]}
+        def free(response, data):
+            response['CommodityRecord'].update(BuyCount=data['Record']['BuyCount'],
+                                                FreeBuyCount=data['Record']['FreeBuyCount'] + 1)
+            response['CostItems'] = []
+            return response
+        client.transform = free
+        result = self.start(poolId='NormalSummon', preferExclusive=False)
+        self.assertEqual((result['completed'], result['spent'], result['freeRemaining']), (3, 0, 6))
+        self.assertEqual([data['SelcetCostItemID'] for _, data in client.calls], ['', '', ''])
+        self.assertEqual(gacha.balance(client.account_state, '5'), 50)
 
     def test_maintenance_cancels_and_never_resumes_job(self):
         from backend import maintenance
@@ -388,12 +619,109 @@ class GachaTests(unittest.TestCase):
              'PriceItemID': 'TH999', 'Price': '5', 'PriceItemID2': '5', 'Price2': '5'}],
             [{'ID': 'NewPool', 'Type': 'SummonPickUp', 'SummonArtifactID': 'A0999'}],
             [{'DropID': 'NewDrop', 'TagString': 'A0999'}],
-            {'H999': '新团员', 'A0999': '新羁绊'}, {'A0999': 4}, {'new-name': '新卡池'}, 'catalog_999')
+            {'H999': '新团员', 'A0999': '新羁绊'}, {'H999': 5, 'A0999': 4}, {'new-name': '新卡池'}, 'catalog_999')
         pool = value['pools']['NewPool']
         self.assertEqual(pool['roles'][0]['id'], 'H999')
         self.assertEqual(pool['artifacts'][0]['name'], '新羁绊')
+        self.assertEqual(pool['roles'][0]['star'], 5)
+        self.assertEqual(pool['artifacts'][0]['star'], 4)
         self.assertEqual([price['item'] for price in pool['prices']], ['TH999', '5'])
         self.assertEqual(value['catalog'], 'catalog_999')
+
+    def test_gacha_catalog_includes_galaxy_mystic_friendship_and_multi_target_pools(self):
+        commodities = [
+            {'ID': 'GalaxySummon', 'Name': 'galaxy', 'Store': 'Summon', 'Drops': 'GalaxyDrop',
+             'PriceItemID': '7', 'Price': '5'},
+            {'ID': 'MysticSummonH999', 'Name': 'mystic', 'Store': 'Summon',
+             'ActivityID': 'MysticSummonH999', 'Drops': 'MysticDrop',
+             'GuaranteedRoleIDs': 'H999', 'GuaranteedCount': '200', 'PriceItemID': '6', 'Price': '50'},
+            {'ID': 'FriendSummon2026', 'Name': 'friend', 'Store': 'Summon',
+             'ActivityID': 'FriendVersion', 'Drops': 'FriendDrop', 'PriceItemID': '8', 'Price': '5'},
+            {'ID': 'ComboPool', 'Name': 'combo', 'Store': 'Summon', 'ActivityID': 'ComboPool',
+             'Drops': 'ComboDrop', 'GuaranteedRoleIDs': 'H999~H998',
+             'PriceItemID': 'TH999', 'Price': '5', 'PriceItemID2': '5', 'Price2': '5'},
+            {'ID': 'MultiSummonNewbie', 'Name': 'newbie', 'Store': 'Summon',
+             'ActivityID': 'MultiSummonNewbie', 'Drops': 'NewbieDrop',
+             'DynamicField1': 'SummonInfo#{MaxSelectCount:3}', 'PriceItemID': '5', 'Price': '5'},
+        ]
+        activities = [
+            {'ID': 'MysticSummonH999', 'Type': 'SummonMystic'},
+            {'ID': 'FriendVersion', 'Type': 'SummonPickUp', 'IsUnlimitTime': '1'},
+            {'ID': 'ComboPool', 'Type': 'SummonPickUp', 'SummonArtifactID': 'A0999~A0998'},
+            {'ID': 'MultiSummonNewbie', 'Type': 'MultiSummon'},
+        ]
+        drops = [{'DropID': drop, 'TagString': sid} for drop, sid in [
+            ('GalaxyDrop', 'MLStar5'), ('MysticDrop', 'H999'), ('FriendDrop', 'H998'),
+            ('ComboDrop', 'A0999'), ('ComboDrop', 'A0998')]]
+        value = gacha.build_catalog(commodities, activities, drops,
+                                    {'H999': '团员999', 'H998': '团员998', 'A0999': '羁绊999',
+                                     'A0998': '羁绊998', '7': '银河契约', '6': '神秘契约', '8': '友情契约'},
+                                    {'H999': 5, 'H998': 5, 'A0999': 5, 'A0998': 5}, {}, {})
+        self.assertEqual(set(value['pools']), {'GalaxySummon', 'MysticSummonH999',
+                                               'FriendSummon2026', 'ComboPool'})
+        self.assertEqual(value['pools']['GalaxySummon']['category'], 'galaxy')
+        self.assertEqual(value['pools']['MysticSummonH999']['category'], 'mystic')
+        self.assertEqual(value['pools']['MysticSummonH999']['roles'][0]['id'], 'H999')
+        self.assertEqual(value['pools']['FriendSummon2026']['category'], 'friend')
+        self.assertEqual([target['id'] for target in value['pools']['ComboPool']['roles']], ['H999', 'H998'])
+        self.assertEqual([target['id'] for target in value['pools']['ComboPool']['artifacts']], ['A0999', 'A0998'])
+        self.assertEqual(gacha.contract_prices(value['pools']['GalaxySummon'], prefer_exclusive=False)[0]['item'], '7')
+
+    def test_selectable_mystic_uses_its_drop_and_needs_no_linked_bond(self):
+        pool_id = 'NewMystic'
+        commodity = {'ID': pool_id, 'Store': 'Summon', 'ActivityID': pool_id, 'PriceItemID': '6',
+                     'Price': '50', 'GuaranteedCount': '200',
+                     'DynamicField1': 'SummonInfo#{RoleDropID:"EventMystic",MaxSelectCount:1}'}
+        roles = [{'ID': 'H101', 'IsHero': '1', 'InitStar': '5', 'Element': 'Light'},
+                 {'ID': 'H102', 'IsHero': '1', 'InitStar': '5', 'Element': 'Dark'},
+                 {'ID': 'H103', 'IsHero': '1', 'InitStar': '5', 'Element': 'Light'},
+                 {'ID': 'H104', 'IsHero': '1', 'InitStar': '4', 'Element': 'Dark'},
+                 {'ID': 'NPC', 'IsHero': '0', 'InitStar': '5', 'Element': 'Light'}]
+        stars = gacha.build_stars({'Role': {row['ID']: row for row in roles}})
+        items = [{'ID': row['ID'], 'Tags': 'OtherRegion' if row['ID'] == 'H103' else 'Featured'}
+                 for row in roles]
+        value = gacha.build_catalog(
+            [commodity, {**commodity, 'ID': 'TestSummon10'},
+             {**commodity, 'ID': 'InvalidSlots', 'DynamicField1': 'SummonInfo#{RoleDropID:"EventMystic",MaxSelectCount:2}'},
+             {**commodity, 'ID': 'MissingList', 'DynamicField1': ''}],
+            [{'ID': pool_id, 'Type': 'MultiSummonMystic'}], [{'DropID': 'EventMystic', 'TagString': 'Featured'}],
+            {'H101': '光团员', 'H102': '暗团员'}, stars, {}, items=items, role_rows=roles)
+        self.assertEqual(set(value['pools']), {pool_id})
+        pool = value['pools'][pool_id]
+        self.assertEqual((pool['category'], pool['selectionMode'], pool['slots']), ('mystic', 'mystic', 1))
+        self.assertEqual(pool['candidates'], {'H101': '光团员', 'H102': '暗团员'})
+        self.assertEqual(pool['candidateElements'], {'H101': 'Light', 'H102': 'Dark'})
+        self.assertEqual((pool['roles'], pool['artifacts']), ([], []))
+
+    def test_runtime_catalog_uses_bundled_gacha_for_same_official_catalog(self):
+        bundled = json.loads((ROOT / 'assets/game_config.json').read_bytes())['gacha']['catalog']
+        snapshot = SimpleNamespace(manifest={'catalog': bundled},
+                                   cache={}, lock=threading.RLock())
+        old_runtime = {'gacha': {'schema': 1, 'catalog': bundled,
+                                 'pools': {'NormalSummon': {'id': 'NormalSummon'}}}}
+        with patch.object(runtime_data, 'snapshot', return_value=snapshot), \
+                patch.object(runtime_data, 'read_json', return_value=old_runtime):
+            definitions = gacha.catalog()
+        self.assertIn('GalaxySummon', definitions['pools'])
+        self.assertEqual(definitions['pools']['MultiSummonMystic1']['selectionMode'], 'mystic')
+
+        newer = 'catalog_' + str(int(bundled.removeprefix('catalog_')) + 1)
+        newer_snapshot = SimpleNamespace(manifest={'catalog': newer},
+                                         cache={}, lock=threading.RLock())
+        newer_runtime = {'gacha': {'schema': 1, 'catalog': newer,
+                                   'pools': {'NewPool': {'id': 'NewPool'}}}}
+        with patch.object(runtime_data, 'snapshot', return_value=newer_snapshot), \
+                patch.object(runtime_data, 'read_json', return_value=newer_runtime):
+            definitions = gacha.catalog()
+        self.assertEqual(set(definitions['pools']), {'NewPool'})
+
+    def test_star_compiler_uses_direct_values_and_ignores_nonhero_roles(self):
+        tables = {'Role': {'H999': {'IsHero': '1', 'InitStar': '4'}, 'npc': {'IsHero': ''}},
+                  'Artifact': {'A0999': {'Star': '3'}}}
+        self.assertEqual(gacha.build_stars(tables), {'H999': 4, 'A0999': 3})
+        for value in ('', 'bad', '0'):
+            tables['Artifact']['A0999']['Star'] = value
+            self.assertEqual(gacha.build_stars(tables), {'H999': 4})
 
 
 if __name__ == '__main__':

@@ -205,7 +205,11 @@ def save_plan(release, destination=None):
 def load_plan(pool, path=None):
     path = path or pool / PLAN_NAME
     expected = read(path)
-    release = collect_release(pool, version=expected["version"], cards="cards" in expected["versions"])
+    if "bonds" in expected["versions"]:
+        from bond_encyclopedia_release import collect_bond_release
+        release = collect_bond_release(pool)
+    else:
+        release = collect_release(pool, version=expected["version"], cards="cards" in expected["versions"])
     if release.document() != expected:
         raise ValueError("Build output changed; regenerate the encyclopedia release plan")
     return release

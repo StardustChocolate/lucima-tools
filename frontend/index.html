@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>LucimaTools · 璐茜玛的深层幻影</title>
   <link rel="icon" type="image/png" href="/assets/app-icon.png?v=77">
-  <link rel="stylesheet" href="/static/style.css?v=322">
+  <link rel="stylesheet" href="/static/style.css?v=397">
   <link rel="stylesheet" href="/static/encyclopedia-card.css?v=7">
   <link rel="stylesheet" href="/static/encyclopedia-bond.css?v=1">
 </head>
@@ -143,6 +143,9 @@
       <path d="M21 12a9 9 0 1 1-3-6.7L21 8"></path>
       <path d="M21 3v5h-5"></path>
     </symbol>
+    <symbol id="ui-support-swap" viewBox="0 0 24 24">
+      <path d="M4 8h16l-4-4M20 16H4l4 4"></path>
+    </symbol>
     <symbol id="ui-rotate-ccw" viewBox="0 0 24 24">
       <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
       <path d="M3 3v5h5"></path>
@@ -167,6 +170,10 @@
     <symbol id="ui-circle-check" viewBox="0 0 24 24">
       <circle cx="12" cy="12" r="10"></circle>
       <path d="m9 12 2 2 4-4"></path>
+    </symbol>
+    <symbol id="ui-circle-info" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="10"></circle>
+      <path d="M12 11v5M12 8h.01"></path>
     </symbol>
     <symbol id="ui-x" viewBox="0 0 24 24">
       <path d="M18 6 6 18"></path>
@@ -207,23 +214,27 @@
         <h1>Lucima<span>Tools</span></h1>
         <div class="sub">璐茜玛的深层幻影</div>
       </div>
-      <div class="field">
-        <label>账号</label>
-        <div class="acct-combo" id="acctCombo">
-          <input id="account" type="text" placeholder="邮箱账号" autocomplete="username">
-          <button type="button" class="acct-caret hidden" id="acctCaret" title="已保存的账号">▾</button>
-          <div class="acct-menu hidden" id="savedAccts"></div>
+      <div class="saved-login-grid hidden" id="savedLoginGrid" role="group" aria-label="选择要登录的账号"></div>
+      <div class="hidden" id="loginCredentials">
+        <div class="field">
+          <label for="account">账号</label>
+          <div class="acct-combo" id="acctCombo">
+            <input id="account" type="text" placeholder="邮箱账号" autocomplete="username">
+            <button type="button" class="acct-caret hidden" id="acctCaret" title="已保存的账号">▾</button>
+            <div class="acct-menu hidden" id="savedAccts"></div>
+          </div>
+        </div>
+        <div class="field">
+          <label for="password">密码</label>
+          <input id="password" type="password" placeholder="密码" autocomplete="current-password">
         </div>
       </div>
-      <div class="field">
-        <label>密码</label>
-        <input id="password" type="password" placeholder="密码" autocomplete="current-password">
+      <button class="btn primary" id="loginBtn" disabled>登录</button>
+      <button class="btn ghost hidden" id="loginCancel">返回</button>
+      <button class="login-mode-link hidden" id="loginModeSwitch" type="button">账号密码登录</button>
+      <div class="login-status hint" id="loginStatus" role="status">
+        正在读取已保存的账号…
       </div>
-      <div class="login-status hint" id="loginStatus">
-        不再保存密码；登录成功后由系统安全存储登录token。
-      </div>
-      <button class="btn primary" id="loginBtn">登录</button>
-      <button class="btn ghost hidden" id="loginCancel">取消</button>
     </div>
   </div>
 
@@ -474,8 +485,10 @@
               <div class="tool-page-title"><h2>自动分解</h2></div>
             </div>
             <div class="tool-tab-row">
-              <div class="seg tool-tabs" role="group" aria-label="分解类别">
-                <button type="button" class="active" aria-pressed="true" aria-controls="saleEquipmentPanel">装备</button>
+              <div class="seg tool-tabs" id="saleTabs" role="group" aria-label="分解类别">
+                <button type="button" class="active" data-sale-kind="equipment" aria-pressed="true" aria-controls="saleEquipmentPanel">装备</button>
+                <button type="button" data-sale-kind="role" aria-pressed="false" aria-controls="saleInventoryPanel">团员</button>
+                <button type="button" data-sale-kind="artifact" aria-pressed="false" aria-controls="saleInventoryPanel">羁绊</button>
               </div>
             </div>
             <div class="card sale-workspace" id="saleEquipmentPanel">
@@ -484,7 +497,7 @@
               <label class="request-delay-toggle">
                 <span class="settings-row-copy">
                   <b id="saleReserveChipsName">预留炼制芯片装备</b>
-                  <small class="tdesc" id="saleReserveChipsHint">保留 70 级 +0 装备：稀有 36 件、史诗 2 件</small>
+                  <small class="tdesc" id="saleReserveChipsHint">按材料保管室等级预留每周炼制所需的 70 级 +0 装备</small>
                 </span>
                 <span class="target-score-toggle">
                   <input type="checkbox" role="switch" id="saleReserveChips" aria-labelledby="saleReserveChipsName" aria-describedby="saleReserveChipsHint">
@@ -494,6 +507,49 @@
               <p class="tdesc">排除已锁定、已穿戴装备</p>
               <div id="saleSummary" role="status"></div>
               <button type="button" class="btn primary" id="saleSubmit" disabled>批量分解</button>
+            </div>
+            <div class="card sale-workspace hidden" id="saleInventoryPanel">
+              <h3>规则定义</h3>
+              <div class="story-options-layout" id="inventorySaleRules">
+                <div class="settings-row">
+                  <div class="settings-row-copy"><b id="inventorySaleStarLabel">星级</b></div>
+                  <div class="sale-filter-options" id="inventorySaleStars" role="group" aria-labelledby="inventorySaleStarLabel"></div>
+                </div>
+                <label class="settings-row" id="inventorySaleSmartRow">
+                  <span class="settings-row-copy">
+                    <b id="inventorySaleSmartLabel">智能保留 SSS</b>
+                    <small id="inventorySaleSmartHint"></small>
+                  </span>
+                  <span class="target-score-toggle">
+                    <input type="checkbox" role="switch" id="inventorySaleSmartKeep" aria-labelledby="inventorySaleSmartLabel" aria-describedby="inventorySaleSmartHint">
+                    <span class="target-score-switch" aria-hidden="true"></span>
+                  </span>
+                </label>
+                <div class="settings-row" id="inventorySaleSpecialRow">
+                  <div class="settings-row-copy">
+                    <b id="inventorySaleSpecialLabel">特殊保留</b>
+                    <small id="inventorySaleSpecialHint">勾选后保留全部同名羁绊。</small>
+                  </div>
+                  <div class="support-selection">
+                    <div id="inventorySaleSpecials" class="sale-special-summary" aria-live="polite"></div>
+                    <button type="button" class="mini support-open" id="inventorySaleSpecialButton" aria-haspopup="dialog" aria-controls="inventorySaleSpecialPicker" aria-label="选择特殊保留羁绊">
+                      <span class="support-open-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#ui-support-swap"></use></svg></span>
+                      <span>选择</span>
+                    </button>
+                  </div>
+                  <dialog class="support-dialog sale-special-dialog" id="inventorySaleSpecialPicker" aria-labelledby="inventorySaleSpecialTitle">
+                    <h3 id="inventorySaleSpecialTitle">特殊保留</h3>
+                    <div class="sale-special-grid" id="inventorySaleSpecialChoices"></div>
+                    <footer><button type="button" class="mini support-confirm" id="inventorySaleSpecialConfirm">确认</button></footer>
+                  </dialog>
+                </div>
+              </div>
+              <p class="tdesc" id="inventorySaleProtection"></p>
+              <div class="sale-inventory-status">
+                <span id="inventorySaleSummary" role="status"></span>
+                <button type="button" class="mini hidden" id="inventorySaleRetry">重试</button>
+              </div>
+              <button type="button" class="btn primary" id="inventorySaleSubmit" disabled>批量传送</button>
             </div>
           </div>
           <div class="tool-page hidden" id="equipmentFilterPage">
@@ -666,18 +722,7 @@
                 </div>
                 <div class="encyclopedia-result-count" role="status" title="匹配角色数 / 总角色数"><strong id="encyclopediaResultCount">—</strong><span>/</span><span id="encyclopediaTotalCount">—</span></div>
               </div>
-              <div class="encyclopedia-filter-group">
-                <span class="encyclopedia-filter-label">属性</span>
-                <div class="encyclopedia-filter-options" id="encyclopediaElementFilters"></div>
-              </div>
-              <div class="encyclopedia-filter-group">
-                <span class="encyclopedia-filter-label">职业</span>
-                <div class="encyclopedia-filter-options" id="encyclopediaJobFilters"></div>
-              </div>
-              <div class="encyclopedia-filter-group">
-                <span class="encyclopedia-filter-label">星级</span>
-                <div class="encyclopedia-filter-options" id="encyclopediaStarFilters"></div>
-              </div>
+              <div class="encyclopedia-filter-groups" id="encyclopediaFilterGroups"></div>
               <div class="encyclopedia-filter-group encyclopedia-status-filter-group">
                 <span class="encyclopedia-filter-label">状态</span>
                 <div class="encyclopedia-status-filter-controls">
@@ -1065,6 +1110,7 @@
       <div class="confirm-copy">
         <h3 id="confirmTitle">确认删除？</h3>
         <p id="confirmMessage"></p>
+        <ul class="confirm-details hidden" id="confirmDetails"></ul>
       </div>
       <div class="confirm-actions">
         <button class="confirm-cancel" type="button" data-confirm-cancel>取消</button>
@@ -1133,14 +1179,15 @@
   <script src="/static/encyclopedia-media.js?v=4"></script>
   <script src="/static/encyclopedia-export.js?v=6"></script>
   <script src="/static/voting.js?v=2"></script>
-  <script src="/static/reward-track.js?v=3"></script>
+  <script src="/static/reward-track.js?v=4"></script>
   <script src="/static/anniversary.js?v=3"></script>
-  <script src="/static/activity-store.js?v=3"></script>
-  <script src="/static/gacha.js?v=12"></script>
-  <script src="/static/gacha-history.js?v=30"></script>
-  <script src="/static/equipment-sale.js?v=6"></script>
-  <script src="/static/app.js?v=298"></script>
-  <script src="/static/guild.js?v=15"></script>
+  <script src="/static/activity-store.js?v=17"></script>
+  <script src="/static/gacha.js?v=22"></script>
+  <script src="/static/gacha-history.js?v=31"></script>
+  <script src="/static/equipment-sale.js?v=13"></script>
+  <script src="/static/saved-login.js?v=2"></script>
+  <script src="/static/app.js?v=348"></script>
+  <script src="/static/guild.js?v=16"></script>
   <script src="/static/guild-store.js?v=5"></script>
 </body>
 </html>
