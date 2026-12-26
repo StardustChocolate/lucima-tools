@@ -10,6 +10,7 @@ from . import game_clock, runtime_data as resources
 from .game_client import GameError, GameMessage, TaskDeferred
 from .game_data import activity_open
 from .game_table_dsl import DSLParser
+from .logutil import network_error_message
 
 
 def build_catalog(quests, activities, drops, names, version=''):
@@ -158,8 +159,9 @@ def claim(acc, pool, *, continue_claiming=lambda: True):
         except GameMessage as error:
             pending.pop(qid, None)
             return {'claimed': claimed, 'error': f'领取失败：{error.msg}'}
-        except Exception:
-            return {'claimed': claimed, 'error': '领取结果待确认，重新登录后同步'}
+        except Exception as error:
+            detail = network_error_message(error, '领取结果待确认') or '领取结果待确认'
+            return {'claimed': claimed, 'error': detail + '，重新登录后同步'}
         client._apply_quest_updates(response)
         pending.pop(qid, None)
         claimed += 1

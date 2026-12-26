@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import zipfile
 from pathlib import Path
+from typing import BinaryIO
 
 WINDOWS_FORMAT = "windows-file-delta-v1"
 ANDROID_FORMAT = "android-archive-delta-v1"
@@ -119,10 +121,29 @@ def apply_windows(patch: Path, base: Path, stage: Path, version: str) -> None:
             raise DeltaError("Invalid reconstructed Windows bundle")
 
 
+def select_android_delta(base: BinaryIO, candidates: list[dict]) -> dict:
+    """Check the installed APK once, in candidate preference order, before downloading."""
+    size = os.fstat(base.fileno()).st_size
+    matching = [item for item in candidates if item["baseSize"] == size]
+    if not matching:
+        expected = sorted({item["baseSize"] for item in candidates})
+        raise DeltaError(f"Installed APK size does not match delta baseline: {size}, expected {expected}")
+    digest = hashlib.file_digest(base, "sha256").hexdigest()
+    for item in matching:
+        if item["baseSha256"] == digest:
+            return item
+    raise DeltaError(f"Installed APK SHA-256 does not match delta baseline: {digest}")
+
+
 def apply_android(patch: Path, base: Path, target: Path, artifact: dict, delta: dict) -> None:
-    """Restore the exact signed APK, including ZIP metadata and signing blocks."""
-    if base.stat().st_size != delta["baseSize"] or file_hash(base) != delta["baseSha256"]:
-        raise DeltaError("Installed APK does not match delta baseline")
+    """Verify and restore an APK when the patch is already available locally."""
+    with base.open("rb") as old:
+        select_android_delta(old, [delta])
+        apply_android_from_stream(patch, old, target, artifact, delta)
+
+
+def apply_android_from_stream(patch: Path, old: BinaryIO, target: Path, artifact: dict, delta: dict) -> None:
+    """Use the same open APK checked by select_android_delta and verify the entire output."""
     with zipfile.ZipFile(patch) as archive:
         recipe = _recipe(archive, ANDROID_FORMAT)
         ops = recipe.get("operations")
@@ -134,7 +155,7 @@ def apply_android(patch: Path, base: Path, target: Path, artifact: dict, delta: 
         total = 0
         inserted = 0
         digest = hashlib.sha256()
-        with base.open("rb") as old, archive.open(data_entry) as data, target.open("xb") as out:
+        with archive.open(data_entry) as data, target.open("xb") as out:
             for op in ops:
                 if not isinstance(op, list) or len(op) not in (2, 3):
                     raise DeltaError("Invalid APK delta operation")

@@ -34,8 +34,10 @@ class StarSourceShopUITests(unittest.TestCase):
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
         self.page.set_content('<base href="https://star-source.invalid"><main id="widgets"></main>')
         self.page.add_style_tag(path=str(ROOT / "frontend/style.css"))
+        self.page.add_script_tag(path=str(ROOT / "frontend/task-status.js"))
+        self.page.add_script_tag(path=str(ROOT / "frontend/shop-refresh.js"))
         shared = "\n".join(function_source(name) for name in (
-            "filterEscape", "dropdownHTML", "bindDropdown"))
+            "filterEscape", "requestFailure", "dropdownHTML", "bindDropdown"))
         shop = SOURCE[SOURCE.index("const STAR_SOURCE_SHOP_LS ="):
                       SOURCE.index("// ---------- 装备活动刷新 ----------")]
         self.page.add_script_tag(content="""
@@ -43,7 +45,8 @@ class StarSourceShopUITests(unittest.TestCase):
           const ACCOUNTS = {alpha:{}, beta:{}};
           const $ = id => document.getElementById(id);
           const activeAcc = () => ACCOUNTS[activeAccount];
-          const values = {}, calls = [], pending = [], logs = [];
+          const values = {}, calls = [], pending = [], logs = [], traces = [];
+          const starRun = () => ACCOUNTS.alpha.shopRuns?.star_source_shop;
           const frontendStorageGet = key => values[key];
           const frontendStorageSet = (key, value) => {values[key] = value;};
           const EQUIP_FILTER_SCHEMES_DATA = [{id:'scheme', name:'test', slots:{weapon:[{sets:['Speed']}]}}];
@@ -56,6 +59,10 @@ class StarSourceShopUITests(unittest.TestCase):
           const refreshAccountStatus = () => {};
           const waitRequestDelayBetweenIterations = () => Promise.resolve();
           const api = (path, body) => {
+            if (path === '/api/diagnostics/shop') {
+              traces.push(body);
+              return Promise.resolve({ok:true});
+            }
             calls.push({path, body});
             if (path.endsWith('/query') && !holdQuery) return Promise.resolve({ok:true});
             return new Promise((resolve, reject) => pending.push({path, body, resolve, reject}));
@@ -88,10 +95,10 @@ class StarSourceShopUITests(unittest.TestCase):
         self.page.wait_for_function("pending.some(request => request.path.endsWith('/refresh'))")
 
     def wait_stopped(self):
-        self.page.wait_for_function("!starSourceRunning.alpha")
+        self.page.wait_for_function("!starRun().running")
         self.assertEqual(self.page.locator('.star-source-start').inner_text(), '▶ 开始刷新')
         self.assertTrue(self.page.locator('.star-source-start').is_enabled())
-        self.assertFalse(self.page.evaluate('!!ACCOUNTS.alpha.starSourcePending'))
+        self.assertFalse(self.page.evaluate('!!starRun().pending'))
         self.assertEqual(self.errors, [])
 
     def refresh_count(self):
@@ -110,7 +117,7 @@ class StarSourceShopUITests(unittest.TestCase):
         self.assertEqual(self.page.locator('.star-source-card-item').count(), 0)
         self.assertIn('已停止刷新', self.page.locator('.star-source-card-area').inner_text())
         self.assertEqual(self.refresh_count(), 1)
-        self.assertFalse(self.page.evaluate('!!ACCOUNTS.alpha.starSourceResult.cards?.length'))
+        self.assertFalse(self.page.evaluate('!!starRun().result.cards?.length'))
         self.page.evaluate("activeAccount='beta'; mount(); activeAccount='alpha'; mount()")
         self.assertEqual(self.page.locator('.star-source-card-item').count(), 0)
         self.wait_stopped()
@@ -118,7 +125,7 @@ class StarSourceShopUITests(unittest.TestCase):
     def test_stop_while_choosing_then_skip_does_not_restart_loop(self):
         self.start_refresh()
         self.page.evaluate("reply('refresh', matches())")
-        self.page.wait_for_function('!!ACCOUNTS.alpha.starSourcePending')
+        self.page.wait_for_function('!!starRun().pending')
         self.page.click('.star-source-start')
         self.wait_stopped()
 
@@ -175,9 +182,9 @@ class StarSourceShopUITests(unittest.TestCase):
 
         self.page.evaluate("reply('buy', {ok:true})")
 
-        self.assertTrue(self.page.evaluate('starSourceRunning.alpha'))
+        self.assertTrue(self.page.evaluate('starRun().running'))
         self.assertEqual(self.page.locator('.star-source-start').inner_text(), '停止中…')
-        self.assertTrue(self.page.evaluate('!!ACCOUNTS.alpha.starSourcePending'))
+        self.assertTrue(self.page.evaluate('!!starRun().pending'))
         self.page.evaluate("reply('buy', 'read timeout', true)")
         self.wait_stopped()
         self.assertEqual(self.refresh_count(), 1)
@@ -208,7 +215,7 @@ class StarSourceShopUITests(unittest.TestCase):
         self.assertEqual(self.page.locator('.star-source-start').inner_text(), '▶ 开始刷新')
 
         self.page.evaluate("reply('refresh', matches())")
-        self.page.wait_for_function('!starSourceRunning.alpha')
+        self.page.wait_for_function('!starRun().running')
 
         self.assertEqual(self.page.locator('.star-source-card-item').count(), 0)
         self.page.evaluate("activeAccount='alpha'; mount()")

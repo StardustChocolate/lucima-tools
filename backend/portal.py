@@ -12,7 +12,7 @@ import time
 import httpx
 
 from . import config
-from .logutil import log
+from .logutil import log, network_error_message
 
 
 class PortalError(Exception):
@@ -68,7 +68,6 @@ def _post_json(
     stage: str,
     retry: bool = True,
 ) -> dict:
-    last_error: Exception | None = None
     attempts = 2 if retry else 1
     for attempt in range(attempts):
         try:
@@ -84,13 +83,11 @@ def _post_json(
             log.info("[portal<-] %s HTTP %s response body suppressed (login), %d bytes",
                      stage, response.status_code, len(getattr(response, "content", b"")))
             return _response_json(response, stage, refreshing=url == config.PORTAL_V2_REFRESH)
-        except (httpx.ConnectError, httpx.TimeoutException) as error:
-            last_error = error
-            if attempt + 1 < attempts:
-                continue
         except httpx.RequestError as error:
-            raise PortalError(f"{stage}网络请求失败：{error}") from error
-    raise PortalError(f"{stage}网络请求失败：{last_error}") from last_error
+            if isinstance(error, (httpx.ConnectError, httpx.TimeoutException)) and attempt + 1 < attempts:
+                continue
+            detail = network_error_message(error, f"{stage}失败") or f"{stage}网络请求失败：{error}"
+            raise PortalError(detail) from error
 
 
 def access_token_expires_at(token: str) -> float | None:

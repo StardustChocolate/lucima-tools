@@ -111,7 +111,7 @@ effectiveEnd = effectiveStart + openHours
 
 ## 证据与验证边界
 
-客户端代码来源为 `E:/Project/ark2/tools/work/il2cpp/global-metadata-decrypted.dat` 和同目录的恢复 `libil2cpp`。关键 RVA：
+客户端代码来源为 外部资源项目中的 `ark2/tools/work/il2cpp/global-metadata-decrypted.dat` 和同目录的恢复 `libil2cpp`。关键 RVA：
 
 | 方法 | RVA |
 |---|---|

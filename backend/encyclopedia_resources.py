@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
+from .update_endpoint import load_manifest_url
+
 
 def _http_url(value: object) -> str:
     if not isinstance(value, str):
@@ -76,12 +78,7 @@ def resource_config() -> dict[str, str]:
         if endpoint:
             return endpoint
 
-    update_url = _http_url(os.environ.get("LUCIMA_UPDATE_URL", ""))
-    if not update_url:
-        for path in _config_paths("update-endpoint.json"):
-            update_url = _http_url(_read_endpoint(path).get("manifestUrl"))
-            if update_url:
-                break
+    update_url = load_manifest_url()
     if not update_url:
         return {}
     return _resource_endpoint({

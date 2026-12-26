@@ -2,36 +2,45 @@
 
 Windows 使用当前用户作用域的 DPAPI；Android 通过 Chaquopy 调用 Kotlin
 ``TokenVault``，由 Android Keystore 中的 AES-GCM 密钥完成加解密。调用方只把
-返回的密文写入 settings.json，不保存密码或明文 Token。
+返回的密文写入 settings.json。iOS 仅写入系统钥匙串的随机引用。
 """
 from __future__ import annotations
 
 import base64
-import ctypes
-from ctypes import wintypes
+from functools import cache
+import logging
+import secrets
 
 
 class TokenVaultError(RuntimeError):
     """本机安全存储不可用或密文无法解密。"""
 
 
-class _DataBlob(ctypes.Structure):
-    _fields_ = [
-        ("cbData", wintypes.DWORD),
-        ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
-    ]
+@cache
+def _data_blob_type():
+    # The mobile implementations do not need to load ctypes or Windows types.
+    import ctypes
+    from ctypes import wintypes
 
+    class _DataBlob(ctypes.Structure):
+        _fields_ = [
+            ("cbData", wintypes.DWORD),
+            ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+        ]
 
-def _blob(data: bytes) -> tuple[_DataBlob, ctypes.Array]:
-    buffer = ctypes.create_string_buffer(data)
-    value = _DataBlob(
-        len(data),
-        ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ubyte)),
-    )
-    return value, buffer
+    return _DataBlob
 
 
 def _dpapi_transform(data: bytes, entropy: bytes, *, decrypt: bool) -> bytes:
+    import ctypes
+    from ctypes import wintypes
+
+    _DataBlob = _data_blob_type()
+
+    def _blob(value: bytes):
+        buffer = ctypes.create_string_buffer(value)
+        return _DataBlob(len(value), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ubyte))), buffer
+
     try:
         crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -111,10 +120,32 @@ def _android_vault():
         raise TokenVaultError("Android Keystore 桥不可用") from error
 
 
+_IOS_PREFIX = "keychain-v1:"
+
+
+def discard_ios(reference: str, account: str) -> None:
+    """Remove only an obsolete reference, after committing the settings change."""
+    if not isinstance(reference, str) or not reference.startswith(_IOS_PREFIX):
+        return
+    try:
+        import _lucima_ios
+        _lucima_ios.remove(account, reference)
+    except Exception:
+        logging.getLogger("lucima").warning("iOS 钥匙串旧记录清理失败")
+
+
 def protect(platform: str, plaintext: str, account: str) -> str:
     """使用当前平台安全存储加密文本，返回带版本前缀的密文。"""
     if not plaintext:
         raise TokenVaultError("不能保存空登录令牌")
+    if platform == "ios":
+        try:
+            import _lucima_ios
+            reference = _IOS_PREFIX + secrets.token_hex(16)
+            _lucima_ios.store(account, reference, plaintext)
+            return reference
+        except Exception as error:
+            raise TokenVaultError("iOS 钥匙串保存失败") from error
     if platform == "android":
         try:
             return str(_android_vault().encrypt(plaintext, account))
@@ -133,6 +164,14 @@ def protect(platform: str, plaintext: str, account: str) -> str:
 
 def unprotect(platform: str, ciphertext: str, account: str) -> str:
     """解密 :func:`protect` 返回的密文。"""
+    if platform == "ios":
+        if not ciphertext.startswith(_IOS_PREFIX):
+            raise TokenVaultError("不支持的 iOS 钥匙串引用")
+        try:
+            import _lucima_ios
+            return _lucima_ios.read(account, ciphertext)
+        except Exception as error:
+            raise TokenVaultError("iOS 钥匙串读取失败") from error
     if platform == "android":
         try:
             return str(_android_vault().decrypt(ciphertext, account))

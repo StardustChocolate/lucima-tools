@@ -11,6 +11,7 @@
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB.svg?style=flat-square&logo=python&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4.svg?style=flat-square&logo=windows11&logoColor=white)
 ![Android](https://img.shields.io/badge/Android-7.0%2B-3DDC84.svg?style=flat-square&logo=android&logoColor=white)
+![iOS](https://img.shields.io/badge/iOS-15%2B-222222.svg?style=flat-square&logo=apple&logoColor=white)
 [![License: GPL v3](https://img.shields.io/badge/License-GPL%20v3-blue.svg?style=flat-square)](LICENSE)
 [![QQ Group](https://img.shields.io/badge/QQ%20Group-1032070842-5865F2.svg?style=flat-square)](https://qm.qq.com/q/YsvXane7Wq)
 [![Discord](https://img.shields.io/badge/Discord-NnTce6zvKY-5865F2.svg?style=flat-square&logo=discord&logoColor=white)](https://discord.com/invite/NnTce6zvKY)
@@ -36,7 +37,7 @@ LucimaTools · 璐茜玛的深层幻影 是一个致力于降低星陨玩家日�
 - 佣兵团签到、捐赠、援助、周任务及商店购买
 
 **主动任务**
-- 一键领取邮件
+- 邮件领取（单封或一键领取，支持按发件时间排序）
 - 秘密商店刷新（钻石）
 - 讨伐 / 元素 / 活动关卡
 - 虚构深渊
@@ -50,10 +51,11 @@ LucimaTools · 璐茜玛的深层幻影 是一个致力于降低星陨玩家日�
 
 ## 快速开始
 
-根据自身平台下载对应的 [release 版本](https://github.com/StardustChocolate/lucima-tools/releases)，开箱即用
+下载适合设备的 [发行版](https://github.com/StardustChocolate/lucima-tools/releases)。
+iOS 15 及以上的 ARM64 设备使用 IPA，需自行签名主程序和全部内嵌框架。升级时保持相同的签名身份和应用标识。
+「系统设置 → 后台设置」可开启极低音量的海浪声，默认关闭。开启会增加耗电，系统仍可能暂停应用。
 
-登录密码仅用于当次换取令牌，不会保存到磁盘。登录令牌由 Windows DPAPI 或 Android
-Keystore 加密保护。
+登录密码仅用于当次换取令牌，不会保存到磁盘。登录令牌由 Windows DPAPI、Android Keystore 或 iOS 钥匙串保护。
 
 ### 开发者构建
 
@@ -68,13 +70,16 @@ python -m pip install -r requirements.txt
 **本地调试**：运行 `.\start.bat`，浏览器打开 <http://127.0.0.1:27843>；
 也可运行 `python -m desktop.run` 启动桌面窗口（需 Edge / WebView2）。
 
-**打包测试版**：Windows 需安装 PyInstaller；Android 需另装 JDK 17 与 Android SDK（API 34）。
+打包 Windows 测试版需安装 PyInstaller，Android 需另装 JDK 17 与 Android SDK（API 34）。
+在 Windows x64 上打包 iOS 需安装 Pillow，首次运行自动下载并校验编译工具和 Python 运行时。
 
 ```powershell
 python -m pip install pyinstaller==6.20.0  # 仅 Windows 打包需要
+python -m pip install Pillow==12.2.0      # iOS 打包需要
 .\build-debug.bat win                     # Windows ZIP
 .\build-debug.bat android                 # Android APK
-.\build-debug.bat all                     # 同时构建两端
+.\build-debug.bat ios                     # 未签名 iOS IPA
+.\build-debug.bat all                     # 默认构建三端
 ```
 
 测试包输出到 `debug/<版本号>/`，不接入正式更新服务。

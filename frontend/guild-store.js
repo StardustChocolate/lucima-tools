@@ -185,7 +185,7 @@
         applyStatus(account, data.status, data.nextClaims, data.arena, data.connection, data.redeemCodes);
       }
     } catch (error) {
-      logTo(account, `[佣兵团] 团员商店购买失败：${error.message}`, 'err');
+      logRequestFailure(account, '[佣兵团] 团员商店购买失败', error);
     } finally { st.buying = ''; paint(); }
   }
   function init() {

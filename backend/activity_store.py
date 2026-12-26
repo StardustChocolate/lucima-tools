@@ -2,15 +2,13 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import json
-import os
-from pathlib import Path
 import re
 import time
 
 from . import config, game_clock, runtime_data as resources
 from .game_client import GameError, GameMessage, TaskDeferred
 from .game_data import enabled, timestamp
+from .logutil import network_error_message
 
 TASK_ID = 'activity_store'
 DAY_MS = 86_400_000
@@ -119,16 +117,29 @@ def _regular_shop(store, commodities, loc, names):
 @resources.cached
 def catalog():
     data = resources.read_json('assets/game_config.json', {}).get('activityStores')
-    if data is None:
-        # Existing caches can contain the same official release compiled by an
-        # older app. Use bundled metadata only when its official catalog matches.
-        root = Path(os.environ.get('ARK_ASSET_ROOT') or Path(__file__).resolve().parents[1])
-        bundled = json.loads((root / 'assets/game_config.json').read_text(encoding='utf-8')).get('activityStores', {})
-        current = resources.snapshot().manifest.get('catalog', '')
-        if not current or current == bundled.get('catalog'):
+    if not isinstance(data, dict):
+        data = {}
+    # 1.3.7 also wrote schema 1, but compiled only event shops. Before the
+    # background rebuild finishes, prefer complete data from the same release.
+    if not any(sid in data.get('stores', {}) for sid in REGULAR_STORES):
+        manifest = resources.snapshot().manifest
+        package = resources.Snapshot()
+        bundled = package.read('assets/game_config.json', {}).get('activityStores') or {}
+        current = manifest.get('catalog') or data.get('catalog')
+        if (not current or current == bundled.get('catalog')) and bundled.get('schema') == 1 \
+                and all(sid in bundled.get('stores', {}) for sid in REGULAR_STORES) \
+                and _same_store_source(package, manifest):
             data = bundled
-    data = data or {}
     return data if data.get('schema') == 1 else {'stores': {}, 'activities': {}}
+
+
+def _same_store_source(package, manifest):
+    # A hotfix may reuse the catalog number with different pricing tables.
+    active_hash = manifest.get('sources', {}).get('staticdata', {}).get('hash')
+    if not active_hash:
+        return True
+    source = package.read('assets/ark2_skill_static.json', {}).get('source', {})
+    return active_hash == source.get('staticdata_content_hash')
 
 
 def options(value):
@@ -325,7 +336,8 @@ def _purchase(client, shop, row, count, runtime, now_ms):
             runtime.setdefault('waitingForBalance', {})[sid] = row['balance']
             return False, f'{row["name"]}：货币不足（{exc}）'
         pending.setdefault(sid, {'currency': currency, 'hold': False})
-        return False, f'{row["name"]}：{exc}，等待登录同步刷新'
+        detail = network_error_message(exc, '购买结果未确认') or str(exc)
+        return False, f'{row["name"]}：{detail}，等待登录同步刷新'
 
     quantity = count if shop.get('regular') else count * row['amount']
     line = f'{shop["name"]}：已购买{row["name"]} ×{quantity}'

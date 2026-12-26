@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 
+DEFAULT_ARK2_ROOT = Path(__file__).resolve().parents[2] / "ark2"
 HERO_ID = re.compile(r"H\d{3}\Z")
 INDEX_FIELDS = ("id", "number", "name", "element", "job", "hasStaticPortrait", "hasSpine")
 

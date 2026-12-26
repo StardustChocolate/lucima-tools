@@ -14,13 +14,15 @@ _GLOBAL_PATHS.add("/api/encyclopedia/resources");
 _GLOBAL_PATHS.add("/api/encyclopedia/save-image");
 _GLOBAL_PATHS.add("/api/resources/status");
 _GLOBAL_PATHS.add("/api/resources/check");
+_GLOBAL_PATHS.add("/api/diagnostics/shop");
 const _CONNECTION_BLOCKED_PATHS = new Set([
-  "/api/tasks/auto", "/api/tasks/run", "/api/shop/reset", "/api/shop/buy",
+  "/api/tasks/auto", "/api/tasks/run", "/api/shop/reset", "/api/shop/buy", "/api/shop/release",
   "/api/star-source/query", "/api/star-source/refresh", "/api/star-source/buy",
   "/api/customized-equip/action", "/api/store/options", "/api/store/buy", "/api/activity-store/buy",
   "/api/equipment-sale/sell", "/api/inventory-sale/sell", "/api/sweep/options", "/api/sweep/run", "/api/activity/supports", "/api/activity/run",
   "/api/activity/progress/run", "/api/activity/rewards/claim", "/api/main-story/run",
   "/api/activity/urgent/clear", "/api/support/favorite", "/api/support/unfavorite",
+  "/api/support/friends", "/api/support/search",
   "/api/arena/options", "/api/arena/config", "/api/dev/call",
   "/api/abyss/options", "/api/abyss/config", "/api/abyss/run", "/api/abyss/cancel", "/api/abyss/rewards",
   "/api/guild/overview", "/api/guild/action", "/api/guild/quests/query", "/api/guild/quests/start",
@@ -84,8 +86,10 @@ const api = async (path, body, { signal } = {}) => {
     : {};
   const res = await fetch(url, { ...opt, signal });
   const data = await res.json().catch(() => ({}));
+  if (signal?.aborted) throw new DOMException("请求已取消", "AbortError");
   const responseAccount = data?.account || requestAccount;
-  if (data?.connection && responseAccount && typeof applyConnectionState === "function") {
+  if (data?.connection && responseAccount && (!localAccount || ACCOUNTS[responseAccount] === localAccount)
+      && typeof applyConnectionState === "function") {
     // The first duplicate-login response is logged and reflected in the
     // status pill. A task click after that is what shows the one-time toast.
     applyConnectionState(responseAccount, data.connection, { notify: false });
@@ -100,13 +104,23 @@ const api = async (path, body, { signal } = {}) => {
       && apiPath !== "/api/roster" && apiPath !== "/api/inventory") {
     observeInventoryVersion(responseAccount, data);
   }
-  if (!res.ok) throw Object.assign(new Error(data.detail || `HTTP ${res.status}`), { httpStatus: res.status });
+  if (!res.ok) throw Object.assign(new Error(data.detail || `HTTP ${res.status}`), {
+    httpStatus: res.status, networkError: data.networkError === true,
+  });
   if (data.guild && localAccount && ACCOUNTS[responseAccount] === localAccount
       && typeof applyGuildSnapshot === "function") {
     applyGuildSnapshot(responseAccount, data.guild);
   }
   return data;
 };
+
+function requestFailure(summary, error) {
+  return summary + (error.networkError ? "，" : "：") + error.message;
+}
+
+function logRequestFailure(email, summary, error) {
+  logTo(email, filterEscape(requestFailure(summary, error)), "err");
+}
 
 const LEGACY_FRONTEND_SETTINGS_PREFIX = "ark_";
 let FRONTEND_SETTINGS = readLegacyFrontendSettings();
@@ -135,7 +149,9 @@ function frontendStorageGet(key) {
 }
 
 function frontendStorageSet(key, value) {
-  FRONTEND_SETTINGS[key] = String(value);
+  const next = String(value);
+  if (FRONTEND_SETTINGS[key] === next) return;
+  FRONTEND_SETTINGS[key] = next;
   frontendSettingsDirty = true;
   scheduleFrontendSettingsSave();
 }
@@ -301,6 +317,7 @@ function showSection(id) {
     logUnread = 0;
     updateLogBadge();
     setBottomLogExpanded(false);
+    $("log").scrollTop = $("log").scrollHeight;
   }
   window.dispatchEvent(new CustomEvent("lucima:section-change", { detail: { section: id } }));
   // 移动端选完自动收起侧栏 + 隐藏遮罩
@@ -338,12 +355,39 @@ function _logLine(msg, cls, ts) {
   return `<span class="l-time">[${stamp}]</span> <span class="l-${cls}">${msg}</span>\n`;
 }
 
+// 状态尾行在两个日志视图中原地更新，不进入历史、导出或未读计数。
+function renderTaskStatus(view, task) {
+  let line = view.querySelector(".log-task");
+  if (!task?.name) {
+    line?.remove();
+    return;
+  }
+  const follow = view.scrollHeight - view.scrollTop - view.clientHeight < 4;
+  if (!line) {
+    line = $("logTaskTemplate").content.firstElementChild.cloneNode(true);
+    view.append(line);
+  }
+  const title = [task.name, task.stage, task.step].filter(Boolean).join(" · ");
+  const seconds = Math.floor(task.elapsedMs / 1000) || 0;
+  const elapsed = seconds < 60 ? seconds + "s" : Math.floor(seconds / 60) + "m " + (seconds % 60) + "s";
+  const meta = elapsed + (task.waiting ? " · " + task.waiting + " 项等待" : "");
+  const label = line.querySelector(".log-task-label");
+  const info = line.querySelector(".log-task-meta");
+  if (label.textContent !== title) {
+    label.textContent = title;
+    line.title = title;
+  }
+  if (info.textContent !== meta) info.textContent = meta;
+  if (follow) view.scrollTop = view.scrollHeight;
+}
+
 function renderLogViews(html) {
-  [$("log"), $("bottomLog")].forEach((view) => {
-    if (!view) return;
+  for (const view of [$("log"), $("bottomLog")]) {
+    if (!view) continue;
     view.innerHTML = html || "";
+    renderTaskStatus(view, taskLog.current(activeAcc()));
     view.scrollTop = view.scrollHeight;
-  });
+  }
 }
 
 function isBottomLogExpanded() {
@@ -357,13 +401,20 @@ function logTo(email, msg, cls = "info", ts = null) {
   if (a) {
     a.logHtml = (a.logHtml || "") + line;
     if (email === activeAccount) {
-      renderLogViews(a.logHtml);
+      for (const view of [$("log"), $("bottomLog")]) {
+        if (!view) continue;
+        const follow = !view.clientHeight || view.scrollHeight - view.scrollTop - view.clientHeight < 4;
+        const tail = view.querySelector(".log-task");
+        if (tail) tail.insertAdjacentHTML("beforebegin", line);
+        else view.insertAdjacentHTML("beforeend", line);
+        if (follow) view.scrollTop = view.scrollHeight;
+      }
       if (currentSection !== "logs" && !isBottomLogExpanded()) { logUnread++; updateLogBadge(); }
     } else {
       a.logUnread = (a.logUnread || 0) + 1;
       updateAccountSwitcherUnread(email);
     }
-  } else {
+  } else if (!activeAcc()) {
     renderLogViews(($("log")?.innerHTML || "") + line);
   }
 }
@@ -417,7 +468,7 @@ function setBottomLogExpanded(expanded) {
     setBottomLogHeight(bottomLogHeight ?? defaultBottomLogHeight());
     logUnread = 0;
     updateLogBadge();
-    const html = activeAcc()?.logHtml || $("log")?.innerHTML || "";
+    const html = activeAcc()?.logHtml ?? $("log")?.innerHTML ?? "";
     renderLogViews(html);
   }
 }
@@ -494,7 +545,25 @@ const LOGIN_HINT =
   '不再保存密码；登录成功后由系统安全存储登录token。';
 let loginMode = "password", loginTarget = "", loginViewSequence = 0, loginGateMessage = "";
 let loadingSavedAccounts = false;
+let loginIntro = null;
 const loginSelected = new Set(), loginPending = new Set(), loginErrors = new Map();
+
+// 只在首次进入主页时播放。播放器只接触卡片布局，不接收账号和表单值。
+function beginLoginIntro() {
+  if (activeAccount || loginPending.size || !window.LucimaIntro) return;
+  try {
+    const shot = window.LucimaIntro.begin({
+      pending: () => loginPending.size > 0,
+    });
+    loginIntro = shot;
+    shot.finished.then(() => {
+      if (loginIntro === shot) loginIntro = null;
+    });
+  } catch {
+    // 旧 WebView 无法初始化画布时仍按原流程登录。
+    window.LucimaIntro.clear();
+  }
+}
 
 function loginStatus(message, kind = "hint") {
   const box = $("loginStatus");
@@ -554,9 +623,15 @@ function openLoginPage(mode, target = "") {
   $("loginView").classList.remove("hidden");
   renderSavedAccounts();
   renderLoginControls();
+  if (!activeAccount) window.LucimaIntro?.prepare();
 }
 
 function returnToLoggedInAccount() {
+  // Android 系统返回键与桌面 Esc 一样只跳过动画，登录请求继续。
+  if (loginIntro) {
+    loginIntro.skip();
+    return true;
+  }
   if (!activeAccount || $("loginView").classList.contains("hidden")
       || document.querySelector('[aria-modal="true"]:not(.hidden)')?.getClientRects().length) return false;
   loginViewSequence++;
@@ -577,7 +652,7 @@ async function loginOneAccount(email, password, view) {
       ? await api("/api/login", { account: email, password })
       : await api("/api/login/saved", { account: email });
   } catch (e) {
-    loginErrors.set(email, `登录失败：${e.message}`);
+    loginErrors.set(email, requestFailure("登录失败", e));
     const profile = savedAccount(email);
     if (!password && e.httpStatus === 401 && profile) {
       profile.tokenError = true;
@@ -603,6 +678,7 @@ async function loginOneAccount(email, password, view) {
     ensureAccountStarted(data.account);
   } else if (!viewingLogin) renderAccountSwitcher();
   if (!$("loginView").classList.contains("hidden")) renderLoginControls();
+  if (!activeAccount && !loginPending.size) loginIntro?.fail();
 }
 
 async function doLogin() {
@@ -613,8 +689,10 @@ async function doLogin() {
   if (!saved && !account) return loginStatus("请填写账号", "err");
   if (!saved && !password && !hasSavedToken(account)) return loginStatus("请填写密码", "err");
   const emails = saved ? quickLoginAccounts().map(item => item.account).filter(email => loginSelected.has(email)) : [account];
-  const requests = emails.filter(email => !loginPending.has(email))
-    .map(email => loginOneAccount(email, password, loginViewSequence));
+  const pending = emails.filter(email => !loginPending.has(email));
+  if (!pending.length) return;
+  beginLoginIntro();
+  const requests = pending.map(email => loginOneAccount(email, password, loginViewSequence));
   $("password").value = "";
   renderLoginControls();
   await Promise.all(requests);
@@ -624,6 +702,7 @@ async function doLogin() {
 // 把后端登录负载写入前端账号表。
 function rememberAccount(data) {
   const email = data.account;
+  if (ACCOUNTS[email]?.shopRuns) shopRefresh.dispose(ACCOUNTS[email], "replace");
   ACCOUNTS[email] = {
     status: data.status || {},
     resourceGauges: {},
@@ -645,6 +724,8 @@ function rememberAccount(data) {
     inventoryEpoch: null,
     inventoryRevision: 0,
     inventoryRetiredEpochs: new Set(),
+    equipmentTargetRevision: data.equipmentRevision ?? null,
+    equipmentCount: data.equipmentCount ?? null,
     redeemCodes: data.redeemCodes || { codes: [], lastUpdated: null, refreshError: null },
     connection: data.connection || { connected: true, reason: null, changedAt: null },
     duplicateLoginLogged: false,
@@ -708,21 +789,10 @@ function connectionBlockedMessage(state) {
 }
 
 function stopManualTasksForMaintenance(email) {
-  const account = ACCOUNTS[email];
-  if (shopRunning[email]) {
-    shopStopRequested[email] = true;
-    if (account?.secretShopPending) {
-      resolveSecretShopPending(account.secretShopPending.id, email, { action: "stop", count: 0 });
-    }
-  }
-  if (starSourceRunning[email]) {
-    starSourceStopRequested[email] = true;
-    if (account?.starSourcePending) {
-      resolveStarSourcePending(account.starSourcePending.id, email, { action: "stop" });
-    }
-  }
-  if (customizedEquipRunning[email]) customizedEquipStopRequested[email] = true;
-  if (sweepRunning[email]) sweepStopRequested[email] = true;
+  shopRefresh.stopAll(ACCOUNTS[email], "maintenance");
+  const craft = ACCOUNTS[email]?.customizedEquipRun;
+  if (craft) craft.stopRequested = true;
+  stopAccountSweeps(email);
   if (actRunning[email]) actStopReason[email] = "connection";
   const loop = DEV_LOOP_STATES.get(email);
   if (loop?.running) {
@@ -815,40 +885,56 @@ function switchAccount(email) {
   renderConnectionState(email);
   NEXT_CLAIMS = a.nextClaims || {};
   renderStatus(a.status || {});
-  loadRoster(email);           // 团员/物品清单（按账号缓存，首次拉取）
+  const rosterReady = loadRoster(email);
   loadTasks();                 // 重渲染开关/手动面板（反映该账号的 toggles/params）
   // 恢复该账号日志到完整日志页和底部日志抽屉。
   renderLogViews(a.logHtml || "");
   logUnread = 0; updateLogBadge();
   renderAccountSwitcher();
-  renderDevConsole();          // 控制台的 route/data 输入是按账号记的，切号要重载
+  renderDevConsole();          // 切换账号后重新加载对应的输入。
   // 已登录账号间切换只更新账号数据，保留当前板块和工具箱子页面。
   if (!preservePage) showSection("info");
   else if (window.innerWidth <= 820) setDrawer(false);
   window.dispatchEvent(new CustomEvent("lucima:account-change", { detail: { account: email } }));
+  // 首个成功的账号先显示主页。只为首屏团员列表留出至多 550ms，其余账号继续并行。
+  const shot = loginIntro;
+  if (!preservePage && shot) {
+    const deadline = new Promise(resolve => setTimeout(resolve, 550));
+    Promise.race([rosterReady, deadline]).then(shot.ready, shot.ready);
+  }
+}
+
+// 从点击下线起就不再发起下一轮。下线失败保留账号及已返回的装备，允许手动重启。
+async function removeOnlineAccount(email, action) {
+  const account = ACCOUNTS[email];
+  if (account?.removing) return;
+  if (account) {
+    account.removing = true;
+    shopRefresh.stopAll(account, action);
+    if (account.customizedEquipRun) account.customizedEquipRun.stopRequested = true;
+    stopAccountSweeps(email);
+  }
+  try { await api("/api/accounts/" + action, { account: email }); }
+  catch (error) {
+    if (account) account.removing = false;
+    showMessageToast((action === "delete" ? "删除账号失败：" : "下线失败：") + error.message, "err");
+    return;
+  }
+  if (ACCOUNTS[email] !== account) return;
+  shopRefresh.dispose(account, action);
+  if (action === "delete") SAVED_ACCTS = SAVED_ACCTS.filter(a => a.account !== email);
+  delete ACCOUNTS[email];
+  afterAccountGone(email);
 }
 
 // 下线（保留存档，可再连接）
 async function accLogout(email) {
-  try { await api("/api/accounts/logout", { account: email }); }
-  catch (error) {
-    showMessageToast(`下线失败：${error.message}`, "err");
-    return;
-  }
-  delete ACCOUNTS[email];
-  afterAccountGone(email);
+  await removeOnlineAccount(email, "logout");
 }
 
 // 删除账号（下线 + 清存档）
 async function accDelete(email) {
-  try { await api("/api/accounts/delete", { account: email }); }
-  catch (error) {
-    showMessageToast(`删除账号失败：${error.message}`, "err");
-    return;
-  }
-  SAVED_ACCTS = SAVED_ACCTS.filter((a) => a.account !== email);
-  delete ACCOUNTS[email];
-  afterAccountGone(email);
+  await removeOnlineAccount(email, "delete");
 }
 
 // 某账号从在线列表移除后：切到另一个在线账号，或回到登录页
@@ -862,7 +948,7 @@ function afterAccountGone(email) {
   } else {
     activeAccount = null;
     window.dispatchEvent(new CustomEvent("lucima:account-change", { detail: { account: null } }));
-    const el = $("log"); if (el) el.innerHTML = "";
+    renderLogViews("");
     openLoginPage("saved");
     // Returning to the login page starts a fresh update gate as well.
     runStartupUpdateCheck();
@@ -883,6 +969,10 @@ function logResult(r, prefix = "", email = activeAccount, ts = null) {
   const lines = r.lines && r.lines.length ? r.lines : [r.detail];
   lines.forEach((ln) => {
     if (ln == null || (typeof ln === "string" && !ln.trim())) return;
+    if (r.id === "shop_free" && r.hold && ln === r.hold.message) {
+      logTo(email, `[${prefix}${r.name}] ${filterEscape(ln)}`, "warn", ts);
+      return;
+    }
     // 掉落行：道具文字 + 装备名，**合成一条**（装备名各自可点击展开详情卡片）
     if (ln && typeof ln === "object" && ln.type === "drop") {
       const links = (ln.equips || []).map((e) => {
@@ -895,7 +985,7 @@ function logResult(r, prefix = "", email = activeAccount, ts = null) {
       const parts = ln.text ? [ln.text, ...links] : links;
       logTo(email, `[${prefix}${r.name}] ${filterEscape(ln.prefix ?? "获得 ")}${parts.join("、")}`, cls, ts);
     } else {
-      logTo(email, `[${prefix}${r.name}] ${ln}`, cls, ts);
+      logTo(email, `[${prefix}${r.name}] ${filterEscape(ln)}`, cls, ts);
     }
   });
 }
@@ -982,6 +1072,7 @@ function gaugeHTML({ key, label, color, icon }, g) {
 }
 
 function renderStatus(s) {
+  renderCustomizedEquipInfo(s.customizedEquip);
   $("avatar").innerHTML = s.avatar
     ? `<img src="${s.avatar}" alt="${s.name || ""}">`
     : (s.name || "?").slice(0, 1);
@@ -1001,21 +1092,10 @@ function renderStatus(s) {
   </div>`).join("");
 }
 
-// ---------- 团员 / 物品清单 ----------
+// ---------- 背包 ----------
 // 潜能等级图标（ImprintLV→字形：D/C/B/A/S/SS/SSS）。素材已复制进本项目 assets。
 const GRADE_ICON = "/assets/potential/";
 let rosterTab = "heroes";  // 当前 tab
-let heroElement = "all";
-let heroJob = "ALL";
-const HERO_ELEMENTS = [
-  { id: "all", icon: "/assets/ui/hero-all.png", label: "全部" },
-  { id: "Fire", icon: "/assets/attributes/fire.png", label: "火属性" },
-  { id: "Ice", icon: "/assets/attributes/water.png", label: "水属性" },
-  { id: "Earth", icon: "/assets/attributes/wood.png", label: "木属性" },
-  { id: "Light", icon: "/assets/attributes/light.png", label: "光属性" },
-  { id: "Dark", icon: "/assets/attributes/dark.png", label: "暗属性" },
-];
-const HERO_ELEMENT_IDS = new Set(HERO_ELEMENTS.map((element) => element.id));
 let itemCategory = "wealth";
 const ITEM_CATEGORIES = [
   { id: "enhancement", label: "强化芯片" },
@@ -1049,8 +1129,7 @@ async function enrichRosterElements(roster) {
   }
 }
 
-// Inventory versions are separate from full account-state refreshes. Only
-// settled item balances cross this channel; mail previews never enter it.
+// 物品余额和装备实例共用登录会话，各自按版本更新。邮件预览不计入背包。
 function observeInventoryVersion(email, data, schedule = true) {
   const a = ACCOUNTS[email];
   const epoch = data?.inventoryEpoch, revision = data?.inventoryRevision;
@@ -1060,9 +1139,16 @@ function observeInventoryVersion(email, data, schedule = true) {
   if (a.inventoryTargetEpoch && a.inventoryTargetEpoch !== epoch) {
     a.inventoryRetiredEpochs.add(a.inventoryTargetEpoch);
     a.inventoryTargetRevision = 0;
+    a.equipment = null;
+    a.equipmentTargetRevision = a.equipmentCount = null;
   }
   a.inventoryTargetEpoch = epoch;
   a.inventoryTargetRevision = Math.max(a.inventoryTargetRevision || 0, revision);
+  if (Number.isSafeInteger(data.equipmentRevision) && data.equipmentRevision > (a.equipmentTargetRevision ?? -1)) {
+    a.equipmentTargetRevision = data.equipmentRevision;
+    a.equipmentCount = data.equipmentCount;
+    if (schedule && email === activeAccount) updateRosterEquipment();
+  }
   if (schedule) syncInventory(email);
   return true;
 }
@@ -1086,6 +1172,11 @@ function applyInventorySnapshot(email, snapshot) {
     || (String(left.id) < String(right.id) ? -1 : String(left.id) > String(right.id) ? 1 : 0));
   a.inventoryEpoch = snapshot.epoch;
   a.inventoryRevision = snapshot.revision;
+  if (a.status?.customizedEquip && (snapshot.full || snapshot.items.some(item => item.id === "CEAP")
+      || snapshot.removed?.includes("CEAP"))) {
+    a.status.customizedEquip.points = byId.get("CEAP")?.count ?? 0;
+    if (email === activeAccount) renderCustomizedEquipInfo(a.status.customizedEquip);
+  }
   if (email === activeAccount) updateRosterItems(a.roster.items);
   return true;
 }
@@ -1115,10 +1206,15 @@ function syncInventory(email) {
   return a.inventoryPending;
 }
 
-// 团员按需加载；物品从这次完整列表的版本继续同步。
+// 团员按需加载；物品从这次完整列表的版本继续同步，装备在打开选卡时再读明细。
 async function loadRoster(email, force = false) {
   const a = ACCOUNTS[email];
   if (!a) return;
+  if (email === activeAccount && !a.roster) {
+    $("heroCount").textContent = $("itemCount").textContent = "";
+    $("rosterHeroes").innerHTML = $("rosterItems").innerHTML = '<div class="roster-empty">加载中…</div>';
+    updateRosterEquipment();
+  }
   if (a.roster && !force) {
     const cachedRoster = a.roster;
     const enriched = await enrichRosterElements(cachedRoster);
@@ -1132,6 +1228,7 @@ async function loadRoster(email, force = false) {
   try {
     const r = await enrichRosterElements(await api(`/api/roster?account=${encodeURIComponent(email)}`));
     if (ACCOUNTS[email] !== a || a.rosterLoadSeq !== loadSeq) return;
+    if (r.inventoryEpoch && !observeInventoryVersion(email, r, false)) return;
     const previousItems = a.roster?.items || [];
     a.roster = { ...r, items: previousItems };
     if (r.inventoryEpoch) {
@@ -1144,8 +1241,8 @@ async function loadRoster(email, force = false) {
     syncInventory(email);
   } catch (e) {
     if (ACCOUNTS[email] === a && a.rosterLoadSeq === loadSeq && email === activeAccount) {
-      $("rosterHeroes").innerHTML = `<div class="roster-empty">加载失败：${e.message}</div>`;
-      $("rosterItems").innerHTML = `<div class="roster-empty">加载失败：${e.message}</div>`;
+      $("rosterHeroes").innerHTML = $("rosterItems").innerHTML =
+        `<div class="roster-empty">加载失败：${filterEscape(e.message)}</div>`;
     }
   }
 }
@@ -1160,10 +1257,6 @@ function renderRoster(r) {
 
   // 应用当前 tab 可见性
   applyRosterTab();
-}
-
-function heroElementOf(hero) {
-  return HERO_ELEMENT_IDS.has(hero.element) ? hero.element : "other";
 }
 
 function heroPortraitHTML(h) {
@@ -1184,40 +1277,75 @@ function heroCardHTML(h) {
 }
 
 function renderRosterHeroes(heroes) {
-  const selected = heroes.filter((hero) =>
-    (heroElement === "all" || heroElementOf(hero) === heroElement)
-    && (heroJob === "ALL" || hero.job === heroJob));
-  const tabs = HERO_ELEMENTS.map(({ id, icon, label }) => `
-    <button type="button" class="hero-element-tab ${id === heroElement ? "active" : ""}"
-      data-hero-element="${id}" title="${label}" aria-label="${label}" aria-selected="${id === heroElement}" role="tab">
-      <img src="${icon}" alt="">
-    </button>`).join("");
-  const jobs = ENCYCLOPEDIA_JOBS.map(({ id, icon, label }) => `
-    <button type="button" class="hero-job-tab ${id === heroJob ? "active" : ""}"
-      data-hero-job="${id}" title="${id === "ALL" ? "全部职业" : label}" aria-label="${id === "ALL" ? "全部职业" : label}" aria-selected="${id === heroJob}" role="tab">
-      <img class="task-icon-light-invert" src="${icon}" alt="">
-    </button>`).join("");
-  const grid = selected.length
-    ? selected.map(heroCardHTML).join("")
-    : `<div class="roster-empty hero-element-empty">暂无符合筛选条件的团员</div>`;
-  $("rosterHeroes").innerHTML = `
-    <div class="hero-filters">
-      <div class="hero-filter-row"><span class="hero-filter-label">属性</span><div class="hero-element-tabs" role="tablist" aria-label="团员属性">${tabs}</div></div>
-      <div class="hero-filter-row"><span class="hero-filter-label">职业</span><div class="hero-job-tabs" role="tablist" aria-label="团员职业">${jobs}</div></div>
-    </div>
-    <div class="hero-grid">${grid}</div>`;
-  $("rosterHeroes").querySelectorAll(".hero-element-tab").forEach((button) => {
-    button.addEventListener("click", () => {
-      heroElement = button.dataset.heroElement;
-      renderRosterHeroes(heroes);
+  const root = $("rosterHeroes");
+  const account = activeAcc();
+  const filters = accountUiState().rosterFilters ||= { statuses: [], query: "" };
+  const context = { filters, ...ownedCharacterCatalog() };
+  root.innerHTML = `${ownedCharacterFiltersHTML("roster", "roster-hero-filters")}
+    <div class="hero-grid"></div>`;
+  const panel = root.querySelector(".roster-hero-filters");
+  const input = panel.querySelector("[data-roster-search]");
+  const status = panel.querySelector("[data-roster-status-filter]");
+  const grid = root.querySelector(".hero-grid");
+  const current = () => panel.isConnected && account === activeAcc();
+
+  function draw() {
+    const selected = filterOwnedCharacters(panel, "roster", heroes, context);
+    grid.innerHTML = selected.length ? selected.map(heroCardHTML).join("")
+      : `<div class="roster-empty hero-element-empty">${heroes.length ? "暂无符合筛选条件的团员" : "暂无团员"}</div>`;
+  }
+
+  // 登录只读本地团员数据，别名、拼音和状态等图鉴索引等到首次使用时再加载。
+  async function ensureCatalog() {
+    if (context.pending) return context.pending;
+    const cached = encyclopediaCharacterState();
+    if (cached.index) {
+      if (cached.index !== context.catalogIndex) {
+        Object.assign(context, ownedCharacterCatalog(), { error: false });
+        draw();
+      }
+      return;
+    }
+    context.loading = true;
+    context.error = false;
+    context.pending = loadEncyclopediaIndex({ collection: "characters" }).then(index => {
+      Object.assign(context, ownedCharacterCatalog(index));
+    }).catch(() => { context.error = true; }).finally(() => {
+      context.loading = false;
+      context.pending = null;
+      if (current()) draw();
     });
+    draw();
+    return context.pending;
+  }
+
+  bindCharacterSearchInput(input, panel.querySelector("[data-roster-search-clear]"), value => {
+    filters.query = value;
+    draw();
+    if (value && !context.error) void ensureCatalog();
   });
-  $("rosterHeroes").querySelectorAll(".hero-job-tab").forEach((button) => {
-    button.addEventListener("click", () => {
-      heroJob = button.dataset.heroJob;
-      renderRosterHeroes(heroes);
-    });
+  input.addEventListener("focus", () => { void ensureCatalog(); });
+  panel.addEventListener("click", async event => {
+    const button = event.target.closest("[data-roster-filter]");
+    if (button) {
+      const { rosterFilter: type, value } = button.dataset;
+      updateCharacterFilter(filters, type, value);
+      draw();
+      panel.querySelector(`[data-roster-filter="${type}"][data-value="${value}"]`)?.focus({ preventScroll: true });
+    } else if (event.target.closest("[data-roster-filter-retry]")) {
+      await ensureCatalog();
+    } else if (event.target.closest("[data-roster-status-filter]")) {
+      await ensureCatalog();
+      if (!current() || status.disabled || currentSection !== "info" || rosterTab !== "heroes") return;
+      openCharacterStatusFilter({ trigger: status, ui: context.ui, statuses: filters.statuses, onApply: statuses => {
+        if (!current()) return;
+        filters.statuses = statuses;
+        draw();
+      } });
+    }
   });
+  draw();
+  if (filters.query || filters.statuses.length) void ensureCatalog();
 }
 
 function itemCategoryOf(item) {
@@ -1291,15 +1419,147 @@ function updateRosterItems(items) {
 }
 
 function applyRosterTab() {
-  document.querySelectorAll(".rtab").forEach((b) =>
-    b.classList.toggle("active", b.dataset.rtab === rosterTab));
-  $("rosterHeroes").classList.toggle("active", rosterTab === "heroes");
-  $("rosterItems").classList.toggle("active", rosterTab === "items");
+  document.querySelectorAll(".roster-tabs .rtab").forEach(button => {
+    const active = button.dataset.rtab === rosterTab;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+    $(button.getAttribute("aria-controls")).classList.toggle("active", active);
+  });
+  updateRosterEquipment();
+}
+
+let rosterEquipmentFilters;
+function highlightEquipmentSubs(root, selected) {
+  for (const prop of root.querySelectorAll(".eq-sub")) {
+    prop.classList.toggle("is-match", selected.includes(prop.dataset.prop));
+  }
+}
+
+// 每件装备只保留一个固定比例的占位，接近可视区才创建图片、属性和角标。
+const equipmentVisibility = new IntersectionObserver(entries => {
+  for (const { target, isIntersecting } of entries) {
+    if (!target.isConnected) continue;
+    if (!isIntersecting) target.replaceChildren();
+    else if (!target.firstChild) {
+      target.innerHTML = equipCardHTML(target.equipmentCard);
+      const selected = target.parentElement.selectedSubs;
+      if (selected.length) highlightEquipmentSubs(target, selected);
+    }
+  }
+}, { root: $("content"), rootMargin: "400px 0px" });
+
+function renderEquipmentGrid(cards, selectedSubs) {
+  const grid = $("rosterEquipmentGrid");
+  // 增量更新保留未变卡片的引用。筛选、排序时也复用仍命中的占位和可见卡片。
+  const keep = new Set(cards);
+  const existing = new Map();
+  for (const slot of [...grid.children]) {
+    const card = slot.equipmentCard;
+    if (keep.has(card)) existing.set(card, slot);
+    else {
+      equipmentVisibility.unobserve(slot);
+      slot.remove();
+    }
+  }
+  if (grid.selectedSubs !== selectedSubs) {
+    grid.selectedSubs = selectedSubs;
+    highlightEquipmentSubs(grid, selectedSubs);
+  }
+  const fragment = document.createDocumentFragment();
+  let next = grid.firstElementChild;
+  for (const card of cards) {
+    if (next?.equipmentCard === card) {
+      if (fragment.firstChild) grid.insertBefore(fragment, next);
+      next = next.nextElementSibling;
+      continue;
+    }
+    let slot = existing.get(card);
+    if (!slot) {
+      slot = document.createElement("div");
+      slot.className = "roster-equipment-slot";
+      slot.equipmentCard = card;
+      equipmentVisibility.observe(slot);
+    }
+    fragment.append(slot);
+  }
+  grid.append(fragment);
+}
+
+function setRosterEquipment(equipment) {
+  const grid = $("rosterEquipmentGrid");
+  if (grid.equipment === equipment) return;
+  grid.equipment = equipment;
+  if (!equipment?.byId.size) {
+    rosterEquipmentFilters?.clear();
+    return;
+  }
+  rosterEquipmentFilters ||= createRosterEquipmentFilters($("rosterEquipmentFilters"), renderEquipmentGrid);
+  rosterEquipmentFilters.update(equipment.byId, accountUiState());
+}
+
+function updateRosterEquipment() {
+  const a = activeAcc();
+  $("equipmentCount").textContent = a?.equipmentCount ?? "";
+  if (!a || rosterTab !== "equipment" || currentSection !== "info") return;
+  const equipment = a.equipment;
+  setRosterEquipment(equipment);
+  const status = $("rosterEquipmentStatus");
+  const ready = equipment && equipment.revision >= (a.equipmentTargetRevision ?? 0);
+  if (ready) {
+    status.textContent = equipment.byId.size ? "" : "暂无装备";
+    return;
+  }
+  status.textContent = equipment ? "" : "加载中…";
+  if (!a.equipmentPending) void syncRosterEquipment(activeAccount, a);
+}
+
+async function syncRosterEquipment(email, a) {
+  const previous = a.equipment;
+  const requestedRevision = a.equipmentTargetRevision;
+  const query = new URLSearchParams({ account: email });
+  if (previous) {
+    query.set("epoch", previous.epoch);
+    query.set("since", String(previous.revision));
+  }
+  a.equipmentPending = true;
+  try {
+    const { equipment: snapshot } = await api(`/api/roster/equipment?${query}`);
+    if (ACCOUNTS[email] !== a) return;
+    if (!Array.isArray(snapshot?.items) || !Number.isSafeInteger(snapshot.revision)
+        || !snapshot.epoch || (!snapshot.full && previous?.epoch !== snapshot.epoch)) {
+      throw new Error("装备数据不完整");
+    }
+    if (!a.inventoryRetiredEpochs.has(snapshot.epoch)) {
+      if (previous?.epoch === snapshot.epoch && snapshot.revision < requestedRevision) {
+        throw new Error("装备数据尚未同步");
+      }
+      const byId = snapshot.full ? new Map() : new Map(previous.byId);
+      for (const id of snapshot.removed || []) byId.delete(id);
+      for (const card of snapshot.items) byId.set(card.id, card);
+      a.equipment = { epoch: snapshot.epoch, revision: snapshot.revision, byId };
+      if (snapshot.revision >= (a.equipmentTargetRevision ?? 0)) {
+        a.equipmentTargetRevision = snapshot.revision;
+        a.equipmentCount = byId.size;
+      }
+    }
+  } catch (error) {
+    if (ACCOUNTS[email] === a && email === activeAccount) {
+      $("rosterEquipmentStatus").innerHTML =
+        `装备加载失败：${filterEscape(error.message)}<button type="button" class="mini">重试</button>`;
+    }
+    return;
+  } finally {
+    a.equipmentPending = false;
+  }
+  // 请求期间可能有新结算。切走时只保留数据，下次进入再继续同步。
+  if (email === activeAccount) updateRosterEquipment();
 }
 
 // ---------- 任务 ----------
 let TASKS = [];
 let TOGGLE_TASKS = [];
+let taskCatalogReady = false;
+let taskCatalogRequest = null;
 const TEST_ACTIVE_ACCOUNT_SS = "ark_test_active_account";
 const TASK_ICONS = {
   month_signin: "📅", daily_achievement: "🎯", claim_mail: "✉️",
@@ -1531,6 +1791,7 @@ function fmtCharge(c) {
 // 把每个开关旁的"下次可领"文案刷新（读 NEXT_CLAIMS 内存态，不发请求）
 // 同时处理 blocked：条件不满足的任务把整行置灰、开关禁用（原因显示在文案里）
 function renderNextClaims(taskId) {
+  if (!taskId || taskId === "shop_free") renderShopHold();
   const selector = taskId ? `#autoList .auto-item[data-id="${taskId}"]` : "#autoList .auto-item";
   document.querySelectorAll(selector).forEach((el) => {
     const nc = NEXT_CLAIMS[el.dataset.id];
@@ -1571,10 +1832,18 @@ function getToggles() { const a = activeAcc(); return (a && a.toggles) || {}; }
 function getAccParams() { const a = activeAcc(); return (a && a.params) || {}; }
 
 // 把当前账号的开关+参数同步到后端（持久化 + 后台调度据此执行）
-async function syncToggles() {
-  const a = activeAcc(); if (!a) return;
-  try { await api("/api/toggles", { toggles: a.toggles, params: a.params }); }
-  catch (e) { log(`保存开关失败：${e.message}`, "err"); }
+async function syncToggles(email = activeAccount) {
+  const a = ACCOUNTS[email]; if (!a) return;
+  // 这次提交已包含最新的商店方案，无需再等防抖计时器重复提交。
+  clearTimeout(a.shopFreeSchemeSyncTimer);
+  a.shopFreeSchemeSyncTimer = null;
+  const revision = a.stateRevision;
+  try {
+    const data = await api("/api/toggles", { account: email, toggles: a.toggles, params: a.params });
+    if (data.nextClaims && ACCOUNTS[email] === a && a.stateRevision === revision) {
+      applyStatus(email, null, data.nextClaims);
+    }
+  } catch (e) { logTo(email, `保存开关失败：${e.message}`, "err"); }
 }
 
 // 按物品 ID 保存选择，避免将部分芯片反向展开为全部部位。
@@ -1668,18 +1937,34 @@ function bindShopBuyTargets(root, getSelectedIds, saveSelectedIds) {
   sync();
 }
 
+// 任务定义和购买目标全账号共用。切号时同步重建面板，旧账号的按钮不能留到下一帧。
 async function loadTasks() {
-  const { toggle, manual, buyTargets } = await api("/api/tasks");
-  TOGGLE_TASKS = toggle;
-  TASKS = manual;
-  // 购买目标表以后端为准；缺失就报错，不本地兜一份默认值（那正是漏买芯片的根因）
-  if (!Array.isArray(buyTargets) || !buyTargets.length) {
-    log("购买目标表加载失败（后端未返回 buyTargets），自动购买目标不可用", "err");
-  } else {
-    BUY_TARGETS = buyTargets;
+  if (!taskCatalogReady) {
+    if (taskCatalogRequest) return taskCatalogRequest;
+    taskCatalogRequest = loadTaskCatalog().finally(() => { taskCatalogRequest = null; });
+    await taskCatalogRequest;
   }
-  renderAutoPanel(toggle);
-  renderManualPanel(manual);
+  // 首次加载期间可能已经切号或下线，只渲染当前账号一次。
+  if (!taskCatalogReady || !activeAcc()) return;
+  renderAutoPanel(TOGGLE_TASKS);
+  renderManualPanel(TASKS);
+}
+
+async function loadTaskCatalog() {
+  const panels = [$("autoList"), $("taskList")];
+  for (const panel of panels) showOptionLoadFeedback(panel, "加载中…");
+  try {
+    const { toggle, manual, buyTargets } = await api("/api/tasks");
+    if (!Array.isArray(toggle) || !Array.isArray(manual)) throw new Error("任务列表数据不完整");
+    TOGGLE_TASKS = toggle;
+    TASKS = manual;
+    // 购买目标只使用后端下发的内容，不在本地猜测默认表。
+    if (Array.isArray(buyTargets) && buyTargets.length) BUY_TARGETS = buyTargets;
+    else log("购买目标表加载失败（后端未返回 buyTargets），自动购买目标不可用", "err");
+    taskCatalogReady = true;
+  } catch (error) {
+    for (const panel of panels) showOptionLoadFeedback(panel, requestFailure("任务列表加载失败", error), loadTasks);
+  }
 }
 
 // 自动功能面板：开关；带额外配置的任务在自身选项中展示。
@@ -1843,8 +2128,25 @@ function bindMailOptions(id) {
   }));
 }
 
+// The public list is shared by all accounts. Each account keeps its own rewards.
+let redeemCodeRefreshing = false;
+
 function redeemCodeState(email = activeAccount) {
   return ACCOUNTS[email]?.redeemCodes || { codes: [], lastUpdated: null, refreshError: null };
+}
+
+function applyRedeemCodes(email, state) {
+  const account = ACCOUNTS[email];
+  if (!account || !state || state.syncRevision < account.redeemCodes?.syncRevision) return;
+  account.redeemCodes = state;
+  if (email !== activeAccount) return;
+  const body = $("auto-redeem_code")?.querySelector(".auto-body");
+  if (body) {
+    const scrollLeft = body.querySelector(".redeem-code-table")?.scrollLeft || 0;
+    body.innerHTML = renderRedeemCodeOptions();
+    if (scrollLeft) body.querySelector(".redeem-code-table").scrollLeft = scrollLeft;
+    bindRedeemCodeOptions("redeem_code");
+  }
 }
 
 function redeemCodeStatus(status) {
@@ -1865,12 +2167,54 @@ function renderRedeemCodeOptions() {
     const content = status === "redeemed" ? record.detail || "" : "";
     return `<div class="redeem-code-row"><code>${filterEscape(entry.code || "")}</code><span>${filterEscape(entry.validUntil || "未注明")}</span><strong class="redeem-${status}">${statusText}</strong><span>${filterEscape(content)}</span></div>`;
   }).join("");
-  return `<div class="redeem-code-wrap"><div class="tdesc">最后更新日期：${filterEscape(updatedText)}</div>${state.refreshError ? `<div class="notice err">同步失败：${filterEscape(state.refreshError)}</div>` : ""}${state.sourceError ? `<div class="notice err">来源网页更新失败：${filterEscape(state.sourceError)}</div>` : ""}<div class="redeem-code-table"><div class="redeem-code-head"><span>兑换码</span><span>有效期</span><span>状态</span><span>内容</span></div>${rows || `<div class="tdesc">当前没有可用兑换码</div>`}</div></div>`;
+  const error = state.refreshError || state.sourceError;
+  const empty = error ? "暂无可用的本地数据" : state.lastUpdated ? "当前没有可用兑换码" : "正在同步兑换码…";
+  return `<div class="redeem-code-wrap">
+    <div class="act-option-head">
+      <span class="tdesc">最后更新日期：${filterEscape(updatedText)}</span>
+      <button type="button" class="act-options-refresh redeem-code-refresh" title="刷新兑换码" aria-label="刷新兑换码">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-rotate-cw"></use></svg>
+      </button>
+    </div>
+    ${error ? `<div class="notice err" role="status">${filterEscape(error)}</div>` : ""}
+    <div class="redeem-code-table"><div class="redeem-code-head"><span>兑换码</span><span>有效期</span><span>状态</span><span>内容</span></div>${rows || `<div class="tdesc">${empty}</div>`}</div></div>`;
+}
+
+function updateRedeemCodeRefreshButton() {
+  const button = $("auto-redeem_code")?.querySelector(".redeem-code-refresh");
+  if (!button) return;
+  button.disabled = redeemCodeRefreshing;
+  button.classList.toggle("loading", redeemCodeRefreshing);
+  button.setAttribute("aria-busy", String(redeemCodeRefreshing));
 }
 
 function bindRedeemCodeOptions(id) {
-  const root = $(`auto-${id}`);
-  if (!root) return;
+  const button = $(`auto-${id}`)?.querySelector(".redeem-code-refresh");
+  button?.addEventListener("click", refreshRedeemCodes);
+  updateRedeemCodeRefreshButton();
+}
+
+async function refreshRedeemCodes() {
+  const email = activeAccount, account = ACCOUNTS[email];
+  if (!account || redeemCodeRefreshing) return;
+  redeemCodeRefreshing = true;
+  updateRedeemCodeRefreshButton();
+  try {
+    const { redeemCodes } = await api("/api/redeem-codes/refresh", { account: email });
+    if (ACCOUNTS[email] !== account) return;
+    if (!redeemCodes || !Array.isArray(redeemCodes.codes)) throw new Error("兑换码列表数据不完整");
+    applyRedeemCodes(email, redeemCodes);
+    if (activeAccount === email && account.redeemCodes === redeemCodes && !redeemCodes.refreshError && !redeemCodes.sourceError) {
+      showMessageToast("兑换码列表已刷新", "ok");
+    }
+  } catch (error) {
+    if (activeAccount === email && ACCOUNTS[email] === account) {
+      showMessageToast(requestFailure("刷新兑换码失败", error), "err");
+    }
+  } finally {
+    redeemCodeRefreshing = false;
+    updateRedeemCodeRefreshButton();
+  }
 }
 
 function achievementCfg(email = activeAccount) {
@@ -1939,15 +2283,72 @@ function setShopFreeEquipCfg(patch) {
   const current = shopFreeEquipCfg();
   const nextSchemeId = patch.equipmentSchemeId || current.schemeId;
   const nextScheme = EQUIP_FILTER_SCHEMES_DATA.find((scheme) => scheme.id === nextSchemeId);
-  a.params = {
-    ...a.params,
-    shop_free: {
-      ...(a.params.shop_free || {}), ...patch,
-      equipmentSchemeId: nextSchemeId,
-      equipmentScheme: nextScheme ? JSON.parse(JSON.stringify(nextScheme)) : null,
-    },
+  const next = {
+    ...a.params.shop_free, ...patch,
+    equipmentSchemeId: nextSchemeId,
+    equipmentScheme: nextScheme ? JSON.parse(JSON.stringify(nextScheme)) : null,
   };
+  if (JSON.stringify(next) === JSON.stringify(a.params.shop_free)) return;
+  a.params = { ...a.params, shop_free: next };
   syncToggles();
+}
+
+// 两个入口展示同一批未购商品，不依赖上一条日志，也不占用装备卡片的位置。
+function renderShopHold() {
+  const account = activeAcc();
+  const hold = account?.nextClaims?.shop_free?.hold;
+  document.querySelectorAll(".shop-hold").forEach(area => {
+    area.classList.toggle("hidden", !hold);
+    if (!hold) { area.replaceChildren(); return; }
+    area.innerHTML = `<div><strong>已保留 ${filterEscape(hold.names)}</strong>
+      <span>${filterEscape(hold.note)}</span></div>
+      <button type="button" class="mini shop-hold-skip">跳过本次</button>`;
+    const button = area.querySelector(".shop-hold-skip");
+    button.disabled = !!account.shopReleasing;
+    button.onclick = () => {
+      if (activeAcc() === account && area.isConnected && account.nextClaims.shop_free?.hold === hold) {
+        void releaseShopHold();
+      }
+    };
+  });
+}
+
+async function releaseShopHold(wanted) {
+  const email = activeAccount;
+  const account = ACCOUNTS[email];
+  const hold = account?.nextClaims?.shop_free?.hold;
+  if (!hold || account.removing || account.refreshPending) return;
+  if (account.shopReleasing) {
+    if (wanted) account.shopReleaseWanted = wanted;
+    return;
+  }
+  if (wanted && !hold.manualIds?.some(sid => !wanted.includes(sid))) return;
+  const revision = account.stateRevision;
+  const current = () => ACCOUNTS[email] === account && account.stateRevision === revision;
+  account.shopReleasing = true;
+  renderShopHold();
+  try {
+    const data = await api("/api/shop/release", {
+      account:email, holdId:hold.id, wanted,
+      shopRun: { epoch:account.inventoryTargetEpoch, revision }
+    });
+    if (!current() || data.cancelled) return;
+    applyStatus(email, data.status, data.nextClaims);
+    if (!wanted) logTo(email, "[秘密商店] 已跳过本次待购商品：" + filterEscape(hold.names));
+  } catch (error) {
+    if (current()) {
+      logTo(email, "[秘密商店] " + filterEscape(error.message), "warn");
+      void refreshAccountStatus(email);
+    }
+  } finally {
+    account.shopReleasing = false;
+    const latest = account.shopReleaseWanted;
+    delete account.shopReleaseWanted;
+    if (current() && email === activeAccount) {
+      renderShopHold();
+      if (latest) void releaseShopHold(latest);
+    }
+  }
 }
 
 function renderShopFreeOptions(id) {
@@ -1974,6 +2375,7 @@ function renderShopFreeOptions(id) {
           </div>
         </div>
       </div>
+      <div class="shop-hold hidden" role="status"></div>
     </div>
     <div class="shop-right">
       <div class="card-area star-source-card-area shop-free-results" id="shop-free-results-${id}">
@@ -1987,6 +2389,7 @@ function bindShopFreeOptions(id) {
   const root = $(`auto-${id}`);
   if (!root) return;
   const body = root.querySelector(".auto-body");
+  renderShopHold();
   bindShopBuyTargets(root, wantedIds, setWantedIds);
   const equipToggle = body.querySelector(".free-equip-on");
   const equipControls = body.querySelector(".shop-free-equip-controls");
@@ -2022,7 +2425,7 @@ function freeShopResultHTML(state) {
       const status = cardStates[index] || "";
       const error = (state.cardErrors || {})[index];
       const label = status === "buying" ? "购买中…" : status === "bought" ? "已购买" : "购买";
-      const tag = status === "bought" ? '<span class="eq-flag buy">已购买</span>' : "";
+      const tag = status === "bought" ? "buy" : "";
       return `<div class="shop-free-card-item">${equipCardHTML(card, tag)}
         <div class="shop-free-card-actions"><button type="button" class="btn primary shop-free-buy" data-shelf-index="${index}"${status === "buying" || status === "bought" ? " disabled" : ""}>${label}</button></div>
         ${error ? `<div class="shop-free-card-error">${filterEscape(error)}</div>` : ""}</div>`;
@@ -2031,7 +2434,7 @@ function freeShopResultHTML(state) {
 
 function renderFreeShopResult(id, state, email = activeAccount) {
   const account = ACCOUNTS[email];
-  if (account) account.freeShopResult = { id, ...state };
+  if (account) account.freeShopResult = state ? { id, ...state } : null;
   if (email !== activeAccount) return;
   const area = $(`shop-free-results-${id}`);
   if (!area) return;
@@ -2046,7 +2449,9 @@ function renderFreeShopResult(id, state, email = activeAccount) {
     delete cardErrors[shelfIndex];
     renderFreeShopResult(id, { ...current, cardStates, cardErrors }, email);
     try {
-      const result = await api("/api/shop/buy", { account: email, index: shelfIndex });
+      const result = await api("/api/shop/buy", { account: email, index: shelfIndex,
+        shopRun: { shelfId: current.shelfId, epoch: account.inventoryTargetEpoch, revision: account.stateRevision } });
+      if (ACCOUNTS[email] !== account || account.freeShopResult?.shelfId !== current.shelfId) return;
       if (result.status) applyStatus(email, result.status, result.nextClaims);
       const latest = account.freeShopResult || current;
       const nextStates = { ...(latest.cardStates || {}) };
@@ -2062,19 +2467,21 @@ function renderFreeShopResult(id, state, email = activeAccount) {
       }
       renderFreeShopResult(id, { ...latest, cardStates: nextStates, cardErrors: nextErrors }, email);
     } catch (error) {
+      if (ACCOUNTS[email] !== account || account.freeShopResult?.shelfId !== current.shelfId) return;
       const latest = account.freeShopResult || current;
       const nextStates = { ...(latest.cardStates || {}) };
       const nextErrors = { ...(latest.cardErrors || {}), [shelfIndex]: error.message };
       delete nextStates[shelfIndex];
       renderFreeShopResult(id, { ...latest, cardStates: nextStates, cardErrors: nextErrors }, email);
-      logTo(email, `${SHOP_FREE_TAG} 购买出错：${error.message}`, "err");
+      logRequestFailure(email, `${SHOP_FREE_TAG} 购买出错`, error);
     }
   }));
 }
 
 function handleAutoTaskResult(result, prefix = "自动·", email = activeAccount, ts = null) {
-  if (result?.id === "shop_free" && result.equipmentMode
-      && Array.isArray(result.legendaryMatches)) {
+  // 旧快照的日志仍然显示，但不能把已失效的货架重新放回购买区。
+  if (result?.id === "shop_free" && result.stateRevision === ACCOUNTS[email]?.stateRevision
+      && result.equipmentMode && Array.isArray(result.legendaryMatches)) {
     renderFreeShopResult("shop_free", result, email);
   }
   logResult(result, prefix, email, ts);
@@ -2296,7 +2703,7 @@ async function runToggleTasks(ids, prefix = "自动·", quiet = false) {
       handleAutoTaskResult(r, prefix);
     });
   } catch (e) {
-    log(`自动任务执行失败：${e.message}`, "err");
+    logRequestFailure(activeAccount, "自动任务执行失败", e);
   } finally {
     if (liveLogTimer) {
       clearInterval(liveLogTimer);
@@ -2310,7 +2717,7 @@ async function runToggleTasks(ids, prefix = "自动·", quiet = false) {
 function onToggleChange(id, on) {
   const a = activeAcc(); if (!a) return;
   a.toggles = { ...a.toggles, [id]: on };
-  if (id === "auto_claim_mail" || id === "friend_support") {
+  if (id === "auto_claim_mail" || id === "friend_support" || id === "shop_free" || id === "redeem_code") {
     const email = activeAccount;
     if (!on) renderNextClaims(id);
     void syncToggles().then(() => refreshAccountStatus(email));
@@ -2358,8 +2765,13 @@ function renderMailboxWidget(t) {
       <button type="button" class="mini shop-toggle" aria-controls="mailbox-options">选项 ▸</button>
     </div>
     <div class="shop-body hidden" id="mailbox-options">
-      <div class="mailbox-feedback" role="status"></div>
-      <button type="button" class="mini mailbox-retry hidden">同步失败 · 重试</button>
+      <div class="mailbox-toolbar">
+        <div class="mailbox-feedback" role="status"></div>
+        <button type="button" class="mini mailbox-retry hidden">同步失败 · 重试</button>
+        <button type="button" class="mini mailbox-sort">
+          <span>最新在前</span><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-arrow-left"></use></svg>
+        </button>
+      </div>
       <div class="mailbox-list"></div>
       <div class="story-panel-actions"><button type="button" class="btn primary mailbox-claim" disabled>一键领取</button></div>
     </div>
@@ -2373,43 +2785,72 @@ function bindMailboxWidget(root) {
   const list = root.querySelector(".mailbox-list");
   const feedback = root.querySelector(".mailbox-feedback");
   const retry = root.querySelector(".mailbox-retry");
+  const sort = root.querySelector(".mailbox-sort");
   const claim = root.querySelector(".mailbox-claim");
   const options = root.querySelector(".shop-toggle");
   const cache = accountOptionCache("mailbox", email) || {
-    data: null, pending: null, claiming: false, error: "", lastReadRevision: null,
+    data: null, pending: null, claiming: null, error: "", lastReadRevision: null, oldestFirst: false,
   };
   setAccountOptionCache("mailbox", cache, email);
   const isCurrent = () => activeAccount === email && ACCOUNTS[email] === account && root.isConnected;
   let renderedData = null;
   let renderedCount = -1;
+  let renderedOrder, renderedDisabled, renderedClaim;
   const render = () => {
     if (!isCurrent()) return;
-    const rows = (cache.data?.mails || []).filter(mail => mail.expiryMs == null || mail.expiryMs > Date.now());
-    if (renderedData !== cache.data || renderedCount !== rows.length) {
+    const now = Date.now();
+    const rows = (cache.data?.mails || []).filter(mail => mail.expiryMs == null || mail.expiryMs > now);
+    const disabled = account.connection?.connected === false || !!cache.pending || !!cache.claiming;
+    const changed = renderedData !== cache.data || renderedCount !== rows.length || renderedOrder !== cache.oldestFirst;
+    if (changed) {
       renderedData = cache.data;
       renderedCount = rows.length;
-      list.innerHTML = rows.map(mail => {
+      renderedOrder = cache.oldestFirst;
+      const order = cache.oldestFirst ? "最早在前" : "最新在前";
+      sort.querySelector("span").textContent = order;
+      sort.classList.toggle("asc", cache.oldestFirst);
+      sort.title = `按发件时间排序，当前${order}，点击切换`;
+      sort.setAttribute("aria-label", sort.title);
+      sort.disabled = rows.length < 2;
+      rows.sort((a, b) => cache.oldestFirst ? a.sentMs - b.sentMs : b.sentMs - a.sentMs);
+      list.innerHTML = rows.map((mail, index) => {
         const rewards = (mail.items || []).map(item => `<span class="mailbox-reward" title="${filterEscape(item.name)}">
           <img src="${filterEscape(itemIcon(item.id))}" alt="" loading="lazy"><span>${filterEscape(item.name)} ×${fmtNum(item.count)}</span>
         </span>`).join("");
         const expiry = mail.expiryMs == null ? "有效期未知" : `有效期至 ${fmtClock(mail.expiryMs)}`;
         const message = filterEscape(mail.message);
         return `<div class="mailbox-row">
-          <div class="mailbox-row-head"><strong title="${message}">${message}</strong><small class="mailbox-expiry tdesc">${expiry}</small></div>
-          <div class="mailbox-row-bottom"><div class="mailbox-rewards">${rewards}</div><span class="mailbox-state">待领取</span></div>
+          <div class="mailbox-row-head"><strong id="mailbox-message-${index}" title="${message}">${message}</strong><small class="mailbox-expiry tdesc">${expiry}</small></div>
+          <div class="mailbox-row-bottom"><div class="mailbox-rewards">${rewards}</div>
+            <button type="button" class="mini mailbox-state" data-mail-id="${filterEscape(mail.id)}" title="领取该邮件" aria-describedby="mailbox-message-${index}">待领取</button>
+          </div>
         </div>`;
       }).join("");
     }
-    feedback.textContent = cache.pending ? (cache.data ? "正在同步邮箱…" : "加载中…")
-      : cache.data ? (rows.length ? "" : "暂无待领取邮件") : "";
+    if (changed || renderedDisabled !== disabled || renderedClaim !== cache.claiming) {
+      renderedDisabled = disabled;
+      renderedClaim = cache.claiming;
+      list.querySelectorAll(".mailbox-state").forEach(button => {
+        const receiving = cache.claiming?.mailId === button.dataset.mailId;
+        button.disabled = disabled;
+        button.setAttribute("aria-busy", String(receiving));
+        button.textContent = receiving ? "领取中" : "待领取";
+      });
+    }
+    let status = "";
+    if (cache.pending && !cache.claiming) status = cache.data ? "正在同步邮箱…" : "加载中…";
+    else if (!cache.error && cache.data) status = rows.length ? `待领取 ${rows.length} 封` : "暂无待领取邮件";
+    if (feedback.textContent !== status) feedback.textContent = status;
     retry.classList.toggle("hidden", !cache.error || !!cache.pending);
+    retry.disabled = !!cache.claiming;
     retry.title = cache.error;
-    const unavailable = account.connection?.connected === false;
-    claim.disabled = unavailable || !!cache.pending || cache.claiming || !rows.length;
-    claim.textContent = cache.claiming ? "领取中…" : "一键领取";
+    claim.disabled = disabled || !rows.length;
+    const label = cache.claiming?.mailId === null ? "领取中…" : "一键领取";
+    if (claim.textContent !== label) claim.textContent = label;
   };
   const load = (refresh = false) => {
     if (cache.pending) return cache.pending;
+    if (refresh && cache.claiming) return;
     cache.error = "";
     cache.pending = (async () => {
       try {
@@ -2449,24 +2890,36 @@ function bindMailboxWidget(root) {
     onRestore: render,
   });
   retry.addEventListener("click", () => void load(true));
-  claim.addEventListener("click", async () => {
-    if (cache.claiming || cache.pending) return;
-    cache.claiming = true;
+  sort.addEventListener("click", () => {
+    cache.oldestFirst = !cache.oldestFirst;
+    render();
+    list.scrollTop = 0;
+  });
+  const receive = async mailId => {
+    if (!isCurrent() || cache.claiming || cache.pending || account.connection?.connected === false) return;
+    cache.claiming = { mailId };
     render();
     try {
-      const { results } = await api("/api/tasks/run", { account: email, taskIds: ["claim_mail"], params: {} });
-      const result = results?.[0] || { ok: false, detail: "无返回", name: "一键领邮件" };
+      const params = mailId === null ? {} : { claim_mail: { mailId } };
+      const { results } = await api("/api/tasks/run", { account: email, taskIds: ["claim_mail"], params });
+      if (ACCOUNTS[email] !== account) return;
+      const result = results?.[0] || { ok: false, detail: "无返回", name: "邮件领取" };
       logResult(result, "", email);
       await load(false);
-      void refreshAccountStatus(email);
+      if (ACCOUNTS[email] === account) void refreshAccountStatus(email);
     } catch (error) {
-      logTo(email, `领取邮件失败：${error.message}`, "err");
+      if (ACCOUNTS[email] !== account) return;
+      logRequestFailure(email, "领取邮件失败", error);
       await load(false);
     } finally {
-      cache.claiming = false;
-      render();
+      cache.claiming = null;
       if (activeAccount === email && ACCOUNTS[email] === account) $("mailbox-claim_mail")?._renderMailbox?.();
     }
+  };
+  claim.addEventListener("click", () => void receive(null));
+  list.addEventListener("click", event => {
+    const button = event.target.closest(".mailbox-state");
+    if (button?.dataset.mailId && !button.disabled) void receive(button.dataset.mailId);
   });
   render();
 }
@@ -2489,7 +2942,7 @@ function renderMainStoryWidget(t) {
       </div>
       <div class="settings-row">
         <div class="settings-row-copy" id="main-story-team-label"><b>队伍</b></div>
-        <div class="settings-row-content main-story-team" role="group" aria-labelledby="main-story-team-label">
+        <div class="settings-row-content dd-slot main-story-team" role="group" aria-labelledby="main-story-team-label">
           <div class="dd-loading">等待加载</div>
         </div>
       </div>
@@ -2647,7 +3100,7 @@ function bindMainStoryWidget(root) {
       .catch(error => {
         if (!isCurrent() || optionsStale) return;
         loadError = true;
-        logTo(email, `[主线关卡] 检测关卡失败：${error.message}`, "err");
+        logRequestFailure(email, "[主线关卡] 检测关卡失败", error);
       })
       .finally(() => {
         pendingLoad = null;
@@ -2705,8 +3158,8 @@ function bindMainStoryWidget(root) {
       report(result.detail, result.skipped ? "info" : result.ok ? "ok" : "err");
       logResult({ ...result, name: "主线奖励" }, "", email);
     } catch (error) {
-      const detail = `主线奖励领取失败：${error.message}`;
-      logTo(email, detail, "err");
+      const detail = requestFailure("主线奖励领取失败", error);
+      logTo(email, filterEscape(detail), "err");
       report(detail, "err");
     } finally {
       setAccountOptionCache("mainStoryRewarding", null, email);
@@ -2735,6 +3188,7 @@ function bindMainStoryWidget(root) {
     }
     if (runPending || !canStart()) return;
     runPending = true;
+    const status = taskLog.start(email, "主线自动推关");
     applyMainStoryProgress(email, false, null);
     renderState();
     try {
@@ -2744,12 +3198,13 @@ function bindMainStoryWidget(root) {
       });
       if (result.status) applyStatus(email, result.status, result.nextClaims);
       const tone = result.ok ? "ok" : "warn";
-      if (result.detail) logTo(email, `[主线关卡] ${result.detail}`, tone);
+      logStorySummary(email, "主线关卡", result);
       report(result.detail, tone);
     } catch (error) {
-      logTo(email, `[主线关卡] ${error.message}`, "err");
+      logStageSummary(email, "主线关卡", error.message, "err", true);
       report(error.message, "err");
     } finally {
+      status.finish();
       applyMainStoryProgress(email, false, null);
       runPending = false;
       if (isCurrent()) {
@@ -2828,7 +3283,7 @@ async function runSingleTask(id, btn) {
     logResult(r);
     refreshStatus();
   } catch (e) {
-    log(`执行出错：${e.message}`, "err");
+    logRequestFailure(activeAccount, "执行出错", e);
     if (state) { state.textContent = "✗ 失败"; state.className = "tstate err"; }
   } finally {
     btn.disabled = false; btn.textContent = "启动";
@@ -2896,6 +3351,7 @@ function renderShopWidget(t) {
               ${dropdownHTML("shop-equip-scheme", starSourceSchemeOptions(), cfg.schemeId, "暂无筛选方案")}
             </div>
           </div>
+          <div class="shop-hold hidden" role="status"></div>
           <button type="button" class="btn primary shop-start">▶ 开始刷新</button>
         </div>
         <div class="shop-right">
@@ -2920,7 +3376,11 @@ function bindShopWidget(id) {
       setShopCfg({ count: parseInt(cntIn.value) });
     })
   );
-  bindShopBuyTargets(root, shopWantedIds, (wantedIds) => setShopCfg({ wantedIds }));
+  renderShopHold();
+  bindShopBuyTargets(root, shopWantedIds, (wantedIds) => {
+    setShopCfg({ wantedIds });
+    void releaseShopHold(wantedIds);
+  });
   const legOn = root.querySelector(".leg-on");
   const schemeWrap = root.querySelector(".shop-equip-scheme-wrap");
   legOn.addEventListener("change", () => {
@@ -2928,16 +3388,7 @@ function bindShopWidget(id) {
     setShopCfg({ legOn: legOn.checked });
   });
   bindDropdown(root.querySelector(".shop-equip-scheme"), (schemeId) => setShopCfg({ schemeId }));
-  root.querySelector(".shop-start").addEventListener("click", () => {
-    if (shopRunning[activeAccount]) requestSecretShopStop(id, activeAccount);
-    else runShopDiamond(id);
-  });
-  const saved = activeAcc()?.secretShopResult;
-  if (saved?.id === id) renderSecretShopState(id, saved);
-  if (shopRunning[activeAccount]) {
-    setSecretShopStartState(id, activeAccount,
-      shopStopRequested[activeAccount] ? "stopping" : (activeAcc()?.secretShopPending ? "matched" : "running"));
-  }
+  shopRefresh.bind(root, id, false, () => shopRefresh.start(id, false, getShopCfg()));
 }
 
 // 一轮刷新的产出统计：把后端 bought({StaticID:数量}) 按购买目标分组累加。
@@ -2963,517 +3414,13 @@ function shopGainSummary(total) {
   return parts.length ? `共获取 ${parts.join("、")}` : "";
 }
 
-const SHOP_TAG = "[秘密商店刷新(钻石)]";   // 该功能所有日志的统一前缀
-
-// 编排循环：严格"上一次买完再刷下一次"。
-// ⚠️ 账号在循环期间锁定为发起时的账号：所有请求显式带 email、日志写该账号缓冲，
-// 即使用户中途切到别的账号，请求与日志也不会串（之前读全局 activeAccount 会串账号）。
-const shopRunning = {};  // email -> bool，改为按账号，切账号后仍可各自刷
-const shopStopRequested = {};
-
 function secretShopStateHTML(state) {
-  if (state?.cards?.length) {
-    const cardStates = state.cardStates || {};
-    const buying = Object.values(cardStates).includes("buying");
-    return `<div class="star-source-result-head"><span>第 ${state.round} 次刷新命中</span>
-      <div class="star-source-result-actions"><b>${state.cards.length} 件装备</b>
-        ${state.kind === "matched" ? `<button type="button" class="btn ghost secret-shop-skip"${buying ? " disabled" : ""}>跳过</button>` : ""}
-      </div></div>
-      <div class="star-source-card-grid">${state.cards.map((card, cardIndex) => {
-        const shelfIndex = Number.isInteger(card.index) ? card.index : cardIndex;
-        const cardState = cardStates[shelfIndex] || "";
-        const stateTag = cardState === "bought" ? '<span class="eq-flag buy">已购买</span>' : "";
-        const buttonText = cardState === "buying" ? "购买中…" : cardState === "bought" ? "已购买" : "购买";
-        const error = (state.cardErrors || {})[shelfIndex];
-        return `<div class="star-source-card-item">${equipCardHTML(card, stateTag)}
-          <div class="star-source-card-actions"><button type="button" class="btn primary secret-shop-buy" data-shelf-index="${shelfIndex}"${cardState === "buying" || cardState === "bought" ? " disabled" : ""}>${buttonText}</button></div>
-          ${error ? `<div class="star-source-card-error">${filterEscape(error)}</div>` : ""}
-        </div>`;
-      }).join("")}</div>`;
-  }
-  const icon = '<img class="star-source-empty-icon" src="/assets/ui/equipment.png" alt="">';
-  if (state?.kind === "running") {
-    return `<div class="card-empty">${icon}<div class="ce-text">正在刷新 ${state.round} / ${state.total}</div></div>`;
-  }
-  if (state?.kind === "error") {
-    return `<div class="card-empty">${icon}<div class="ce-text">${filterEscape(state.message || "刷新失败")}</div></div>`;
-  }
-  if (state?.kind === "empty") {
-    if (state.equipmentEnabled === false) {
-      return `<div class="card-empty">${icon}<div class="ce-text">已完成 ${state.total} 次刷新</div></div>`;
-    }
-    const summaries = [];
-    if (state.purchasedMatches) summaries.push(`已购买 ${state.purchasedMatches} 件命中装备`);
-    if (state.skippedMatches) summaries.push(`已跳过 ${state.skippedMatches} 轮命中装备`);
-    return `<div class="card-empty">${icon}<div class="ce-text">已完成 ${state.total} 次刷新<br>${summaries.length ? summaries.join("，") : "没有符合方案的装备"}</div></div>`;
-  }
-  return `<div class="card-empty">${icon}<div class="ce-text">命中筛选方案的<b>传说装备</b><br>会在这里等待购买或跳过</div></div>`;
-}
-
-function renderSecretShopState(id, state, email = activeAccount) {
-  const account = ACCOUNTS[email];
-  if (account) account.secretShopResult = { id, ...state };
-  if (email !== activeAccount) return;
-  const area = $(`cardArea-${id}`);
-  if (!area) return;
-  area.classList.toggle("has-results", !!state?.cards?.length);
-  area.innerHTML = secretShopStateHTML(state);
-  bindSecretShopResultActions(id, email);
-}
-
-function setSecretShopStartState(id, email, mode) {
-  if (email !== activeAccount) return;
-  const button = $(`shop-${id}`)?.querySelector(".shop-start");
-  if (!button) return;
-  const stopping = mode === "stopping";
-  const active = mode === "running" || mode === "matched" || stopping;
-  button.disabled = stopping;
-  button.classList.toggle("task-stop-button", active);
-  button.textContent = stopping ? "停止中…" : active ? "停止" : "▶ 开始刷新";
-}
-
-function resolveSecretShopPending(id, email, decision) {
-  const account = ACCOUNTS[email];
-  const pending = account?.secretShopPending;
-  if (!pending || pending.id !== id) return false;
-  account.secretShopPending = null;
-  setSecretShopStartState(id, email, shopStopRequested[email] ? "stopping" : "running");
-  pending.resolve(decision);
-  return true;
-}
-
-function requestSecretShopStop(id, email) {
-  if (!email || !shopRunning[email]) return;
-  shopStopRequested[email] = true;
-  const account = ACCOUNTS[email];
-  const buying = Object.values(account?.secretShopResult?.cardStates || {}).includes("buying");
-  if (!buying && account?.secretShopPending) {
-    resolveSecretShopPending(id, email, { action: "stop", count: 0 });
-  } else {
-    setSecretShopStartState(id, email, "stopping");
-  }
-}
-
-function bindSecretShopResultActions(id, email) {
-  const account = ACCOUNTS[email];
-  const state = account?.secretShopResult;
-  if (!account || state?.id !== id || email !== activeAccount) return;
-  const area = $(`cardArea-${id}`);
-  if (!area) return;
-
-  area.querySelector(".secret-shop-skip")?.addEventListener("click", () => {
-    const current = account.secretShopResult;
-    if (Object.values(current?.cardStates || {}).includes("buying")) return;
-    const boughtCount = current.cards.reduce((count, card, cardIndex) => {
-      const shelfIndex = Number.isInteger(card.index) ? card.index : cardIndex;
-      return count + (current.cardStates?.[shelfIndex] === "bought" ? 1 : 0);
-    }, 0);
-    resolveSecretShopPending(id, email, { action: "skip", count: boughtCount });
-  });
-
-  area.querySelectorAll(".secret-shop-buy").forEach((button) => button.addEventListener("click", async () => {
-    const shelfIndex = Number(button.dataset.shelfIndex);
-    let current = account.secretShopResult;
-    if (!Number.isInteger(shelfIndex) || current?.kind !== "matched") return;
-    const card = current.cards.find((item, cardIndex) =>
-      (Number.isInteger(item.index) ? item.index : cardIndex) === shelfIndex);
-    const cardStates = { ...(current.cardStates || {}), [shelfIndex]: "buying" };
-    const cardErrors = { ...(current.cardErrors || {}) };
-    delete cardErrors[shelfIndex];
-    renderSecretShopState(id, { ...current, cardStates, cardErrors }, email);
-    try {
-      const result = await api("/api/shop/buy", { account: email, index: shelfIndex });
-      if (result.status) applyStatus(email, result.status, result.nextClaims);
-      current = account.secretShopResult;
-      const nextStates = { ...(current.cardStates || {}) };
-      const nextErrors = { ...(current.cardErrors || {}) };
-      if (result.ok) {
-        nextStates[shelfIndex] = "bought";
-        delete nextErrors[shelfIndex];
-        const equipmentName = [card?.setCN, card?.slotCN].filter(Boolean).join("·") || "目标装备";
-        logTo(email, `${SHOP_TAG} 已购买 ${equipmentName}`, "ok");
-      } else {
-        delete nextStates[shelfIndex];
-        nextErrors[shelfIndex] = result.detail || "购买失败";
-        logTo(email, `${SHOP_TAG} ${nextErrors[shelfIndex]}`, "err");
-      }
-      renderSecretShopState(id, { ...current, cardStates: nextStates, cardErrors: nextErrors }, email);
-      const allBought = result.ok && current.cards.every((item, cardIndex) => {
-        const itemIndex = Number.isInteger(item.index) ? item.index : cardIndex;
-        return nextStates[itemIndex] === "bought";
-      });
-      if (allBought) {
-        resolveSecretShopPending(id, email, { action: "bought", count: current.cards.length });
-      }
-    } catch (error) {
-      current = account.secretShopResult;
-      const nextStates = { ...(current.cardStates || {}) };
-      const nextErrors = { ...(current.cardErrors || {}), [shelfIndex]: error.message };
-      delete nextStates[shelfIndex];
-      renderSecretShopState(id, { ...current, cardStates: nextStates, cardErrors: nextErrors }, email);
-      logTo(email, `${SHOP_TAG} 购买出错：${error.message}`, "err");
-    }
-    if (shopStopRequested[email] && account.secretShopPending) {
-      resolveSecretShopPending(id, email, { action: "stop", count: 0 });
-    }
-  }));
-}
-
-function waitForSecretShopDecision(id, state, email) {
-  return new Promise((resolve) => {
-    const account = ACCOUNTS[email];
-    if (!account) {
-      resolve({ action: "skip", count: 0 });
-      return;
-    }
-    account.secretShopPending = { id, resolve };
-    renderSecretShopState(id, { ...state, kind: "matched", cardStates: {}, cardErrors: {} }, email);
-    setSecretShopStartState(id, email, "matched");
-  });
-}
-
-async function runShopDiamond(id) {
-  const email = activeAccount;
-  if (shopRunning[email]) return;
-  const cfg = getShopCfg();
-  const scheme = cfg.legOn
-    ? EQUIP_FILTER_SCHEMES_DATA.find((item) => item.id === cfg.schemeId)
-    : null;
-  if (cfg.legOn && (!scheme || !starSourceSchemeCanMatch(scheme))) {
-    const message = !scheme ? "请选择有效的装备筛选方案" : "当前装备筛选方案尚未配置任何适用套装";
-    logTo(email, `${SHOP_TAG} ${message}`, "warn");
-    return;
-  }
-  const schemeSnapshot = scheme ? JSON.parse(JSON.stringify(scheme)) : null;
-  shopRunning[email] = true;
-  shopStopRequested[email] = false;
-  setSecretShopStartState(id, email, "running");
-  const wanted = shopWantedIds();
-  const gained = {};   // 本次整轮的目标道具产出累计，结束后并进收尾那一条日志
-  let completed = 0;
-  let skippedMatches = 0;
-  let purchasedMatches = 0;
-  let endText = "刷新完成";   // 收尾文案：正常跑完/出错两种，与统计合成一句
-  let endLv = "ok";
-  let failed = false;
-  let stopped = false;
-  logTo(email, `${SHOP_TAG} 开始刷新：${cfg.count} 次${scheme ? `，装备方案“${scheme.name}”` : ""}`);
-  try {
-    for (let i = 1; i <= cfg.count; i++) {
-      await waitRequestDelayBetweenIterations(i, () => shopStopRequested[email]);
-      if (shopStopRequested[email]) {
-        endText = "已停止";
-        endLv = "warn";
-        stopped = true;
-        break;
-      }
-      renderSecretShopState(id, { kind: "running", round: i, total: cfg.count }, email);
-      const r = await api("/api/shop/reset", {
-        account: email, useGold: true, autoBuy: wanted,
-        equipmentScheme: schemeSnapshot,
-      });
-      completed = i;
-      if (r.status) applyStatus(email, r.status, r.nextClaims);  // 每次刷新/购买后即时更新主页资产
-      addShopGain(gained, r.bought);   // 失败中止的那次也可能已买到东西，先累加再判 ok
-      const stopAfterRequest = !!shopStopRequested[email];
-      if (!r.ok) {
-        const message = r.error || "未知错误";
-        renderSecretShopState(id, { kind: "error", message }, email);
-        logTo(email, `${SHOP_TAG} 第 ${i} 次刷新失败：${message}，停止`, "err");
-        endText = "刷新中止";
-        endLv = "err";
-        failed = true;
-        break;
-      }
-      (r.boughtLines || []).forEach((ln) => logTo(email, `${SHOP_TAG} 第 ${i} 次：${ln}`, "ok"));
-      const buyErrs = r.buyErrors || [];
-      buyErrs.forEach((ln) => logTo(email, `${SHOP_TAG} 第 ${i} 次：${ln}`, "err"));
-      const legendaryMatches = r.legendaryMatches || [];
-      if (legendaryMatches.length) {
-        if (stopAfterRequest) {
-          renderSecretShopState(id, {
-            kind: "matched", cards: legendaryMatches, round: i, total: cfg.count,
-            schemeName: scheme?.name || "",
-          }, email);
-          endText = "已停止";
-          endLv = "warn";
-          stopped = true;
-          break;
-        }
-        logTo(email, `${SHOP_TAG} 第 ${i} 次命中 ${legendaryMatches.length} 件装备，等待选择`, "ok");
-        const decision = await waitForSecretShopDecision(id, {
-          cards: legendaryMatches,
-          round: i,
-          total: cfg.count,
-          schemeName: scheme?.name || "",
-        }, email);
-        purchasedMatches += Number(decision?.count) || 0;
-        if (shopStopRequested[email]) {
-          endText = "已停止";
-          endLv = "warn";
-          stopped = true;
-          break;
-        }
-        if (decision?.action === "bought") {
-          if (i < cfg.count && !buyErrs.length) logTo(email, `${SHOP_TAG} 本轮命中装备已全部购买，继续刷新`, "ok");
-        } else {
-          skippedMatches += 1;
-          if (i < cfg.count && !buyErrs.length) logTo(email, `${SHOP_TAG} 已跳过本轮剩余命中装备，继续刷新`);
-        }
-      }
-      if (shopStopRequested[email]) {
-        endText = "已停止";
-        endLv = "warn";
-        stopped = true;
-        break;
-      }
-      // 普通自动购买目标没买成时继续刷新只会白耗钻石，因此仍按原逻辑停止；若同轮
-      // 也命中装备，先让用户看完并处理卡片，再执行停止逻辑。
-      if (buyErrs.length) {
-        const message = "有自动购买目标未购成，已停止刷新";
-        renderSecretShopState(id, { kind: "error", message }, email);
-        logTo(email, `${SHOP_TAG} 第 ${i} 次有目标未购成，停止刷新（避免白耗钻石）`, "warn");
-        endText = "刷新中止";
-        endLv = "warn";
-        failed = true;
-        break;
-      }
-      if (!(r.boughtLines || []).length && !legendaryMatches.length) {
-        logTo(email, `${SHOP_TAG} 第 ${i} 次：无目标道具`);
-      }
-    }
-    if (!failed && !stopped) {
-      renderSecretShopState(id, {
-        kind: "empty",
-        total: completed,
-        skippedMatches,
-        purchasedMatches,
-        equipmentEnabled: !!scheme,
-      }, email);
-    }
-  } catch (e) {
-    endText = `刷新出错：${e.message}`;
-    endLv = "err";
-    renderSecretShopState(id, { kind: "error", message: e.message }, email);
-  } finally {
-    // 收尾一条日志 = 完成/出错 + 本轮统计。放 finally 里，提前中止(缺钱停止/出错)
-    // 也能看到已获取的东西；一件没买到时只留前半句。
-    const summary = shopGainSummary(gained);
-    logTo(email, `${SHOP_TAG} ${endText}${summary ? "，" + summary : ""}`, endLv);
-    shopRunning[email] = false;
-    delete shopStopRequested[email];
-    if (ACCOUNTS[email]) ACCOUNTS[email].secretShopPending = null;
-    setSecretShopStartState(id, email, "idle");
-    refreshAccountStatus(email);
-  }
-}
-
-const CARD_EMPTY = `<div class="card-empty">
-  <img class="ce-icon-img" src="/assets/ui/equipment.png" alt="">
-  <div class="ce-text">命中筛选方案的<b>传说装备</b><br>会在这里等待购买或跳过</div>
-</div>`;
-
-const EQUIP_STAT_ICONS = Object.freeze({
-  AttackValue: "Attack.png",
-  AttackRate: "Attack.png",
-  DefenceValue: "Defense.png",
-  DefenceRate: "Defense.png",
-  HPValue: "Health.png",
-  HPRate: "Health.png",
-  CriticalRate: "Critical.png",
-  CriticalDamageRate: "CriticalDamage.png",
-  SpeedValue: "Speed.png",
-  EffectHitRate: "EffectHit.png",
-  ResistanceRate: "Resistance.png",
-});
-
-const EQUIP_STAT_ICONS_BY_LABEL = Object.freeze({
-  "攻击力": "Attack.png",
-  "防御力": "Defense.png",
-  "生命值": "Health.png",
-  "暴击率": "Critical.png",
-  "暴击伤害": "CriticalDamage.png",
-  "速度": "Speed.png",
-  "效果命中": "EffectHit.png",
-  "效果抵抗": "Resistance.png",
-});
-
-function equipStatIcon(prop = {}) {
-  const file = EQUIP_STAT_ICONS[prop.type] || EQUIP_STAT_ICONS_BY_LABEL[prop.label] || "EffectHit.png";
-  return `/assets/stats/${file}`;
-}
-
-function equipStatHTML(prop = {}, className) {
-  const label = prop.label || "属性";
-  const value = prop.text != null ? prop.text : "—";
-  return `<div class="${className}" title="${label}">
-    <img class="eq-stat-icon" src="${equipStatIcon(prop)}" alt="${label}">
-    <strong>${value}</strong>
-  </div>`;
-}
-
-// 装备详情卡片 HTML（秘密商店手选 + 讨伐掉落弹窗共用同一套模组）
-function equipCardHTML(c, stateTag = "") {
-  const tier = Math.max(0, Math.min(4, Number(c.classLV) || 0));
-  const enhance = Math.max(0, Math.round(Number(c.enhance) || 0));
-  const main = equipStatHTML(c.mainProp, "eq-main");
-  const subs = (c.subProps || []).slice(0, 4)
-    .map((prop) => equipStatHTML(prop, "eq-sub"))
-    .join("");
-  const name = c.name || "未知装备";
-
-  return `<div class="eq-card-shell">
-    <div class="eq-card" data-tier="${tier}">
-    <div class="eq-visual">
-      <div class="eq-icon-frame">
-        <img class="eq-img${c.img ? "" : " eq-img-placeholder"}" src="${c.img || "/assets/ui/equipment.png"}" alt="${c.img ? name : ""}">
-        ${c.level != null ? `<span class="eq-level">${c.level}</span>` : ""}
-        ${enhance > 0 ? `<span class="eq-enhance">+${enhance}</span>` : ""}
-        ${c.setIcon ? `<span class="eq-set-mark" title="${c.setCN || ""}套装"><img src="${c.setIcon}" alt="${c.setCN || ""}套装"></span>` : ""}
-      </div>
-    </div>
-    <div class="eq-detail">
-      <div class="eq-name">${name}</div>
-      <div class="eq-kind"><span>${c.tierName || ""}</span>${c.slotCN ? `<i>·</i><b>${c.slotCN}</b>` : ""}</div>
-      ${stateTag}
-      ${main}
-      <div class="eq-score"><strong>${c.auxScore != null ? c.auxScore : "—"}</strong></div>
-      <div class="eq-divider"></div>
-      <div class="eq-subs">${subs}</div>
-    </div>
-    </div>
-  </div>`;
-}
-
-// 装备卡片按固定 360x180 设计，外层容器根据可用宽度等比例缩放。
-const equipCardResizeObserver = typeof ResizeObserver !== "undefined"
-  ? new ResizeObserver((entries) => entries.forEach((entry) => fitEquipCardShell(entry.target)))
-  : null;
-const equipCardMutationObserver = typeof MutationObserver !== "undefined"
-  ? new MutationObserver((records) => records.forEach((record) => record.addedNodes.forEach((node) => {
-    if (node.nodeType !== 1) return;
-    if (node.matches?.(".eq-card-shell")) observeEquipCardShell(node);
-    node.querySelectorAll?.(".eq-card-shell").forEach(observeEquipCardShell);
-  })))
-  : null;
-
-function fitEquipCardShell(shell) {
-  if (!shell?.isConnected) return;
-  const width = Math.min(360, Math.max(0, shell.getBoundingClientRect().width));
-  if (!width) return;
-  const scale = width / 360;
-  shell.style.setProperty("--eq-card-scale", scale.toFixed(5));
-  shell.style.height = `${(180 * scale).toFixed(2)}px`;
-}
-
-function observeEquipCardShell(shell) {
-  if (!shell || shell.dataset.eqObserved) return;
-  shell.dataset.eqObserved = "1";
-  equipCardResizeObserver?.observe(shell);
-  fitEquipCardShell(shell);
-}
-
-function initEquipCardShells() {
-  document.querySelectorAll(".eq-card-shell").forEach(observeEquipCardShell);
-  equipCardMutationObserver?.observe(document.body, { childList: true, subtree: true });
-  window.addEventListener("resize", () => {
-    document.querySelectorAll(".eq-card-shell").forEach(fitEquipCardShell);
-  }, { passive: true });
-}
-
-// 传说装备手选：状态存 ACCOUNTS[email].pick（按账号），不绑定 DOM——
-// 切走账号则卡片保留、循环挂起(await 未 resolve)；切回来 renderPickArea 恢复继续选。
-// 每个账号页面只显示自己的商店卡片。
-function pickLegendaries(id, cards, round, email = activeAccount) {
-  return new Promise((resolve) => {
-    const a = ACCOUNTS[email];
-    if (!a) { resolve(); return; }
-    a.pick = {
-      id, cards, round,
-      cur: 0,
-      decided: new Array(cards.length).fill(null),
-      resolve,
-    };
-    renderPickArea(email);
-  });
-}
-
-// 把某账号的手选状态渲染到其商店卡片区（仅当前查看该账号时才画进 DOM）。
-function renderPickArea(email) {
-  const a = ACCOUNTS[email];
-  const pk = a && a.pick;
-  if (!pk) return;
-  if (email !== activeAccount) return;           // 不是当前账号：不渲染（切回来时再画）
-  const area = $(`cardArea-${pk.id}`);
-  if (!area) return;
-  const { cards, decided, cur, round } = pk;
-  const c = cards[cur];
-  const st = decided[cur];
-  const remain = decided.filter((x) => x === null).length;
-  const stateTag = st === "buy" ? `<span class="eq-flag buy">已购买</span>`
-    : st === "skip" ? `<span class="eq-flag skip">已跳过</span>` : "";
-  area.innerHTML = `
-    ${equipCardHTML(c, stateTag)}
-    <div class="card-foot">
-      <div class="card-nav">
-        <button type="button" class="cnav" data-nav="-1" ${cur === 0 ? "disabled" : ""}>◀</button>
-        <span class="cidx">第 ${round} 屏 · 传说 ${cur + 1}/${cards.length}</span>
-        <button type="button" class="cnav" data-nav="1" ${cur === cards.length - 1 ? "disabled" : ""}>▶</button>
-      </div>
-      <div class="card-btns">
-        <button type="button" class="btn ghost card-skip">${st === "skip" ? "已跳过" : "跳过"}</button>
-        <button type="button" class="btn primary card-buy" ${st ? "disabled" : ""}>${st === "buy" ? "已购买" : "购买"}</button>
-      </div>
-      <div class="card-hint">全部处理完后继续下一次刷新（剩余 ${remain} 张未决策）</div>
-    </div>`;
-  area.querySelectorAll(".cnav").forEach((b) =>
-    b.addEventListener("click", () => { pk.cur += parseInt(b.dataset.nav); renderPickArea(email); })
-  );
-  area.querySelector(".card-skip").addEventListener("click", () => { pk.decided[pk.cur] = "skip"; pickNext(email); });
-  area.querySelector(".card-buy").addEventListener("click", async () => {
-    const buyBtn = area.querySelector(".card-buy");
-    buyBtn.disabled = true; buyBtn.textContent = "购买中…";
-    const c2 = pk.cards[pk.cur];
-    try {
-      const res = await api("/api/shop/buy", { account: email, index: c2.index });
-      if (res.status) applyStatus(email, res.status, res.nextClaims);
-      if (res.ok) { logTo(email, `${SHOP_TAG} ${res.detail}`, "ok"); pk.decided[pk.cur] = "buy"; }
-      else { logTo(email, `${SHOP_TAG} ${res.detail}`, "err"); pk.decided[pk.cur] = "skip"; }
-    } catch (e) { logTo(email, `购买出错：${e.message}`, "err"); pk.decided[pk.cur] = "skip"; }
-    pickNext(email);
-  });
-}
-
-// 手选推进到下一张未决策；全部决策完 → 清状态 + 恢复空占位 + resolve（放行刷新循环）。
-function pickNext(email) {
-  const a = ACCOUNTS[email];
-  const pk = a && a.pick;
-  if (!pk) return;
-  if (pk.decided.every((x) => x !== null)) {
-    const resolve = pk.resolve;
-    a.pick = null;
-    if (email === activeAccount) {
-      const area = $(`cardArea-${pk.id}`);
-      if (area) area.innerHTML = CARD_EMPTY;
-    }
-    resolve();
-    return;
-  }
-  const after = pk.decided.findIndex((x, i) => x === null && i > pk.cur);
-  pk.cur = after >= 0 ? after : pk.decided.findIndex((x) => x === null);
-  renderPickArea(email);
+  return shopRefresh.resultHTML(state, false);
 }
 
 // ---------- 星源商店刷新 ----------
 const STAR_SOURCE_SHOP_LS = "ark_star_source_shop_cfg";
 const starSourceShopLsKey = () => STAR_SOURCE_SHOP_LS + "::" + (activeAccount || "_");
-const starSourceRunning = {};
-const starSourceStopRequested = {};
-
-function starSourceHasPendingPurchase(state) {
-  return Object.values(state?.cardStates || {}).includes("buying");
-}
-
 function starSourceSchemeOptions() {
   return EQUIP_FILTER_SCHEMES_DATA.map((scheme) => ({
     val: scheme.id,
@@ -3501,192 +3448,7 @@ function setStarSourceShopCfg(patch) {
 }
 
 function starSourceStateHTML(state) {
-  if (state?.cards?.length) {
-    const title = "第 " + state.round + " 次刷新命中";
-    const cardStates = state.cardStates || {};
-    const buying = starSourceHasPendingPurchase(state);
-    return '<div class="star-source-result-head"><span>' + title
-      + '</span><div class="star-source-result-actions"><b>' + state.cards.length + ' 件装备</b>'
-      + (state.kind === "matched" ? '<button type="button" class="btn ghost star-source-skip"'
-        + (buying ? ' disabled' : '') + '>跳过</button>' : '') + '</div></div>'
-      + '<div class="star-source-card-grid">'
-      + state.cards.map((card, cardIndex) => {
-        const shopIndex = Number.isInteger(card.shopIndex) ? card.shopIndex : cardIndex;
-        const cardState = cardStates[shopIndex] || "";
-        const stateTag = cardState === "bought" ? '<span class="eq-flag buy">已购买</span>' : "";
-        const buttonText = cardState === "buying" ? "购买中…" : cardState === "bought" ? "已购买" : "购买";
-        const error = (state.cardErrors || {})[shopIndex];
-        return '<div class="star-source-card-item">' + equipCardHTML(card, stateTag)
-          + '<div class="star-source-card-actions"><button type="button" class="btn primary star-source-buy" data-shop-index="'
-          + shopIndex + '"' + (cardState === "buying" || cardState === "bought" ? ' disabled' : '')
-          + '>' + buttonText + '</button></div>'
-          + (error ? '<div class="star-source-card-error">' + filterEscape(error) + '</div>' : '')
-          + '</div>';
-      }).join("")
-      + '</div>';
-  }
-  const icon = '<img class="star-source-empty-icon" src="/assets/items/109.png" alt="">';
-  if (state?.kind === "querying") {
-    return '<div class="card-empty">' + icon + '<div class="ce-text">正在同步商店状态</div></div>';
-  }
-  if (state?.kind === "running") {
-    return '<div class="card-empty">' + icon + '<div class="ce-text">正在刷新 '
-      + state.round + ' / ' + state.total + '</div></div>';
-  }
-  if (state?.kind === "error") {
-    return '<div class="card-empty">' + icon + '<div class="ce-text">'
-      + filterEscape(state.message || "刷新失败") + '</div></div>';
-  }
-  if (state?.kind === "stopped") {
-    return '<div class="card-empty">' + icon + '<div class="ce-text">已停止刷新，已刷新 '
-      + state.total + ' 次</div></div>';
-  }
-  if (state?.kind === "empty") {
-    const summaries = [];
-    if (state.purchasedMatches) summaries.push("已购买 " + state.purchasedMatches + " 件命中装备");
-    if (state.skippedMatches) summaries.push("已跳过 " + state.skippedMatches + " 轮命中装备");
-    return '<div class="card-empty">' + icon + '<div class="ce-text">已完成 '
-      + state.total + ' 次刷新<br>' + (summaries.length
-        ? summaries.join("，")
-        : '没有符合方案的装备') + '</div></div>';
-  }
-  return '<div class="card-empty">' + icon + '<div class="ce-text">等待刷新结果</div></div>';
-}
-
-function renderStarSourceState(id, state, email = activeAccount) {
-  const account = ACCOUNTS[email];
-  if (account) account.starSourceResult = { id, ...state };
-  if (email !== activeAccount) return;
-  const area = $("starSourceArea-" + id);
-  if (!area) return;
-  area.classList.toggle("has-results", !!state?.cards?.length);
-  area.innerHTML = starSourceStateHTML(state);
-  bindStarSourceResultActions(id, email);
-  setStarSourceStartState(id, email, starSourceRunning[email]
-    ? (starSourceStopRequested[email] ? "stopping" : "running") : "idle");
-}
-
-function setStarSourceStartState(id, email, mode) {
-  if (email !== activeAccount) return;
-  const button = $("starshop-" + id)?.querySelector(".star-source-start");
-  if (!button) return;
-  const stopping = mode === "stopping";
-  const active = mode === "running" || mode === "matched" || stopping;
-  const buying = starSourceHasPendingPurchase(ACCOUNTS[email]?.starSourceResult);
-  button.disabled = stopping || (!active && buying);
-  button.classList.toggle("task-stop-button", active);
-  button.textContent = stopping ? "停止中…" : active ? "停止" : buying ? "购买中…" : "▶ 开始刷新";
-}
-
-function resolveStarSourcePending(id, email, decision) {
-  const account = ACCOUNTS[email];
-  const pending = account?.starSourcePending;
-  if (!pending || pending.id !== id) return false;
-  account.starSourcePending = null;
-  setStarSourceStartState(id, email, starSourceStopRequested[email] ? "stopping" : "running");
-  pending.resolve(decision);
-  return true;
-}
-
-function requestStarSourceStop(id, email) {
-  if (!email || !starSourceRunning[email]) return;
-  starSourceStopRequested[email] = true;
-  const account = ACCOUNTS[email];
-  const buying = starSourceHasPendingPurchase(account?.starSourceResult);
-  if (!buying && account?.starSourcePending) {
-    resolveStarSourcePending(id, email, { action: "stop" });
-  } else {
-    setStarSourceStartState(id, email, "stopping");
-    logTo(email, "[星源商店刷新] 已请求停止，等待当前操作结束", "warn");
-  }
-}
-
-function bindStarSourceResultActions(id, email) {
-  const account = ACCOUNTS[email];
-  const state = account?.starSourceResult;
-  if (!account || state?.id !== id || email !== activeAccount) return;
-  const area = $("starSourceArea-" + id);
-  if (!area) return;
-
-  area.querySelector(".star-source-skip")?.addEventListener("click", () => {
-    const current = account.starSourceResult;
-    if (starSourceHasPendingPurchase(current)) return;
-    const resolved = resolveStarSourcePending(id, email, { action: "skip" });
-    if (!resolved && !starSourceRunning[email]) {
-      renderStarSourceState(id, { kind: "stopped", total: current.round }, email);
-    }
-  });
-
-  area.querySelectorAll(".star-source-buy").forEach((button) => button.addEventListener("click", async () => {
-    const shopIndex = Number(button.dataset.shopIndex);
-    let current = account.starSourceResult;
-    if (!Number.isInteger(shopIndex) || current?.kind !== "matched") return;
-    if (["buying", "bought"].includes(current.cardStates?.[shopIndex])) return;
-    const card = current.cards.find((item, index) =>
-      (Number.isInteger(item.shopIndex) ? item.shopIndex : index) === shopIndex);
-    const cardStates = { ...(current.cardStates || {}), [shopIndex]: "buying" };
-    const cardErrors = { ...(current.cardErrors || {}) };
-    delete cardErrors[shopIndex];
-    renderStarSourceState(id, { ...current, cardStates, cardErrors }, email);
-    try {
-      const result = await api("/api/star-source/buy", { account: email, index: shopIndex });
-      if (result.status) applyStatus(email, result.status, result.nextClaims);
-      current = account.starSourceResult;
-      const nextStates = { ...(current.cardStates || {}) };
-      const nextErrors = { ...(current.cardErrors || {}) };
-      if (result.ok) {
-        nextStates[shopIndex] = "bought";
-        delete nextErrors[shopIndex];
-        const equipmentName = [card?.setCN, card?.slotCN].filter(Boolean).join("·") || "目标装备";
-        logTo(email, "[星源商店刷新] 已购买 " + equipmentName, "ok");
-      } else {
-        delete nextStates[shopIndex];
-        nextErrors[shopIndex] = result.detail || "购买失败";
-        logTo(email, "[星源商店刷新] " + nextErrors[shopIndex], "err");
-      }
-      renderStarSourceState(id, { ...current, cardStates: nextStates, cardErrors: nextErrors }, email);
-      const allBought = result.ok && current.cards.every((item, index) => {
-        const itemIndex = Number.isInteger(item.shopIndex) ? item.shopIndex : index;
-        return nextStates[itemIndex] === "bought";
-      });
-      if (allBought) {
-        resolveStarSourcePending(id, email, {
-          action: "bought",
-          count: current.cards.length,
-        });
-      }
-    } catch (error) {
-      current = account.starSourceResult;
-      const nextStates = { ...(current.cardStates || {}) };
-      const nextErrors = { ...(current.cardErrors || {}), [shopIndex]: error.message };
-      delete nextStates[shopIndex];
-      renderStarSourceState(id, { ...current, cardStates: nextStates, cardErrors: nextErrors }, email);
-      logTo(email, "[星源商店刷新] 购买出错：" + error.message, "err");
-    } finally {
-      // 多件装备可同时购买，停止时必须等所有已发出的购买请求收尾。
-      if (starSourceStopRequested[email] && !starSourceHasPendingPurchase(account.starSourceResult)) {
-        resolveStarSourcePending(id, email, { action: "stop" });
-      }
-    }
-  }));
-}
-
-function waitForStarSourceSkip(id, state, email) {
-  return new Promise((resolve) => {
-    const account = ACCOUNTS[email];
-    if (!account) {
-      resolve();
-      return;
-    }
-    account.starSourcePending = { id, resolve };
-    renderStarSourceState(id, {
-      ...state,
-      kind: "matched",
-      cardStates: {},
-      cardErrors: {},
-    }, email);
-    setStarSourceStartState(id, email, "matched");
-  });
+  return shopRefresh.resultHTML(state, true);
 }
 
 function renderStarSourceShopWidget(task) {
@@ -3729,21 +3491,11 @@ function bindStarSourceShopWidget(id) {
   bindDropdown(root.querySelector(".star-source-scheme"), (schemeId) => {
     setStarSourceShopCfg({ schemeId });
   });
-  root.querySelector(".star-source-start").addEventListener("click", () => {
-    if (starSourceRunning[activeAccount]) {
-      requestStarSourceStop(id, activeAccount);
-      return;
-    }
+  shopRefresh.bind(root, id, true, () => {
     countInput.value = clampCount(countInput.value);
     setStarSourceShopCfg({ count: parseInt(countInput.value) });
-    runStarSourceShop(id);
+    return runStarSourceShop(id);
   });
-  const saved = activeAcc()?.starSourceResult;
-  if (saved?.id === id) renderStarSourceState(id, saved);
-  if (starSourceRunning[activeAccount]) {
-    setStarSourceStartState(id, activeAccount,
-      starSourceStopRequested[activeAccount] ? "stopping" : (activeAcc()?.starSourcePending ? "matched" : "running"));
-  }
 }
 
 function starSourceSchemeCanMatch(scheme) {
@@ -3752,145 +3504,20 @@ function starSourceSchemeCanMatch(scheme) {
   );
 }
 
-async function runStarSourceShop(id) {
-  const email = activeAccount;
-  if (!email || starSourceRunning[email]
-      || starSourceHasPendingPurchase(ACCOUNTS[email]?.starSourceResult)) return;
-  const cfg = getStarSourceShopCfg();
-  const scheme = EQUIP_FILTER_SCHEMES_DATA.find((item) => item.id === cfg.schemeId);
-  const root = $("starshop-" + id);
-  if (!scheme || !starSourceSchemeCanMatch(scheme)) {
-    const message = !scheme ? "请选择有效的筛选方案" : "当前方案尚未配置任何适用套装";
-    renderStarSourceState(id, { kind: "error", message }, email);
-    logTo(email, "[星源商店刷新] " + message, "warn");
-    return;
-  }
-
-  const schemeSnapshot = JSON.parse(JSON.stringify(scheme));
-  starSourceRunning[email] = true;
-  starSourceStopRequested[email] = false;
-  setStarSourceStartState(id, email, "running");
-  logTo(email, "[星源商店刷新] 开始刷新：" + cfg.count + " 次，方案“" + scheme.name + "”");
-  let completed = 0;
-  let skippedMatches = 0;
-  let purchasedMatches = 0;
-  let failed = false;
-  let stopped = false;
-  try {
-    renderStarSourceState(id, { kind: "querying" }, email);
-    const initial = await api("/api/star-source/query", {
-      account: email,
-    });
-    if (initial.status) applyStatus(email, initial.status, initial.nextClaims);
-    if (!initial.ok) {
-      const message = initial.error || "读取商店状态失败";
-      renderStarSourceState(id, { kind: "error", message }, email);
-      logTo(email, "[星源商店刷新] 同步商店状态失败：" + message, "err");
-      failed = true;
-    }
-    for (let round = 1; round <= cfg.count; round++) {
-      if (failed) break;
-      await waitRequestDelayBetweenIterations(round, () => starSourceStopRequested[email]);
-      if (starSourceStopRequested[email]) {
-        stopped = true;
-        break;
-      }
-      renderStarSourceState(id, { kind: "running", round, total: cfg.count }, email);
-      const result = await api("/api/star-source/refresh", {
-        account: email,
-        scheme: schemeSnapshot,
-      });
-      completed = round;
-      if (result.status) applyStatus(email, result.status, result.nextClaims);
-      if (!result.ok) {
-        const message = result.error || "未知错误";
-        renderStarSourceState(id, { kind: "error", message }, email);
-        logTo(email, "[星源商店刷新] 第 " + round + " 次刷新失败：" + message, "err");
-        failed = true;
-        break;
-      }
-      const matches = result.matches || [];
-      if (matches.length) {
-        if (starSourceStopRequested[email]) {
-          renderStarSourceState(id, {
-            kind: "matched", cards: matches, round, total: cfg.count,
-            schemeName: scheme.name,
-          }, email);
-          stopped = true;
-          break;
-        }
-        logTo(email, "[星源商店刷新] 第 " + round + " 次命中 " + matches.length + " 件装备，等待选择", "ok");
-        const decision = await waitForStarSourceSkip(id, {
-          cards: matches,
-          round,
-          total: cfg.count,
-          schemeName: scheme.name,
-        }, email);
-        if (starSourceStopRequested[email]) {
-          stopped = true;
-          break;
-        }
-        if (decision?.action === "bought") {
-          purchasedMatches += Number(decision.count) || matches.length;
-          if (round < cfg.count) {
-            logTo(email, "[星源商店刷新] 本轮命中装备已全部购买，继续刷新", "ok");
-          }
-        } else {
-          skippedMatches += 1;
-        }
-        if (decision?.action !== "bought" && round < cfg.count) {
-          logTo(email, "[星源商店刷新] 已跳过本轮命中，继续刷新");
-        }
-      }
-      if (starSourceStopRequested[email]) {
-        stopped = true;
-        break;
-      }
-    }
-    if (stopped) {
-      if (!ACCOUNTS[email]?.starSourceResult?.cards?.length) {
-        renderStarSourceState(id, { kind: "stopped", total: completed }, email);
-      }
-      logTo(email, "[星源商店刷新] 已停止，已完成 " + completed + " 次刷新", "warn");
-    }
-    if (!failed && !stopped) {
-      renderStarSourceState(id, {
-        kind: "empty",
-        total: completed,
-        skippedMatches,
-        purchasedMatches,
-      }, email);
-      logTo(email, "[星源商店刷新] 已完成 " + completed + " 次刷新"
-        + (purchasedMatches ? "，共购买 " + purchasedMatches + " 件命中装备" : "")
-        + (skippedMatches ? "，共跳过 " + skippedMatches + " 轮命中装备" : "")
-        + (!purchasedMatches && !skippedMatches ? "，未发现符合方案的装备" : ""));
-    }
-  } catch (error) {
-    renderStarSourceState(id, { kind: "error", message: error.message }, email);
-    logTo(email, "[星源商店刷新] 刷新出错：" + error.message, "err");
-  } finally {
-    starSourceRunning[email] = false;
-    delete starSourceStopRequested[email];
-    if (ACCOUNTS[email]) ACCOUNTS[email].starSourcePending = null;
-    setStarSourceStartState(id, email, "idle");
-    refreshAccountStatus(email);
-  }
+function runStarSourceShop(id) {
+  return shopRefresh.start(id, true, getStarSourceShopCfg());
 }
 
 // ---------- 装备活动刷新 ----------
 const CUSTOMIZED_EQUIP_LS = "ark_customized_equip_cfg";
 const customizedEquipLsKey = () => `${CUSTOMIZED_EQUIP_LS}::${activeAccount || "_"}`;
-const customizedEquipRunning = {};
-const customizedEquipStopRequested = {};
 
-const CUSTOMIZED_EQUIP_PARTS = Object.freeze([
-  { val: "Weapon", slot: "weapon", label: "武器" },
-  { val: "Helmet", slot: "helmet", label: "头盔" },
-  { val: "Armor", slot: "armor", label: "铠甲" },
-  { val: "Necklace", slot: "necklace", label: "项链" },
-  { val: "Ring", slot: "ring", label: "戒指" },
-  { val: "Shoes", slot: "boots", label: "鞋子" },
-]);
+// 只接受当前登录会话仍挂载的面板事件；后台轮次始终使用启动时捕获的账号。
+function customizedEquipOwner(root) {
+  const account = activeAcc();
+  return root?.isConnected && root._customizedAccount === activeAccount
+    && root._customizedOwner === account ? account : null;
+}
 
 function getCustomizedEquipCfg() {
   const schemes = EQUIP_FILTER_SCHEMES_DATA;
@@ -3914,6 +3541,15 @@ function customizedEquipSchemeOptions() {
   return EQUIP_FILTER_SCHEMES_DATA.map((scheme) => ({ val: scheme.id, label: filterEscape(scheme.name) }));
 }
 
+// 方案只决定能否开始刷新和刷新后的命中判断，不改变游戏里的制作进度。
+function bindCustomizedEquipScheme(root) {
+  bindDropdown(root.querySelector(".customized-scheme"), (schemeId) => {
+    if (!customizedEquipOwner(root) || schemeId === getCustomizedEquipCfg().schemeId) return;
+    setCustomizedEquipCfg({ schemeId });
+    syncCustomizedEquipControls(root, true);
+  });
+}
+
 // 过滤器方案变更后，主动任务卡片可能仍在 DOM 中（用户从工具箱返回时不会重建整页）。
 // 这里只替换下拉框本身，保留任务状态与当前已选方案，并重新绑定自定义下拉交互。
 function refreshFilterSchemeDropdowns() {
@@ -3926,7 +3562,7 @@ function refreshFilterSchemeDropdowns() {
     return replacement;
   };
 
-  const customizedRoots = document.querySelectorAll('[id^="customizedequip-"]');
+  const customizedRoots = document.querySelectorAll(".customized-equip-widget");
   customizedRoots.forEach((root) => {
     const slot = root.querySelector(".customized-scheme");
     if (!slot) return;
@@ -3936,11 +3572,8 @@ function refreshFilterSchemeDropdowns() {
       dropdownHTML("customized-scheme", customizedEquipSchemeOptions(), cfg.schemeId, "暂无筛选方案"),
     );
     if (!replacement) return;
-    const id = root.id.replace(/^customizedequip-/, "");
-    bindDropdown(replacement, (schemeId) => {
-      setCustomizedEquipCfg({ schemeId });
-      customizedEquipAction(id, "query", { scheme: customizedEquipSchemeSnapshot() });
-    });
+    bindCustomizedEquipScheme(root);
+    syncCustomizedEquipControls(root, slot.dataset.val !== cfg.schemeId);
   });
 
   const starRoots = document.querySelectorAll('[id^="starshop-"]');
@@ -3983,17 +3616,18 @@ function refreshFilterSchemeDropdowns() {
   });
 }
 
+function customizedEquipPartOptions() {
+  return EQUIP_FILTER_SLOTS.map(({ part, label, icon }) => ({
+    val: part,
+    label: `<img class="dd-stat-icon" src="/assets/slots/${icon}" alt=""><span>${filterEscape(label)}</span>`,
+  }));
+}
+
 function customizedEquipMainOptions(slot) {
   return filterMainStatsForSlot(slot).map((stat) => ({
     val: stat.id,
     label: `${filterStatIconHTML(stat)}<span>${filterEscape(stat.label)}</span>`,
   }));
-}
-
-function customizedEquipSchemeSnapshot() {
-  const schemeId = getCustomizedEquipCfg().schemeId;
-  const scheme = EQUIP_FILTER_SCHEMES_DATA.find((item) => item.id === schemeId);
-  return scheme ? JSON.parse(JSON.stringify(scheme)) : null;
 }
 
 function customizedEquipRuleStatus(state, schemeId = getCustomizedEquipCfg().schemeId) {
@@ -4041,55 +3675,130 @@ function customizedEquipCardWithImage(card, state) {
 function customizedEquipCardHTML(state) {
   const current = customizedEquipCardWithImage(state?.currentCard, state);
   const candidate = customizedEquipCardWithImage(state?.candidateCard, state);
-  if (current && candidate) {
+  if (current && (candidate || state.stage === "RefreshSubProp" || state.stage === "ChooseSubProp")) {
+    const preview = candidate || { ...current, subProps: [], auxScore: null };
     return `<div class="customized-equip-choices">
       <div class="customized-equip-choice">
         <div class="customized-choice-title">当前装备</div>
-        <div class="customized-card-shell">${equipCardHTML(current, '<span class="eq-flag current">当前</span>')}</div>
+        <div class="customized-card-shell">${equipCardHTML(current, "current")}</div>
         <button type="button" class="btn ghost customized-choice-btn" data-customized-choice="current">保留当前</button>
       </div>
       <div class="customized-equip-choice">
         <div class="customized-choice-title">候选装备</div>
-        <div class="customized-card-shell">${equipCardHTML(candidate, '<span class="eq-flag buy">候选</span>')}</div>
+        <div class="customized-card-shell">${equipCardHTML(preview, "candidate", "等待刷新")}</div>
         <button type="button" class="btn primary customized-choice-btn" data-customized-choice="candidate">采用候选</button>
       </div>
     </div>`;
   }
   const card = current || customizedEquipCardWithImage(state?.card, state);
   if (card) {
-    return `<div class="customized-card-single"><div class="customized-card-shell">${equipCardHTML(card, state?.hasCandidate ? '<span class="eq-flag buy">候选</span>' : "")}</div></div>`;
+    return `<div class="customized-card-single"><div class="customized-card-shell">${equipCardHTML(card, state?.hasCandidate ? "candidate" : "")}</div></div>`;
   }
-  return `<div class="card-empty"><img class="ce-icon-img" src="/assets/ui/equipment.png" alt=""><div class="ce-text">完成套装、部位和主属性选择后<br>当前装备会显示在这里</div></div>`;
+  return "";
 }
 
-function customizedEquipSetButtonHTML(state) {
-  const selected = EQUIP_FILTER_SETS.find((set) => set.id === state?.set);
-  return `<button type="button" class="customized-set-button" aria-expanded="false">
-    ${selected ? `<img src="/assets/sets/${selected.icon}.png" alt=""><span>${selected.label}套装</span>` : '<span>选择套装</span>'}
-  </button>`;
+function renderCustomizedEquipCards(root, state) {
+  const area = root.querySelector(".customized-equip-card-area");
+  const comparing = state.stage === "RefreshSubProp" || state.stage === "ChooseSubProp";
+  const current = state.currentCard;
+  if (!comparing || !current) {
+    area._comparison = null;
+    area.innerHTML = comparing || customizedEquipIsRewarded(state) ? customizedEquipCardHTML(state) : "";
+    return;
+  }
+  // 放弃候选后，下一次刷新返回前仅保留预览。可选状态仍以真实的制作进度为准。
+  const candidate = state.candidateCard ?? root._customizedOwner.customizedEquipRun?.preview ?? null;
+  const previous = area._comparison;
+  const target = JSON.stringify([state.set, state.slot, state.main, current.staticID, current.mainProp]);
+  const stats = card => card && JSON.stringify([card.subProps, card.auxScore]);
+  const next = { target, current: stats(current), candidate: stats(candidate) };
+  if (previous?.target !== target) {
+    area.innerHTML = customizedEquipCardHTML({ ...state, candidateCard: candidate });
+  } else {
+    // 第一次刷新可能直接生成当前副属性；之后通常只有候选副属性和分数变化。
+    if (previous.current !== next.current) {
+      updateEquipCardStats(area.querySelector(".customized-equip-choice:first-child"), current);
+    }
+    if (previous.candidate !== next.candidate) {
+      updateEquipCardStats(area.querySelector(".customized-equip-choice:last-child"), candidate, "等待刷新");
+    }
+  }
+  area._comparison = next;
+}
+
+// 客户端 CustomizedEquipPanel 在选择时收取制作点。重置后需重新选择后续项目。
+const CUSTOMIZED_EQUIP_FIELDS = [
+  { key: "set", name: "套装", stage: "ChooseSet", cost: 500 },
+  { key: "part", name: "部位", stage: "ChoosePart", cost: 400 },
+  { key: "main", name: "主属性", stage: "ChooseProp", cost: 300 },
+];
+const CUSTOMIZED_REFRESH_COST = 50;
+
+function renderCustomizedEquipInfo(info, root = document.querySelector(".customized-equip-widget")) {
+  if (!root || root._customizedAccount !== activeAccount) return;
+  root.querySelector(".customized-points").textContent = fmtNum(info?.points);
+  const end = root.querySelector(".customized-end");
+  const ms = info?.endTime;
+  end.textContent = Number.isFinite(ms) && ms > 0 ? `${fmtClock(ms)} 结束` : "结束时间 —";
+}
+
+function customizedEquipCostHTML(cost, action) {
+  const label = `${action}消耗 ${cost} 制作点`;
+  return `<span class="customized-cost" role="img" aria-label="${label}" title="${label}"><img src="/assets/items/CEAP.png" alt="">×${cost}</span>`;
+}
+
+function customizedEquipTargetHTML(id, { key, name, cost }) {
+  return `<div class="settings-row customized-field" data-customized-field="${key}">
+    <div class="settings-row-copy">
+      <b id="${id}-${key}-label">${name}</b>
+      ${customizedEquipCostHTML(cost, `选择${name}`)}
+    </div>
+    <div class="settings-row-content customized-control" role="group" aria-labelledby="${id}-${key}-label">
+      <div class="dd-slot customized-${key}-slot"></div>
+      <button type="button" class="customized-reset hidden" data-customized-reset="${key}" title="重置${name}" aria-label="重置${name}" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-rotate-ccw"></use></svg>
+      </button>
+    </div>
+  </div>`;
 }
 
 function renderCustomizedEquipWidget(task) {
   const cfg = getCustomizedEquipCfg();
-  return `<div class="shop-widget customized-equip-widget" id="customizedequip-${task.id}">
+  const id = `customizedequip-${task.id}`;
+  return `<div class="shop-widget sweep-host story-options-layout customized-equip-widget" id="${id}">
     <div class="shop-head">
       <div class="ticon">${taskIconHTML(task.id, "🔧")}</div>
       <div class="tinfo"><div class="tname">${task.name}</div><div class="tdesc">${task.desc}</div></div>
-      <button type="button" class="mini customized-equip-toggle">选项 ▸</button>
+      <button type="button" class="mini customized-equip-toggle" aria-controls="${id}-options">选项 ▸</button>
     </div>
-    <div class="shop-body hidden"><div class="shop-grid customized-equip-grid"><div class="shop-left customized-equip-left">
-      <div class="customized-field customized-set-field">
-        <div class="customized-set-anchor">${customizedEquipSetButtonHTML()}
-          <div class="customized-set-popover hidden">${CUSTOMIZED_EQUIP_SETS.map((set) => `<button type="button" data-customized-set="${set.id}" title="${set.label}"><img src="/assets/sets/${set.icon}.png" alt="${set.label}"></button>`).join("")}</div>
-        </div>
-        <button type="button" class="customized-reset" data-customized-reset="set" title="重置套装" aria-label="重置套装"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-rotate-ccw"></use></svg></button>
+    <div class="shop-body hidden" id="${id}-options">
+      <div class="customized-info">
+        <span><img src="/assets/items/CEAP.png" alt="">制作点 <b class="customized-points">—</b></span>
+        <span><svg aria-hidden="true"><use href="#ui-timer"></use></svg><time class="customized-end">结束时间 —</time></span>
       </div>
-      <div class="customized-field hidden"><span class="customized-label">部位</span><div class="customized-control customized-part-slot"></div><button type="button" class="customized-reset" data-customized-reset="part" title="重置部位" aria-label="重置部位"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-rotate-ccw"></use></svg></button></div>
-      <div class="customized-field hidden"><span class="customized-label">主属性</span><div class="customized-control customized-main-slot"></div><button type="button" class="customized-reset" data-customized-reset="main" title="重置主属性" aria-label="重置主属性"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-rotate-ccw"></use></svg></button></div>
-      <div class="customized-field customized-scheme-field"><span class="customized-label">副属性方案</span><div class="customized-control">${dropdownHTML("customized-scheme", customizedEquipSchemeOptions(), cfg.schemeId, "暂无筛选方案")}</div></div>
-      <div class="customized-rule-hint"></div>
-      <div class="customized-start-row"><button type="button" class="btn primary customized-equip-start">▶ 开始刷新</button><div class="count-box"><input type="text" inputmode="numeric" class="count-in customized-equip-count" value="${cfg.count}"><span class="count-unit">次</span></div><button type="button" class="btn ghost customized-equip-reward">领取</button></div>
-    </div><div class="shop-right"><div class="card-area customized-equip-card-area">${customizedEquipCardHTML()}</div></div></div></div>
+      ${CUSTOMIZED_EQUIP_FIELDS.map(field => customizedEquipTargetHTML(id, field)).join("")}
+      <div class="settings-row customized-scheme-field">
+        <div class="settings-row-copy"><b id="${id}-scheme-label">副属性方案</b></div>
+        <div class="settings-row-content dd-slot" role="group" aria-labelledby="${id}-scheme-label">
+          ${dropdownHTML("customized-scheme", customizedEquipSchemeOptions(), cfg.schemeId, "暂无筛选方案")}
+        </div>
+      </div>
+      <div class="settings-row">
+        <label class="settings-row-copy" for="${id}-count"><b>刷新次数</b>${customizedEquipCostHTML(CUSTOMIZED_REFRESH_COST, "每次刷新")}</label>
+        <div class="count-box">
+          <button type="button" class="count-btn" data-d="-1" aria-label="减少刷新次数"><svg aria-hidden="true"><use href="#ui-minus"></use></svg></button>
+          <input type="number" inputmode="numeric" min="1" max="999" step="1" class="count-in customized-equip-count" id="${id}-count" value="${cfg.count}">
+          <span class="count-unit">次</span>
+          <button type="button" class="count-btn" data-d="1" aria-label="增加刷新次数"><svg aria-hidden="true"><use href="#ui-plus"></use></svg></button>
+        </div>
+      </div>
+      <div class="customized-equip-card-area"></div>
+      <div class="customized-rule-hint" role="status"></div>
+      <div class="story-panel-actions customized-start-row">
+        <button type="button" class="btn ghost customized-equip-reward" disabled>领取装备</button>
+        <button type="button" class="btn primary customized-equip-start" disabled>▶ 开始刷新</button>
+      </div>
+    </div>
   </div>`;
 }
 
@@ -4097,48 +3806,52 @@ function customizedEquipIsRewarded(state) {
   return String(state?.stage || "").toLowerCase() === "rewarded";
 }
 
-function syncCustomizedEquipControls(root) {
+function syncCustomizedEquipControls(root, schemeChanged = false) {
   const state = root._customizedState || {};
-  const stage = String(state?.stage || "");
-  const busy = root.classList.contains("busy");
+  const { stage } = state;
+  const run = root._customizedOwner.customizedEquipRun;
+  const running = !!run;
+  const stopping = !!run?.stopRequested;
   const rewarded = customizedEquipIsRewarded(state);
-  const running = !!customizedEquipRunning[activeAccount];
-  const stopping = !!customizedEquipStopRequested[activeAccount];
-  const actionSelector = ".customized-set-button, .customized-set-popover button, .customized-reset, "
-    + ".customized-scheme button, "
-    + ".customized-equip-count, .customized-choice-btn, .customized-equip-reward";
-  root.querySelectorAll(actionSelector).forEach((control) => {
+  const busy = root.classList.contains("busy") || running;
+  const choosing = stage === "ChooseSubProp" || !!state.hasCandidate;
+  const canRefresh = stage === "RefreshSubProp" && !choosing;
+  for (const field of CUSTOMIZED_EQUIP_FIELDS) {
+    const row = root.querySelector(`[data-customized-field="${field.key}"]`);
+    const editable = !busy && stage === field.stage;
+    row.querySelector(".dd-btn").disabled = !editable;
+    row.querySelector(".customized-reset").disabled = busy || rewarded || choosing || !state[field.key];
+    if (!editable) {
+      const dropdown = row.querySelector(".dropdown");
+      dropdown.classList.remove("open");
+      dropdown.querySelector(".dd-btn").setAttribute("aria-expanded", "false");
+      dropdown.querySelector(".dd-menu")?.classList.add("hidden");
+    }
+  }
+  root.querySelectorAll(".count-box button, .customized-equip-count").forEach((control) => {
     control.disabled = busy || rewarded;
   });
+  root.querySelector(".customized-scheme .dd-btn").disabled = busy || rewarded || !EQUIP_FILTER_SCHEMES_DATA.length;
   const start = root.querySelector(".customized-equip-start");
-  if (start) {
-    start.classList.toggle("task-stop-button", running);
-    start.textContent = running ? (stopping ? "停止中…" : "停止") : "▶ 开始刷新";
-    start.disabled = running ? stopping : busy || rewarded;
+  start.classList.toggle("task-stop-button", running);
+  start.textContent = running ? (stopping ? "停止中…" : "停止") : "▶ 开始刷新";
+  const rule = canRefresh && !busy ? customizedEquipRuleStatus(state) : null;
+  start.disabled = running ? stopping : !rule?.valid;
+  // 清除上一方案的结果，但不覆盖加载重试、运行进度或候选装备的操作提示。
+  if (rule) {
+    const hint = root.querySelector(".customized-rule-hint");
+    if (schemeChanged || hint.classList.contains("warn") || (!rule.valid && !hint.classList.contains("err"))) {
+      hint.className = rule.valid ? "customized-rule-hint" : "customized-rule-hint warn";
+      hint.textContent = rule.valid ? "" : rule.message;
+    }
   }
   const reward = root.querySelector(".customized-equip-reward");
-  if (reward) {
-    reward.textContent = rewarded ? "已领取" : "领取";
-    reward.classList.toggle("is-rewarded", rewarded);
-    reward.disabled = busy || rewarded || stage !== "RefreshSubProp" || !state.currentCard;
-    reward.setAttribute("aria-label", rewarded ? "装备已领取" : "领取当前装备");
-  }
-  for (const [selector, enabledStage] of [[".customized-part .dd-btn", "ChoosePart"], [".customized-main .dd-btn", "ChooseProp"]]) {
-    const button = root.querySelector(selector);
-    if (button) button.disabled = busy || rewarded || stage !== enabledStage;
-  }
-  if (busy || rewarded) return;
-  root.querySelector(".customized-set-button").disabled = stage !== "ChooseSet";
-  root.querySelectorAll(".customized-set-popover button").forEach((control) => {
-    control.disabled = stage !== "ChooseSet";
-  });
-  if (start) start.disabled = stage !== "RefreshSubProp" || !customizedEquipRuleStatus(state).valid;
+  reward.textContent = rewarded ? "已领取" : "领取装备";
+  reward.classList.toggle("is-rewarded", rewarded);
+  reward.disabled = busy || !canRefresh || state.currentCard?.subProps?.length !== 4;
   root.querySelectorAll(".customized-choice-btn").forEach((control) => {
-    control.disabled = stage !== "ChooseSubProp";
+    control.disabled = busy || stage !== "ChooseSubProp" || !state.candidateCard;
   });
-  root.querySelector('[data-customized-reset="set"]').disabled = !state.set;
-  root.querySelector('[data-customized-reset="part"]').disabled = !state.slot;
-  root.querySelector('[data-customized-reset="main"]').disabled = !state.main;
 }
 
 function setCustomizedEquipBusy(root, busy) {
@@ -4146,216 +3859,293 @@ function setCustomizedEquipBusy(root, busy) {
   syncCustomizedEquipControls(root);
 }
 
-function renderCustomizedChoice(slot, cls, options, value, placeholder, editable, onPick) {
-  const visible = editable || Boolean(value);
-  slot.parentElement.classList.toggle("hidden", !visible);
-  if (!visible) {
-    if (slot.firstElementChild) slot.replaceChildren();
-    return;
-  }
-  const selected = options.find((option) => option.val === value);
-  if (!editable) {
-    slot.innerHTML = `<div class="dropdown ${cls}" data-val="${filterEscape(value)}">
-      <button type="button" class="dd-btn" disabled><span class="dd-cur">${selected?.label ?? placeholder}</span><span class="dd-caret">▾</span></button>
-    </div>`;
-    return;
-  }
-  slot.innerHTML = dropdownHTML(cls, [{ val: "", label: placeholder }, ...options], value, placeholder);
-  bindDropdown(slot.firstElementChild, (choice) => { if (choice) onPick(choice); });
+function customizedEquipSetHTML(value, editable) {
+  const selected = CUSTOMIZED_EQUIP_SETS.find(set => set.id === value);
+  const image = set => `<img src="/assets/sets/${set.icon}.png" alt="${set.label}套装">`;
+  const options = editable ? CUSTOMIZED_EQUIP_SETS.map(set =>
+    `<button type="button" class="dd-opt" data-val="${set.id}" title="${set.label}套装">${image(set)}</button>`
+  ).join("") : "";
+  return `<div class="dropdown customized-set" data-val="${selected?.id || ""}">
+    <button type="button" class="dd-btn" ${editable ? "" : "disabled"}>
+      <span class="dd-cur">${selected ? image(selected) : "选择套装"}</span><span class="dd-caret">▾</span>
+    </button>
+    ${editable ? `<div class="dd-menu hidden">${options}</div>` : ""}
+  </div>`;
 }
 
-function updateCustomizedEquipWidget(id, state, message = "") {
-  const root = $(`customizedequip-${id}`);
-  if (!root) return;
-  const previous = root._customizedState;
-  root._customizedState = state || {};
-  const setAnchor = root.querySelector(".customized-set-anchor");
-  const oldPopover = root.querySelector(".customized-set-popover");
-  setAnchor.querySelector(".customized-set-button").outerHTML = customizedEquipSetButtonHTML(state);
-  if (oldPopover) oldPopover.classList.add("hidden");
-  const partSlot = root.querySelector(".customized-part-slot");
-  const part = state?.part || "";
-  const choosePart = state?.stage === "ChoosePart";
-  if (partSlot.firstElementChild?.dataset.val !== part || choosePart !== (previous?.stage === "ChoosePart")) {
-    renderCustomizedChoice(partSlot, "customized-part", CUSTOMIZED_EQUIP_PARTS, part, "选择部位", choosePart,
-      (value) => customizedEquipAction(id, "choosePart", { part: value }));
-  }
-  const mainSlot = root.querySelector(".customized-main-slot");
-  const main = state?.main || "";
-  const chooseMain = state?.stage === "ChooseProp";
-  if (mainSlot.firstElementChild?.dataset.val !== main || previous?.slot !== state?.slot || chooseMain !== (previous?.stage === "ChooseProp")) {
-    renderCustomizedChoice(mainSlot, "customized-main", customizedEquipMainOptions(state?.slot), main, "选择主属性", chooseMain,
-      (value) => customizedEquipAction(id, "chooseMain", { part: root._customizedState.part, main: value }));
-  }
-  root.querySelector(".customized-equip-card-area").innerHTML = customizedEquipCardHTML(state);
-  bindCustomizedSetButton(id);
-  root.querySelectorAll(".customized-choice-btn").forEach((button) => {
-    button.addEventListener("click", () => customizedEquipAction(id, "chooseSub", {
-      accept: button.dataset.customizedChoice === "candidate",
-    }));
+function renderCustomizedTargets(root, state) {
+  const step = CUSTOMIZED_EQUIP_FIELDS.findIndex(field => field.stage === state.stage);
+  const finished = customizedEquipIsRewarded(state);
+  CUSTOMIZED_EQUIP_FIELDS.forEach(({ key, name }, index) => {
+    const row = root.querySelector(`[data-customized-field="${key}"]`);
+    const slot = row.querySelector(".dd-slot");
+    const editable = step === index;
+    // 制作中的空白装备可能带有默认主属性，只有已经走过的步骤才有选中值。
+    const value = (step < 0 || index < step) ? (state[key] || "") : "";
+    row.querySelector(".customized-cost").classList.toggle("hidden", finished);
+    row.querySelector(".customized-reset").classList.toggle("hidden", !value || finished);
+    row.classList.toggle("is-set", !!value);
+    const signature = JSON.stringify([editable, value, key === "main" ? state.slot : null]);
+    if (slot.dataset.rendered === signature && slot.firstElementChild?.dataset.val === value) return;
+    slot.dataset.rendered = signature;
+    if (key === "set") {
+      slot.innerHTML = customizedEquipSetHTML(value, editable);
+    } else {
+      const options = key === "part" ? customizedEquipPartOptions() : customizedEquipMainOptions(state.slot);
+      const label = options.find(option => option.val === value)?.label || (value ? filterEscape(value) : `选择${name}`);
+      if (editable) {
+        slot.innerHTML = dropdownHTML(`customized-${key}`, options, value);
+        slot.firstElementChild.dataset.val = "";
+        slot.querySelector(".dd-cur").textContent = `选择${name}`;
+      } else {
+        slot.innerHTML = `<div class="dropdown customized-${key}" data-val="${filterEscape(value)}">
+          <button type="button" class="dd-btn" disabled><span class="dd-cur">${label}</span><span class="dd-caret">▾</span></button>
+        </div>`;
+      }
+    }
+    if (editable) bindDropdown(slot.firstElementChild, (choice) => {
+      if (key === "set") customizedEquipAction(root, "chooseSet", { set: choice });
+      else if (key === "part") customizedEquipAction(root, "choosePart", { part: choice });
+      else customizedEquipAction(root, "chooseMain", { part: state.part, main: choice });
+    });
   });
-  const rewarded = customizedEquipIsRewarded(state);
-  const status = rewarded ? { valid: true, message: "装备已领取" } : customizedEquipRuleStatus(state);
+}
+
+function updateCustomizedEquipWidget(rootId, state, message, email, error = false) {
+  if (state.stage) {
+    const { stage, set, slot, part, main, currentCard, candidateCard, hasCandidate } = state;
+    setAccountOptionCache("customizedEquip", { stage, set, slot, part, main, currentCard, candidateCard, hasCandidate }, email);
+  }
+  const root = $(rootId);
+  if (activeAccount !== email || !customizedEquipOwner(root)) return;
+  root._customizedState = state;
+  renderCustomizedTargets(root, state);
+  renderCustomizedEquipCards(root, state);
   const hint = root.querySelector(".customized-rule-hint");
-  hint.className = `customized-rule-hint ${status.valid ? "ok" : "warn"}`;
-  hint.innerHTML = `<span>${status.valid ? "✓" : "!"}</span>${filterEscape(message || status.message)}`;
-  root.classList.toggle("rewarded", rewarded);
+  hint.className = `customized-rule-hint${error ? " err" : ""}`;
+  hint.textContent = message;
+  root.classList.toggle("rewarded", customizedEquipIsRewarded(state));
   syncCustomizedEquipControls(root);
 }
 
-function bindCustomizedSetButton(id) {
-  const root = $(`customizedequip-${id}`);
-  const button = root?.querySelector(".customized-set-button");
-  const popover = root?.querySelector(".customized-set-popover");
-  if (!button || !popover) return;
-  button.addEventListener("click", () => {
-    const open = popover.classList.toggle("hidden");
-    button.setAttribute("aria-expanded", String(!open));
+async function confirmCustomizedReset(root, button) {
+  if (!customizedEquipOwner(root)) return;
+  const state = root._customizedState;
+  const level = button.dataset.customizedReset;
+  const index = CUSTOMIZED_EQUIP_FIELDS.findIndex(field => field.key === level);
+  const { name } = CUSTOMIZED_EQUIP_FIELDS[index];
+  const next = CUSTOMIZED_EQUIP_FIELDS.findIndex(field => field.stage === state.stage);
+  const previous = CUSTOMIZED_EQUIP_FIELDS.slice(index, next < 0 ? undefined : next);
+  const cost = previous.reduce((sum, field) => sum + field.cost, 0);
+  const cleared = previous.map(field => field.name);
+  if (state.currentCard?.subProps?.length) cleared.push("副属性");
+  const confirmed = await openConfirmDialog({
+    title: `重置${name}？`, icon: "ui-rotate-ccw", tone: "warning", confirmLabel: "确认重置",
+    message: `将清空${cleared.join("、")}。重新选择共需 ${fmtNum(cost)} 制作点。`
+      + (cleared.includes("副属性") ? `刷新副属性另计，每次 ${CUSTOMIZED_REFRESH_COST} 点。` : ""),
+    returnFocus: button,
   });
+  if (confirmed && root._customizedState === state && !button.disabled) {
+    await customizedEquipAction(root, "reset", { level });
+  }
 }
 
-async function customizedEquipAction(id, action, data = {}) {
-  const root = $(`customizedequip-${id}`);
-  if (!root || root._customizedAction) return null;
-  root._customizedAction = true;
+async function customizedEquipAction(root, action, data = {}) {
+  const account = customizedEquipOwner(root);
+  if (!account || account.removing || account.customizedEquipPending || account.customizedEquipRun) return;
+  const email = root._customizedAccount;
+  const revision = account.stateRevision;
+  account.customizedEquipPending = true;
+  if (action === "query" && !root._customizedState.stage) {
+    root.querySelector(".customized-rule-hint").textContent = "加载中…";
+  }
   setCustomizedEquipBusy(root, true);
   try {
-    const result = await api("/api/customized-equip/action", { action, ...data });
-    if (result.status) applyStatus(activeAccount, result.status, result.nextClaims);
+    const result = await api("/api/customized-equip/action", { account: email, action, ...data });
+    if (ACCOUNTS[email] !== account || account.stateRevision !== revision) return;
+    if (result.status) applyStatus(email, result.status, result.nextClaims);
     if (!result.ok) throw new Error(result.error || "操作失败");
-    updateCustomizedEquipWidget(id, result);
-    return result;
+    updateCustomizedEquipWidget(root.id, result, "", email);
   } catch (error) {
-    updateCustomizedEquipWidget(id, root._customizedState, error.message);
-    return null;
+    if (ACCOUNTS[email] === account && account.stateRevision === revision) {
+      const summary = action === "query" ? "制作进度查询失败" : "装备制作操作失败";
+      const message = error.networkError ? requestFailure(summary, error) : error.message;
+      updateCustomizedEquipWidget(root.id, root._customizedState, message, email, true);
+      const current = $(root.id);
+      if (action === "query" && customizedEquipOwner(current) === account && !current._customizedState.stage) {
+        showOptionLoadFeedback(current.querySelector(".customized-rule-hint"), message,
+          () => customizedEquipAction(current, "query"));
+      }
+    }
   } finally {
-    root._customizedAction = false;
-    setCustomizedEquipBusy(root, false);
+    account.customizedEquipPending = false;
+    const current = $(root.id);
+    if (customizedEquipOwner(current) === account) {
+      setCustomizedEquipBusy(current, false);
+      if (account.stateRevision !== revision) current._reloadCustomizedEquip();
+    }
   }
 }
 
 function bindCustomizedEquipWidget(id) {
   const root = $(`customizedequip-${id}`);
-  if (!root) return;
+  const account = activeAcc();
+  if (!root || !account) return;
+  const email = activeAccount;
+  root._customizedAccount = email;
+  root._customizedOwner = account;
   const body = root.querySelector(".shop-body");
   const toggle = root.querySelector(".customized-equip-toggle");
-  bindAccountPanel(toggle, body, `manual:${id}`, { onOpen: async () => {
-    if (!root._customizedLoaded) {
-      root._customizedLoaded = true;
-      await customizedEquipAction(id, "query", { scheme: customizedEquipSchemeSnapshot() });
-    }
-  }});
-  bindCustomizedSetButton(id);
-  root.querySelector(".customized-set-popover").addEventListener("click", (event) => {
-    const option = event.target.closest("[data-customized-set]");
-    if (option) customizedEquipAction(id, "chooseSet", { set: option.dataset.customizedSet });
+  renderCustomizedEquipInfo(account.status?.customizedEquip, root);
+  updateCustomizedEquipWidget(root.id, accountOptionCache("customizedEquip") || {},
+    account.customizedEquipRun?.message || "", email);
+  if (account.customizedEquipPending || account.customizedEquipRun) setCustomizedEquipBusy(root, true);
+  const load = () => {
+    if (!root._customizedState.stage) customizedEquipAction(root, "query");
+  };
+  root._reloadCustomizedEquip = () => {
+    updateCustomizedEquipWidget(root.id, {}, "", email);
+    if (!body.classList.contains("hidden")) load();
+  };
+  bindAccountPanel(toggle, body, `manual:${id}`, { onOpen: load });
+  root.querySelectorAll("[data-customized-reset]").forEach((button) => {
+    button.addEventListener("click", () => confirmCustomizedReset(root, button));
   });
-  root.querySelectorAll("[data-customized-reset]").forEach((button) => button.addEventListener("click", () => {
-    customizedEquipAction(id, "reset", { level: button.dataset.customizedReset });
-  }));
-  bindDropdown(root.querySelector(".customized-scheme"), (schemeId) => {
-    setCustomizedEquipCfg({ schemeId });
-    customizedEquipAction(id, "query", { scheme: customizedEquipSchemeSnapshot() });
+  root.querySelector(".customized-equip-card-area").addEventListener("click", (event) => {
+    const option = event.target.closest("[data-customized-choice]");
+    if (option && !option.disabled) customizedEquipAction(root, "chooseSub", {
+      accept: option.dataset.customizedChoice === "candidate",
+    });
   });
+  bindCustomizedEquipScheme(root);
   const count = root.querySelector(".customized-equip-count");
-  count.addEventListener("input", () => { count.value = count.value.replace(/[^0-9]/g, "").slice(0, 3); });
-  count.addEventListener("blur", () => {
-    count.value = clampCount(count.value);
+  const changeCount = (delta = 0) => {
+    if (!customizedEquipOwner(root)) return;
+    count.value = clampCount(clampCount(count.value) + delta);
     setCustomizedEquipCfg({ count: Number(count.value) });
+  };
+  count.addEventListener("input", () => { count.value = count.value.replace(/[^0-9]/g, "").slice(0, 3); });
+  count.addEventListener("blur", () => changeCount());
+  root.querySelectorAll(".count-btn").forEach((button) => {
+    button.addEventListener("click", () => changeCount(Number(button.dataset.d)));
   });
   root.querySelector(".customized-equip-start").addEventListener("click", () => {
-    if (customizedEquipRunning[activeAccount]) requestCustomizedEquipStop(id, activeAccount);
-    else runCustomizedEquip(id);
+    if (!customizedEquipOwner(root)) return;
+    if (account.customizedEquipRun) {
+      account.customizedEquipRun.stopRequested = true;
+      syncCustomizedEquipControls(root);
+    } else runCustomizedEquip(root);
   });
-  root.querySelector(".customized-equip-reward").addEventListener("click", () => customizedEquipAction(id, "reward"));
-  updateCustomizedEquipWidget(id, {});
+  root.querySelector(".customized-equip-reward").addEventListener("click", () => customizedEquipAction(root, "reward"));
 }
 
-async function runCustomizedEquip(id) {
-  const email = activeAccount;
-  const root = $(`customizedequip-${id}`);
-  if (!email || !root || customizedEquipRunning[email]) return;
+async function runCustomizedEquip(root) {
+  const account = customizedEquipOwner(root);
+  if (!account || account.removing || account.customizedEquipPending || account.customizedEquipRun) return;
+  const email = root._customizedAccount;
+  const revision = account.stateRevision;
+  const isCurrent = () => ACCOUNTS[email] === account && account.stateRevision === revision;
   const cfg = getCustomizedEquipCfg();
   const scheme = EQUIP_FILTER_SCHEMES_DATA.find((item) => item.id === cfg.schemeId);
   let state = root._customizedState || {};
+  if (state.stage !== "RefreshSubProp" || state.hasCandidate) return;
   const validation = customizedEquipRuleStatus(state, cfg.schemeId);
-  if (!scheme || String(state?.stage || "") !== "RefreshSubProp" || !validation.valid) {
-    updateCustomizedEquipWidget(id, state, validation.valid ? "请先完成套装、部位和主属性选择" : validation.message);
+  if (!scheme || !validation.valid) {
+    updateCustomizedEquipWidget(root.id, state, validation.message, email);
     return;
   }
-  customizedEquipRunning[email] = true;
-  customizedEquipStopRequested[email] = false;
-  setCustomizedEquipBusy(root, true);
   const schemeSnapshot = JSON.parse(JSON.stringify(scheme));
-  logTo(email, `[装备活动刷新] 开始刷新：${cfg.count} 次，方案“${scheme.name}”`);
+  const run = account.customizedEquipRun = { stopRequested: false, preview: null, message: "" };
+  const status = taskLog.start(email, "装备制作活动", cfg.count);
+  const render = (message, error = false) => {
+    run.message = message;
+    updateCustomizedEquipWidget(root.id, state, message, email, error);
+  };
+  setCustomizedEquipBusy(root, true);
+  render("正在刷新…");
+  let statusUpdated = false;
+  const applyRoundStatus = (result) => {
+    statusUpdated = !!result.status;
+    if (statusUpdated) applyStatus(email, result.status, result.nextClaims);
+  };
+  logTo(email, `[装备制作活动] 开始刷新：${cfg.count} 次，方案“${scheme.name}”`);
   try {
     let completed = 0;
     let stopped = false;
     for (let round = 1; round <= cfg.count; round++) {
-      await waitRequestDelayBetweenIterations(round, () => customizedEquipStopRequested[email]);
-      if (customizedEquipStopRequested[email]) {
+      await waitRequestDelayBetweenIterations(round, () => !isCurrent() || run.stopRequested);
+      if (!isCurrent()) return;
+      if (run.stopRequested) {
         stopped = true;
+        render("已停止，保留当前副属性");
         break;
       }
+      status.progress(round);
       const result = await api("/api/customized-equip/action", {
         account: email, action: "refresh", scheme: schemeSnapshot,
       });
-      if (result.status) applyStatus(email, result.status, result.nextClaims);
+      if (!isCurrent()) return;
+      applyRoundStatus(result);
       if (!result.ok) throw new Error(result.error || "刷新失败");
       completed = round;
       state = result;
-      updateCustomizedEquipWidget(id, state, `第 ${round} / ${cfg.count} 次刷新${state.matches ? "，已命中" : ""}`);
-      if (customizedEquipStopRequested[email]) {
+      run.preview = state.candidateCard;
+      render(`第 ${round} / ${cfg.count} 次刷新${state.matches ? "，已命中" : ""}`);
+      if (run.stopRequested) {
         stopped = true;
-        updateCustomizedEquipWidget(id, state, state.hasCandidate ? "已停止，保留当前与候选装备" : "已停止，保留当前副属性");
+        render(state.hasCandidate ? "已停止，保留当前与候选装备" : "已停止，保留当前副属性");
         break;
       }
       const last = round === cfg.count;
       if (!state.hasCandidate) {
         if (state.matches) {
-          updateCustomizedEquipWidget(id, state, `第 ${round} 次生成的副属性已命中`);
-          logTo(email, `[装备活动刷新] 第 ${round} 次生成的副属性命中方案`, "ok");
+          render(`第 ${round} 次生成的副属性已命中`);
+          logTo(email, `[装备制作活动] 第 ${round} 次生成的副属性命中方案`, "ok");
           break;
         }
         if (last) {
-          updateCustomizedEquipWidget(id, state, `已完成 ${completed} 次刷新，保留当前副属性`);
-          logTo(email, `[装备活动刷新] 已完成 ${completed} 次，保留当前副属性`, "warn");
+          render(`已完成 ${completed} 次刷新，保留当前副属性`);
+          logTo(email, `[装备制作活动] 已完成 ${completed} 次，保留当前副属性`, "warn");
           break;
         }
         continue;
       }
       if (state.matches || last) {
-        updateCustomizedEquipWidget(id, state, state.matches
+        render(state.matches
           ? `第 ${round} 次刷新已命中，请选择当前或候选装备`
           : `已完成 ${completed} 次刷新，请选择当前或候选装备`);
         logTo(email, state.matches
-          ? `[装备活动刷新] 第 ${round} 次命中方案，等待选择当前或候选装备`
-          : `[装备活动刷新] 已完成 ${completed} 次，等待选择当前或候选装备`, state.matches ? "ok" : "warn");
+          ? `[装备制作活动] 第 ${round} 次命中方案，等待选择当前或候选装备`
+          : `[装备制作活动] 已完成 ${completed} 次，等待选择当前或候选装备`, state.matches ? "ok" : "warn");
         break;
       }
       const rejected = await api("/api/customized-equip/action", {
         account: email, action: "chooseSub", accept: false,
       });
+      if (!isCurrent()) return;
+      applyRoundStatus(rejected);
       if (!rejected.ok) throw new Error(rejected.error || "放弃副属性失败");
       state = rejected;
+      render(run.message);
     }
-    if (stopped) logTo(email, "[装备活动刷新] 已停止，未继续后续请求", "warn");
+    if (stopped) logTo(email, "[装备制作活动] 已停止，未继续后续请求", "warn");
   } catch (error) {
-    updateCustomizedEquipWidget(id, state, error.message);
-    logTo(email, `[装备活动刷新] ${error.message}`, "err");
+    if (!isCurrent()) return;
+    statusUpdated = false;
+    const message = error.networkError ? requestFailure("副属性刷新中断", error) : error.message;
+    render(message, true);
+    logTo(email, `[装备制作活动] ${filterEscape(message)}`, "err");
   } finally {
-    customizedEquipRunning[email] = false;
-    delete customizedEquipStopRequested[email];
-    setCustomizedEquipBusy(root, false);
-    refreshAccountStatus(email);
+    status.finish();
+    account.customizedEquipRun = null;
+    const current = $(root.id);
+    if (customizedEquipOwner(current) === account) {
+      if (isCurrent()) renderCustomizedEquipCards(current, state);
+      setCustomizedEquipBusy(current, false);
+      if (!isCurrent()) current._reloadCustomizedEquip();
+    }
+    if (isCurrent() && !statusUpdated) refreshAccountStatus(email);
   }
-}
-
-function requestCustomizedEquipStop(id, email) {
-  if (!email || !customizedEquipRunning[email]) return;
-  customizedEquipStopRequested[email] = true;
-  const root = $(`customizedequip-${id}`);
-  if (root) syncCustomizedEquipControls(root);
 }
 
 // ---------- 扫荡自定义控件（讨伐扫荡 / 元素扫荡共用） ----------
@@ -4565,10 +4355,7 @@ async function bindSweepWidget(id) {
   if (quick) quick.addEventListener("change", () => setSweepCfg(id, { quick: quick.checked }));
 
   root.querySelector(".sweep-start").addEventListener("click", () => {
-    if (sweepRunning[activeAccount]) {
-      if (sweepRunningTask[activeAccount] === id) requestSweepStop(id, activeAccount);
-      return;
-    }
+    if (ACCOUNTS[activeAccount]?.sweepRuns?.[id]) return requestSweepStop(id, activeAccount);
     if (root.dataset.loaded) runSweep(id);
   });
   updateSweepButton(root);
@@ -4654,7 +4441,7 @@ async function loadSweepOptions(root) {
         showOptionLoadFeedback(slot, "等待重新加载");
       }
     }
-    logTo(email, `加载扫荡选项失败：${e.message}`, "err");
+    logRequestFailure(email, "加载扫荡选项失败", e);
   } finally {
     delete root.dataset.loading;
     if (isCurrent() && version !== cacheVersion() && !root.querySelector(".shop-body").classList.contains("hidden")) {
@@ -4663,15 +4450,59 @@ async function loadSweepOptions(root) {
   }
 }
 
-// 同商店：账号锁定为发起时的账号，请求显式带 email、日志写该账号缓冲，切账号不串。
-const sweepRunning = {};  // email -> bool
-const sweepRunningTask = {};  // email -> 当前运行的扫荡任务 id
-const sweepStopRequested = {};
+// 同一账号的讨伐和元素独立运行，按钮和分解批次跟随发起时的账号及任务。
+function stopAccountSweeps(email) {
+  for (const id of Object.keys(ACCOUNTS[email]?.sweepRuns || {})) requestSweepStop(id, email);
+}
+
+// 与基本信息页共用发起账号的最新体力，包含自然恢复和紧急任务最终清理的消耗。
+function logStageSummary(email, name, detail, tone, lastKnown = false) {
+  const account = ACCOUNTS[email];
+  if (!account) return;
+  const gauge = account.resourceGauges?.stamina ?? account.status?.stamina;
+  const connected = account.connection?.connected !== false;
+  let balance = "剩余体力待同步";
+  if (Number.isFinite(gauge?.current)) {
+    const { current } = resourceGaugeValue(gauge, Date.now(), connected && !lastKnown);
+    balance = `剩余体力 ${current}` + (lastKnown || !connected ? "（上次同步）" : "");
+  }
+  logTo(email, `[${name}] ${filterEscape(detail)}，${balance}`, tone);
+}
+
+function logStorySummary(email, name, result) {
+  if (result.lines?.length) logResult({ ...result, name }, "", email);
+  const detail = result.detail || (result.ok ? "自动推关完成" : "自动推关已停止");
+  const cleared = result.completedScenes;
+  const count = Array.isArray(cleared) ? `，本次通关 ${cleared.length} 关` : "";
+  logStageSummary(email, name, detail + count, result.ok ? "ok" : "warn");
+}
+
+function logSweepRound(email, name, index, result) {
+  if (result.precheckStop) return { detail: result.detail, tone: "warn" };
+  if (result.ok || result.lines?.length) logResult({ ...result, name }, `第${index}次·`, email);
+  if (!result.ok) {
+    return { detail: `第 ${index} 次：${result.detail || "未获得掉落，停止扫荡"}`, tone: "err" };
+  }
+  return null;
+}
+
+function logSweepSummary(email, name, summary, done, total, stop) {
+  const count = `${done}/${total} 次`;
+  if (summary && email === activeAccount) summary.textContent = `完成 ${count}`;
+  const reason = stop?.detail || (done < total ? "已停止扫荡" : "");
+  const detail = [reason, `已完成 ${count}`].filter(Boolean).join("，");
+  logStageSummary(email, name, detail, stop?.tone || (reason ? "warn" : "ok"), stop?.lastKnown);
+}
+
+function sweepFailure(error) {
+  const detail = requestFailure(error.networkError ? "扫荡失败" : "扫荡出错", error);
+  return { detail, tone: "err", lastKnown: true };
+}
 
 function updateSweepButton(root) {
   const email = root._sweepAccount;
-  const running = sweepRunning[email] && sweepRunningTask[email] === root.dataset.sweepTask;
-  const stopping = running && sweepStopRequested[email];
+  const running = ACCOUNTS[email]?.sweepRuns?.[root.dataset.sweepTask];
+  const stopping = running?.stopRequested;
   const button = root.querySelector(".sweep-start");
   button.disabled = running ? !!stopping : !root.dataset.loaded;
   button.classList.toggle("task-stop-button", !!running);
@@ -4680,60 +4511,67 @@ function updateSweepButton(root) {
 
 async function runSweep(id) {
   const email = activeAccount;
-  if (sweepRunning[email]) return;
+  const account = ACCOUNTS[email];
+  if (!account || account.removing || account.refreshPending || account.sweepRuns?.[id]) return;
   const cfg = getSweepCfg(id);
   if (!cfg.sceneId || !cfg.teamId) return log("请先选择关卡和队伍", "err");
   const root = $(`sweep-${id}`);
   const taskName = (TASKS.find((x) => x.id === id) || {}).name || "扫荡";
   const summary = $(`sweepSummary-${id}`);
-  sweepRunning[email] = true;
-  sweepRunningTask[email] = id;
-  sweepStopRequested[email] = false;
+  const runs = account.sweepRuns ||= Object.create(null);
+  const status = taskLog.start(email, root.dataset.kind === "elf" ? "元素探索" : "讨伐扫荡", cfg.count);
+  const run = runs[id] = { stopRequested: false, requestId: null, revision: account.stateRevision };
+  const current = () => ACCOUNTS[email] === account && runs[id] === run && run.revision === account.stateRevision;
+  const stopped = () => run.stopRequested || !current();
   updateSweepButton(root);
   const sceneName = (root.querySelector(".sweep-scene .dd-cur")?.textContent || cfg.sceneId).trim();
   logTo(email, `开始${taskName}：${sceneName} × ${cfg.count} 次`);
   let batchId;
   let done = 0;
-  let stopped = false;
+  let stop = null;
   try {
     if (cfg.autoSale) batchId = await startSaleBatch(email);
     for (let i = 1; i <= cfg.count; i++) {
-      await waitRequestDelayBetweenIterations(i, () => sweepStopRequested[email]);
-      if (sweepStopRequested[email]) {
-        stopped = true;
-        break;
-      }
+      await waitRequestDelayBetweenIterations(i, stopped);
+      if (stopped()) break;
+      status.progress(i);
+      run.requestId = Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(16).padStart(8, "0")).join("");
       const r = await api("/api/sweep/run", { account: email, sceneId: cfg.sceneId, teamId: cfg.teamId, quick: cfg.quick,
-        ...(batchId && {batchId}) });
+        sweepRun: { kind: root.dataset.kind, requestId: run.requestId, round: i,
+          epoch: account.inventoryTargetEpoch, revision: run.revision }, ...(batchId && {batchId}) });
+      run.requestId = null;
+      if (!current() || r.cancelled) break;
       if (r.status) applyStatus(email, r.status, r.nextClaims);
-      if (r.precheckStop) { logTo(email, `[${taskName}] ${r.detail}`, "warn"); break; }
-      logResult({ ...r, name: taskName }, `第${i}次·`, email);
-      if (sweepStopRequested[email]) {
-        stopped = true;
-        break;
-      }
-      if (!r.ok) { logTo(email, `第 ${i} 次未获得掉落，停止扫荡`, "err"); break; }
+      stop = logSweepRound(email, taskName, i, r);
+      if (stop) break;
       done++;
+      if (stopped()) break;
     }
-    if (stopped) logTo(email, `[${taskName}] 已停止扫荡`, "warn");
-    if (summary && email === activeAccount) summary.textContent = `完成 ${done}/${cfg.count} 次`;
   } catch (e) {
-    logTo(email, `扫荡出错：${e.message}`, "err");
+    stop = sweepFailure(e);
   } finally {
-    if (batchId) await finishSaleBatch(email, batchId);
-    sweepRunning[email] = false;
-    delete sweepRunningTask[email];
-    delete sweepStopRequested[email];
-    const currentRoot = $(`sweep-${id}`);
-    if (email === activeAccount && currentRoot?._sweepAccount === email) updateSweepButton(currentRoot);
-    refreshAccountStatus(email);
+    if (batchId) {
+      status.progress(null, "装备自动分解");
+      await finishSaleBatch(email, batchId);
+    }
+    status.finish();
+    if (current()) logSweepSummary(email, taskName, summary, done, cfg.count, stop);
+    delete runs[id];
+    if (ACCOUNTS[email] === account) {
+      const currentRoot = $("sweep-" + id);
+      if (email === activeAccount && currentRoot?._sweepAccount === email) updateSweepButton(currentRoot);
+      refreshAccountStatus(email);
+    }
   }
 }
 
 function requestSweepStop(id, email) {
-  if (!email || !sweepRunning[email]) return;
-  if (sweepRunningTask[email] && sweepRunningTask[email] !== id) return;
-  sweepStopRequested[email] = true;
+  const run = ACCOUNTS[email]?.sweepRuns?.[id];
+  if (!run || run.stopRequested) return;
+  run.stopRequested = true;
+  if (run.requestId) {
+    void api("/api/tasks/cancel-wait", { account: email, requestIds: [run.requestId] }).catch(() => {});
+  }
   const root = $(`sweep-${id}`);
   if (root?._sweepAccount === email) updateSweepButton(root);
 }
@@ -5072,21 +4910,7 @@ function abyssEnsurePicker() {
       <div class="abyss-picker-head"><h3 id="abyssPickerTitle">编辑深渊队伍</h3><button type="button" class="scheme-import-close" data-abyss-close title="关闭" aria-label="关闭角色选择"><svg aria-hidden="true"><use href="#ui-x"></use></svg></button></div>
       <div class="abyss-picker-top">
       <div class="abyss-picker-teams" aria-label="上下半队伍"></div>
-      <div class="encyclopedia-filter-panel abyss-picker-filters" aria-label="角色筛选器">
-        <div class="encyclopedia-search-row" data-abyss-search-row>
-          <div class="encyclopedia-search">
-            <svg aria-hidden="true"><use href="#ui-search"></use></svg>
-            <input data-abyss-search type="search" autocomplete="off" spellcheck="false" aria-label="搜索团员" placeholder="搜索角色名、别名、ID 或拼音">
-            <button type="button" class="encyclopedia-search-clear" data-abyss-search-clear aria-label="清除搜索" hidden><svg aria-hidden="true"><use href="#ui-x"></use></svg></button>
-          </div>
-        </div>
-        <div class="encyclopedia-filter-groups" data-abyss-filter-groups></div>
-        <div class="encyclopedia-filter-group encyclopedia-status-filter-group"><span class="encyclopedia-filter-label">状态</span><div class="encyclopedia-status-filter-controls">
-          <button type="button" class="encyclopedia-status-filter-button" data-abyss-status-filter aria-haspopup="dialog" aria-expanded="false" aria-controls="encyclopediaStatusModal"><span>选择状态</span><svg aria-hidden="true"><use href="#ui-chevron-down"></use></svg></button>
-          <div class="encyclopedia-status-selected-icons" data-abyss-status-icons role="list" aria-label="已选状态"></div>
-        </div></div>
-        <button type="button" class="mini hidden" data-abyss-filter-retry>重试加载筛选</button>
-      </div>
+      ${ownedCharacterFiltersHTML("abyss", "abyss-picker-filters")}
       </div>
       <div class="abyss-picker-list"></div>
       <div class="abyss-picker-footer"><p class="abyss-picker-hint" role="status" aria-live="polite"></p><div class="abyss-picker-actions"><button type="button" class="btn primary" data-abyss-close>完成</button></div></div>
@@ -5224,8 +5048,8 @@ function openAbyssPicker(id, wave, index) {
   modal.querySelector("#abyssPickerTitle").textContent = mode === "repeat" ? "重复战斗队伍" : "编辑深渊队伍";
   if (!abyssPickerFilters.has(key)) abyssPickerFilters.set(key, mode === "repeat"
     ? { statuses: [], query: "" } : { element: "ALL", job: "ALL", statuses: [] });
-  const catalog = encyclopediaCharacterState();
-  const context = abyssPickerState = { id, mode, wave, index, originWave: wave, originIndex: index, account: activeAccount, filters: abyssPickerFilters.get(key), returnFocus: document.activeElement, ui: catalog.ui || {}, search: catalog.search, loading: !catalog.index, metadata: new Map((catalog.index || []).map((entry) => [entry.id, entry])) };
+  const context = abyssPickerState = { id, mode, wave, index, originWave: wave, originIndex: index, account: activeAccount,
+    filters: abyssPickerFilters.get(key), returnFocus: document.activeElement, ...ownedCharacterCatalog() };
   renderAbyssPicker();
   modal.classList.remove("hidden");
   document.body.classList.add("abyss-picker-open");
@@ -5250,10 +5074,7 @@ async function loadAbyssPickerFilters(context) {
   renderAbyssPicker();
   try {
     const index = await loadEncyclopediaIndex({ collection: "characters" });
-    const catalog = encyclopediaCharacterState();
-    context.ui = catalog.ui || {};
-    context.search = catalog.search;
-    context.metadata = new Map(index.map((entry) => [entry.id, entry]));
+    Object.assign(context, ownedCharacterCatalog(index));
   } catch (error) {
     context.error = true;
     console.warn("读取深渊角色筛选资料失败：", error);
@@ -5266,7 +5087,7 @@ function renderAbyssPicker() {
   const context = abyssPickerState, modal = $("abyssRolePicker");
   if (!context || !modal || context.account !== activeAccount) return;
   cancelAbyssPickerDrag(context);
-  const { id, filters, metadata } = context;
+  const { id } = context;
   const roles = abyssState[id]?.account === activeAccount ? abyssState[id].roles : [];
   const cfg = getAbyssCfg(), positions = new Map();
   for (const wave of ["upper", "lower"]) cfg[wave].forEach((roleId, index) => {
@@ -5274,36 +5095,11 @@ function renderAbyssPicker() {
   });
   renderAbyssPickerTeams();
   const repeat = context.mode === "repeat";
-  const searchInput = modal.querySelector("[data-abyss-search]");
   modal.querySelector("[data-abyss-search-row]").classList.toggle("hidden", !repeat);
-  if (searchInput.value !== (filters.query || "")) searchInput.value = filters.query || "";
-  modal.querySelector("[data-abyss-search-clear]").hidden = !searchInput.value;
-  const host = modal.querySelector("[data-abyss-filter-groups]");
-  renderCharacterFilterGroups(host, filters, "abyss", "characters", repeat ? null : ["element", "job"]);
-  const entries = roles.map(role => {
-    const id = role.staticId || role.StaticID || role.id, entry = metadata.get(id);
-    return { ...role, ...entry, id, name: entry?.name || role.name, star: entry?.star ?? role.initialStar };
-  });
-  const localOnly = !metadata.size && (context.loading || context.error);
-  let availableFilters = filters;
-  if (localOnly) {
-    const localTypes = CHARACTER_FILTER_GROUPS.map(group => group.type).filter(type => entries.some(entry => entry[type] != null));
-    availableFilters = Object.fromEntries(localTypes.map(type => [type, filters[type]]));
-    for (const button of host.querySelectorAll("[data-abyss-filter]")) {
-      button.disabled = !localTypes.includes(button.dataset.abyssFilter);
-    }
-  }
-  const statusButton = modal.querySelector("[data-abyss-status-filter]"), statusOptions = encyclopediaStatusOptions(context.ui);
-  statusButton.disabled = localOnly || !(statusOptions.buff.length + statusOptions.debuff.length);
-  statusButton.classList.toggle("active", filters.statuses.length > 0);
-  statusButton.setAttribute("aria-label", filters.statuses.length ? `状态筛选，已选 ${filters.statuses.length} 种状态` : "选择状态，不限状态");
-  modal.querySelector("[data-abyss-status-icons]").innerHTML = characterStatusIconsHTML(filters.statuses, context.ui);
-  const matches = characterListMatcher(availableFilters, filters.query, context.search);
-  const filtered = roles.filter((_, index) => matches(entries[index], metadata.has(entries[index].id)));
+  const filtered = filterOwnedCharacters(modal, "abyss", roles, context, repeat ? null : ["element", "job"]);
   modal.querySelector(".abyss-picker-list").innerHTML = filtered.length
     ? filtered.map((role) => abyssRoleCard(role, positions.has(abyssRoleId(role)), context.index == null && !positions.has(abyssRoleId(role)), positions.get(abyssRoleId(role)), context.mode === "repeat")).join("")
     : `<div class="roster-empty abyss-picker-empty">${roles.length ? "暂无符合筛选条件的角色" : "暂无可用角色，请先刷新账号数据"}</div>`;
-  modal.querySelector("[data-abyss-filter-retry]").classList.toggle("hidden", !context.error);
 }
 
 function advanceAbyssPickerSlot(context, cfg) {
@@ -5467,7 +5263,7 @@ async function loadAbyssOptions(id, refresh = false) {
     abyssState[id] = { roles, roleMap: Object.fromEntries(roles.map((role) => [abyssRoleId(role), role])), scenes: [], account };
     renderAbyssEffects(id);
     renderAbyssSlots(id);
-    log(`加载虚构深渊选项失败：${error.message}`, "err");
+    logRequestFailure(activeAccount, "加载虚构深渊选项失败", error);
   } finally {
     if (root._abyssOptionsRequest === request) {
       root.dataset.loading = "0";
@@ -5525,7 +5321,7 @@ async function claimAbyssRewards(id) {
       if (summary) summary.textContent = result.detail || (result.ok ? "奖励领取完成" : "奖励领取失败");
     }
   } catch (error) {
-    logTo(email, `深渊奖励领取失败：${error.message}`, "err");
+    logRequestFailure(email, "深渊奖励领取失败", error);
     if (activeAccount === email) {
       const summary = $(`abyss-${id}`)?.querySelector(".abyss-summary");
       if (summary) summary.textContent = "奖励领取失败";
@@ -5552,7 +5348,7 @@ async function runAbyss(id) {
     }
     catch (error) {
       abyssCancelling[email] = false;
-      logTo(email, `中止深渊失败：${error.message}`, "err");
+      logRequestFailure(email, "中止深渊失败", error);
     } finally {
       if (activeAccount === email && !abyssCancelling[email]) renderAbyssBattle(id);
     }
@@ -5577,6 +5373,7 @@ async function runAbyss(id) {
   if (summary) summary.textContent = "";
   abyssRunning[email] = true; if (button) { button.disabled = false; button.textContent = "中止挑战"; button.classList.add("task-stop-button"); }
   renderAbyssBattle(id);
+  const status = taskLog.start(email, repeat ? "深渊重复战斗" : cfg.autoAdvance ? "深渊自动推关" : "虚构深渊");
   try {
     const result = await api("/api/abyss/run", { ...abyssPayload(cfg), account: email,
       ...(repeat && { mode: "repeat", repeatCount: cfg.repeatCount, stopWhenAffinityMaxed: cfg.stopWhenAffinityMaxed }) });
@@ -5586,9 +5383,10 @@ async function runAbyss(id) {
     logResult({ ...result, detail, name: repeat ? "深渊重复战斗" : (TASKS.find((task) => task.id === id) || {}).name || "虚构深渊" }, "", email);
     if (summary?.isConnected && activeAccount === email) summary.textContent = detail;
   } catch (error) {
-    logTo(email, `虚构深渊执行失败：${error.message}`, "err");
+    logRequestFailure(email, "虚构深渊执行失败", error);
     if (summary?.isConnected && activeAccount === email) summary.textContent = "执行失败";
   } finally {
+    status.finish();
     if (abyssRequests[email] === request) delete abyssRequests[email];
     abyssRunning[email] = false;
     abyssCancelling[email] = false;
@@ -5893,7 +5691,7 @@ async function loadActivityRewards(id) {
   } catch (error) {
     if (activeAccount !== email || !root.isConnected || root.dataset.rewardsStale) return;
     showOptionLoadFeedback(feedback, actRewardState[email] ? "更新失败" : "加载失败", () => loadActivityRewards(id));
-    logTo(email, `加载活动奖励失败：${error.message}`, "err");
+    logRequestFailure(email, "加载活动奖励失败", error);
   } finally {
     delete root.dataset.rewardsLoading;
     if (activeAccount === email && root.isConnected) {
@@ -5918,7 +5716,7 @@ async function claimActivityRewards(id, kind) {
     }
     logResult({ ...result, name: kind === "story" ? "活动故事奖励" : "活动成就奖励" }, "", email);
   } catch (error) {
-    logTo(email, `活动奖励领取失败：${error.message}`, "err");
+    logRequestFailure(email, "活动奖励领取失败", error);
   } finally {
     delete actRewarding[email];
     if (activeAccount === email) {
@@ -5958,19 +5756,20 @@ async function runActivityProgress(id) {
   actProgressRunning[email] = true;
   delete actProgressState[email];
   updateActivityMode(id);
+  const status = taskLog.start(email, "活动自动推关");
   logTo(email, "开始活动自动推关", "info");
   try {
     const result = await api("/api/activity/progress/run", { account: email, family: cfg.family,
       teamId: cfg.teamId, supportCuid: cfg.supportCuid || null, ...(cfg.autoSale && {saleRule: saleRule(email)}) });
     applyActivityProgress(email, result.activityProgress);
     if (result.status) applyStatus(email, result.status, result.nextClaims);
-    logResult({ ...result, name: "活动自动推关" }, "", email);
-    if (result.lines?.length && result.detail) logTo(email, `[活动自动推关] ${result.detail}`, result.ok ? "ok" : "warn");
+    logStorySummary(email, "活动自动推关", result);
     if (actProgressState[email]) actProgressState[email] = { ...actProgressState[email], battle: null, detail: result.detail };
   } catch (error) {
-    logTo(email, `活动自动推关：${error.message}`, "err");
+    logStageSummary(email, "活动自动推关", error.message, "err", true);
     actProgressState[email] = { ...(actProgressState[email] || {completed: 0, total: "—"}), battle: null, detail: error.message };
   } finally {
+    status.finish();
     if (actProgressRequests[email] === request) delete actProgressRequests[email];
     actProgressRunning[email] = false;
     delete actProgressStopping[email];
@@ -5994,13 +5793,23 @@ function supportCardHTML(f, selected, fav = false) {
   const cuid = filterEscape(f.cuid);
   const name = filterEscape(f.name || "无名");
   const starLabel = fav ? "取消收藏" : "加入收藏夹";
-  const off = fav && !f.online ? `<span class="sup-off" title="当前不在助战列表，将使用收藏时保存的数据">存档</span>` : "";
+  const off = fav && !f.online ? `<span class="sup-off" title="将使用收藏时保存的助战数据">存档</span>` : "";
+  const guest = f.isFriend === false ? '<span class="sup-guest" title="非好友的基础友情点减半">非好友</span>' : "";
   return `<div class="sup-card${selected ? " sel" : ""}" data-cuid="${cuid}">
     <button type="button" class="sup-pick" aria-label="选择 ${name}，UID ${cuid}" aria-pressed="${selected}">
-      ${supportIdentityHTML(f, off)}
+      ${supportIdentityHTML(f, guest + off)}
     </button>
     <button type="button" class="sup-star${fav ? " on" : ""}" aria-label="${starLabel} ${name}" title="${starLabel}" aria-pressed="${fav}">${fav ? "★" : "☆"}</button>
   </div>`;
+}
+
+function supportPlayerHTML(player) {
+  const name = filterEscape(player.name || "无名");
+  const cuid = filterEscape(player.cuid);
+  return `<button type="button" class="sup-player" data-player-cuid="${cuid}" aria-label="查看 ${name} 的助战，UID ${cuid}">
+    ${supportIdentityHTML({ ...player, hero: { avatar: player.avatar, name: player.name } })}
+    <span class="sup-view">查看助战</span>
+  </button>`;
 }
 
 function supportSelectionHTML(id) {
@@ -6011,7 +5820,20 @@ function supportSelectionHTML(id) {
       <span class="support-open-label" aria-live="polite">选择</span>
     </button>
     <dialog class="support-dialog" id="${id}-support-dialog" aria-labelledby="${id}-support-title">
-      <h3 id="${id}-support-title">选择助战好友</h3>
+      <h3 id="${id}-support-title">选择助战</h3>
+      <div class="seg support-tabs" role="group" aria-label="助战来源">
+        <button type="button" data-support-tab="list" aria-pressed="true" class="active">收藏与推荐</button>
+        <button type="button" data-support-tab="friends" aria-pressed="false">全部好友</button>
+        <button type="button" data-support-tab="search" aria-pressed="false">搜索玩家</button>
+      </div>
+      <form class="support-search encyclopedia-search-row hidden" role="search">
+        <div class="encyclopedia-search">
+          <svg aria-hidden="true"><use href="#ui-search"></use></svg>
+          <input type="search" aria-label="UID 或昵称" placeholder="输入 UID 或昵称" autocomplete="off" spellcheck="false" enterkeyhint="search">
+          <button type="button" class="encyclopedia-search-clear" aria-label="清除搜索" hidden><svg aria-hidden="true"><use href="#ui-x"></use></svg></button>
+        </div>
+        <button type="submit" class="mini" disabled>搜索</button>
+      </form>
       <div class="support-status" role="status"></div>
       <div class="support-list"></div>
       <footer><button type="button" class="mini support-confirm" autofocus>确认</button></footer>
@@ -6023,21 +5845,31 @@ function supportSelectionLabel({ cuid, name }) {
   return cuid ? name || `UID ${cuid}` : "不使用助战";
 }
 
-function findSupport(options, cuid) {
-  if (!cuid) return;
-  const matches = entry => String(entry.cuid) === String(cuid);
-  return options?.favorites.find(matches) || options?.supports.find(matches);
-}
-
 const BATTLE_SUPPORT_FRESH_MS = 10_000;
 const BATTLE_SUPPORT_LOAD = "battleSupportLoad";
 
-function loadBattleSupports(email, maxAge) {
+function battleSupportState(email) {
   let state = accountOptionCache(BATTLE_SUPPORT_LOAD, email);
   if (!state) {
-    state = { pending: null, loadedAt: null };
+    state = { pending: null, loadedAt: null, profiles: new Map(), queries: new Map() };
     setAccountOptionCache(BATTLE_SUPPORT_LOAD, state, email);
   }
+  return state;
+}
+
+// 名片与推荐分开存放。同一账号、同一查询共用请求，主线和活动仍单独保存选中项。
+function loadSupportPlayers(email, query) {
+  const state = battleSupportState(email);
+  if (state.queries.has(query)) return state.queries.get(query);
+  const result = query ? api("/api/support/search", {account: email, query})
+    : api(`/api/support/friends?account=${encodeURIComponent(email)}`);
+  const pending = result.finally(() => state.queries.delete(query));
+  state.queries.set(query, pending);
+  return pending;
+}
+
+function loadBattleSupports(email, maxAge) {
+  const state = battleSupportState(email);
   if (state.pending) return state.pending;
   const cached = accountOptionCache("battleSupports", email);
   if (cached && state.loadedAt !== null && Date.now() - state.loadedAt < maxAge) return Promise.resolve(cached);
@@ -6051,13 +5883,16 @@ function loadBattleSupports(email, maxAge) {
   let currentData;
   state.pending = api(`/api/activity/supports?account=${encodeURIComponent(email)}`).then(data => {
     if (accountOptionCache(BATTLE_SUPPORT_LOAD, email) === state) {
+      for (const entry of data.supports) {
+        if (state.profiles.has(String(entry.cuid))) state.profiles.set(String(entry.cuid), { ...entry, online: true });
+      }
       setAccountOptionCache("battleSupports", data, email);
       state.loadedAt = Date.now();
       currentData = data;
     }
     return data;
   }).catch(error => {
-    logTo(email, `加载好友助战失败：${error.message}`, "err");
+    logRequestFailure(email, "加载推荐助战失败", error);
     throw error;
   }).finally(() => {
     state.pending = null;
@@ -6074,6 +5909,15 @@ function bindSupportPicker(root, getSelection, setSelection) {
   const dialog = root.querySelector(".support-dialog");
   const status = dialog.querySelector(".support-status");
   const list = dialog.querySelector(".support-list");
+  const tabs = dialog.querySelectorAll("[data-support-tab]");
+  const search = dialog.querySelector(".support-search");
+  const input = search.querySelector("input");
+  const submit = search.querySelector("[type=submit]");
+  const clear = search.querySelector(".encyclopedia-search-clear");
+  const profiles = battleSupportState(email).profiles;
+  let tab = "list";
+  let players = null;
+  let searchResults = null;
   let request;
   let draftCuid = "";
   let loaded = false;
@@ -6083,6 +5927,11 @@ function bindSupportPicker(root, getSelection, setSelection) {
   let savedFavorites = null;
   let displayedOptions;
   const pickerOptions = () => accountOptionCache("battleSupports", email) || { supports: [], favorites: savedFavorites || [] };
+  const findSupport = (options, cuid) => {
+    if (!cuid) return;
+    const matches = entry => String(entry.cuid) === String(cuid);
+    return profiles.get(String(cuid)) || options?.favorites.find(matches) || options?.supports.find(matches);
+  };
 
   const isCurrent = () => root.isConnected && activeAccount === email;
   const updateCurrent = () => {
@@ -6104,17 +5953,39 @@ function bindSupportPicker(root, getSelection, setSelection) {
   const render = ({ supports, favorites }) => {
     displayedOptions = { supports, favorites };
     const favoriteIds = new Set(favorites.map(friend => String(friend.cuid)));
-    const group = (title, entries, favorite, empty) => `<section>
+    const cardHTML = entry => {
+      const key = String(entry.cuid);
+      return supportCardHTML(entry, key === draftCuid, favoriteIds.has(key));
+    };
+    const group = (title, entries, empty) => `<section>
       <h4 class="sup-group">${title}</h4>
-      ${entries.length ? `<div class="sup-friends">${entries.map(friend => supportCardHTML(friend, String(friend.cuid) === draftCuid, favorite)).join("")}</div>`
+      ${entries.length ? `<div class="sup-friends">${entries.map(cardHTML).join("")}</div>`
         : `<p class="sup-empty">${empty}</p>`}
     </section>`;
+    if (tab !== "list") {
+      if (!players) {
+        list.innerHTML = tab === "search" && !request
+          ? '<div class="support-hint"><svg aria-hidden="true"><use href="#ui-search"></use></svg>按 UID 或昵称查找玩家<br>非好友的基础友情点减半</div>' : "";
+      } else if (!players.length) {
+        list.innerHTML = `<p class="sup-empty">${tab === "friends" ? "暂无好友" : "未找到匹配的玩家"}</p>`;
+      } else {
+        list.innerHTML = `<div class="sup-friends">${players.map(player => {
+          const resolved = profiles.get(String(player.cuid));
+          return resolved ? cardHTML(resolved) : supportPlayerHTML(player);
+        }).join("")}</div>`;
+      }
+      return;
+    }
     const available = supports.filter(friend => !favoriteIds.has(String(friend.cuid)));
     const recent = accountOptionCache(recentKey, email);
     const recentIndex = available.findIndex(friend => String(friend.cuid) === recent);
     if (recentIndex > 0) available.unshift(...available.splice(recentIndex, 1));
-    list.innerHTML = group("收藏好友", favorites, true, "暂无收藏好友") +
-      group("助战列表", available, false, supports.length ? "列表中的好友均已收藏" : "暂无可选助战好友");
+    const visible = new Set([...favoriteIds, ...available.map(f => String(f.cuid))]);
+    const viewed = [...profiles.values()].reverse().filter(f => !visible.has(String(f.cuid)))
+      .filter((f, index) => index < 5 || String(f.cuid) === draftCuid);
+    list.innerHTML = group("我的收藏", favorites, "暂无收藏") +
+      (viewed.length ? group("最近查看", viewed) : "") +
+      group("推荐助战", available, supports.length ? "推荐的助战均已收藏" : "暂无推荐助战");
   };
   const syncSelection = data => {
     const cuid = String(getSelection().cuid || "");
@@ -6140,7 +6011,7 @@ function bindSupportPicker(root, getSelection, setSelection) {
   };
   const showCached = () => {
     const data = pickerOptions();
-    loaded = savedFavorites !== null || !!accountOptionCache("battleSupports", email);
+    loaded = savedFavorites !== null || !!accountOptionCache("battleSupports", email) || profiles.size > 0;
     render(data);
   };
   const load = async (force = false) => {
@@ -6148,7 +6019,7 @@ function bindSupportPicker(root, getSelection, setSelection) {
     const attempt = new AbortController();
     request = attempt;
     showCached();
-    status.textContent = "正在加载好友助战…";
+    status.textContent = "正在加载推荐助战…";
     try {
       const data = await loadBattleSupports(email, force ? 0 : Infinity);
       if (attempt.signal.aborted || !dialog.open || !isCurrent()) return;
@@ -6165,14 +6036,130 @@ function bindSupportPicker(root, getSelection, setSelection) {
     }
   };
 
+  const syncSearchButtons = () => {
+    submit.disabled = !input.value.trim() || !!request;
+    clear.hidden = !input.value;
+  };
+  const queryPlayers = async (query = "", row = null) => {
+    request?.abort();
+    const attempt = new AbortController();
+    request = attempt;
+    if (row) {
+      row.disabled = true;
+      row.querySelector(".sup-view").textContent = "加载中…";
+      status.textContent = "";
+    } else {
+      players = null;
+      render(pickerOptions());
+      status.textContent = query ? "正在搜索玩家…" : "正在加载好友…";
+    }
+    syncSearchButtons();
+    try {
+      const result = await loadSupportPlayers(email, query);
+      if (attempt.signal.aborted || !dialog.open || !isCurrent()) return;
+      const data = pickerOptions();
+      const ids = query ? result.friendCuids : result.players.map(p => p.cuid);
+      if (ids) {
+        const friends = new Set(ids.map(String));
+        for (const f of [...data.supports, ...data.favorites, ...profiles.values()]) {
+          f.isFriend = friends.has(String(f.cuid));
+        }
+      }
+      if (result.support) {
+        const entry = { ...result.support, online: true };
+        const key = String(entry.cuid);
+        profiles.delete(key);
+        profiles.set(key, entry);
+        for (const f of [...data.supports, ...data.favorites]) {
+          if (String(f.cuid) === key) Object.assign(f, entry);
+        }
+        if (!row) players = [entry];
+        window.dispatchEvent(new CustomEvent("lucima:support-list-change", { detail: data }));
+      } else {
+        players = result.players;
+        for (const player of players) {
+          if (player.hero) profiles.set(String(player.cuid), { ...player, online: true });
+        }
+      }
+      if (tab === "search") searchResults = players;
+      loaded = true;
+      status.textContent = "";
+      render(data);
+      if (row) list.querySelector(`.sup-card[data-cuid="${CSS.escape(query)}"] .sup-pick`)?.focus({ preventScroll: true });
+    } catch (error) {
+      if (attempt.signal.aborted || !dialog.open || !isCurrent()) return;
+      if (row) {
+        row.disabled = false;
+        row.querySelector(".sup-view").textContent = "查看助战";
+      }
+      status.innerHTML = '<div class="act-load-error"><span></span><button type="button" class="act-options-retry">重试</button></div>';
+      status.querySelector("span").textContent = error.message || "加载失败";
+      status.querySelector("button").addEventListener("click", () => void queryPlayers(query, row));
+    } finally {
+      if (request === attempt) {
+        request = null;
+        syncSearchButtons();
+      }
+    }
+  };
+  const changeTab = next => {
+    request?.abort();
+    request = null;
+    tab = next;
+    for (const button of tabs) {
+      const active = button.dataset.supportTab === tab;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
+    }
+    search.classList.toggle("hidden", tab !== "search");
+    status.textContent = "";
+    list.scrollTop = 0;
+    if (tab === "list") {
+      void load();
+    } else if (tab === "friends") {
+      void queryPlayers();
+    } else {
+      players = searchResults;
+      syncSearchButtons();
+      render(pickerOptions());
+      input.focus();
+    }
+  };
+  for (const button of tabs) {
+    button.addEventListener("click", () => {
+      if (button.dataset.supportTab !== tab) changeTab(button.dataset.supportTab);
+    });
+  }
+  input.addEventListener("input", () => {
+    request?.abort();
+    request = null;
+    players = searchResults = null;
+    status.textContent = "";
+    syncSearchButtons();
+    render(pickerOptions());
+  });
+  clear.addEventListener("click", () => {
+    input.value = "";
+    input.dispatchEvent(new Event("input"));
+    input.focus();
+  });
+  search.addEventListener("submit", event => {
+    event.preventDefault();
+    if (request || !input.value.trim()) return;
+    input.blur();
+    void queryPlayers(input.value.trim());
+  });
+
   updateCurrent();
   trigger.addEventListener("click", () => {
     if (!isCurrent() || dialog.open) return;
     draftCuid = String(getSelection().cuid || "");
     loaded = false;
     backdropPress = false;
+    input.value = "";
+    searchResults = null;
     dialog.showModal();
-    void load();
+    changeTab("list");
   });
   const confirm = () => {
     if (loaded && isCurrent()) {
@@ -6197,6 +6184,11 @@ function bindSupportPicker(root, getSelection, setSelection) {
     if (!dialog.open) request?.abort();
   });
   list.addEventListener("click", async event => {
+    const player = event.target.closest("[data-player-cuid]");
+    if (player && isCurrent()) {
+      if (!request) void queryPlayers(player.dataset.playerCuid, player);
+      return;
+    }
     const card = event.target.closest(".sup-card");
     if (!card || !isCurrent()) return;
     const cuid = card.dataset.cuid;
@@ -6234,7 +6226,7 @@ function bindSupportPicker(root, getSelection, setSelection) {
       }
     } catch (error) {
       if (dialog.open && isCurrent()) status.textContent = "更新收藏失败，请重试";
-      logTo(email, `收藏助战失败：${error.message}`, "err");
+      logRequestFailure(email, "收藏助战失败", error);
     } finally {
       star.disabled = false;
     }
@@ -6245,7 +6237,7 @@ function bindSupportPicker(root, getSelection, setSelection) {
       savedFavorites = favorites;
       syncSelection(first ? { supports: initialSupports?.supports || [], favorites } : pickerOptions());
       if (first) syncSelection(pickerOptions());
-      if (dialog.open && request) showCached();
+      if (dialog.open && request && tab === "list") showCached();
     },
     preload() {
       if (!isCurrent()) return;
@@ -6415,7 +6407,7 @@ async function loadActivityStages(id, refresh = false) {
       for (const slot of [sceneSlot, familySlot]) showOptionLoadFeedback(slot, "加载失败", retry);
       teamSlot.innerHTML = '<div class="dd-loading err">等待重新加载</div>';
     }
-    log(`加载活动关卡选项失败：${e.message}`, "err");
+    logRequestFailure(activeAccount, "加载活动关卡选项失败", e);
     return false;
   } finally {
     delete root.dataset.loading;
@@ -6453,30 +6445,30 @@ async function runActivity(id) {
   startBtn.classList.add("task-stop-button");
   startBtn.textContent = "停止";
   const sceneName = (root.querySelector(".act-scene .dd-cur")?.textContent || cfg.sceneId).trim();
-  const supName = cfg.supportCuid ? supportSelectionLabel({ cuid: cfg.supportCuid, name: cfg.supportName }) : "";
+  const supName = cfg.supportCuid ? filterEscape(supportSelectionLabel({ cuid: cfg.supportCuid, name: cfg.supportName })) : "";
   const urgentModeNames = cfg.urgentSpecializations.map((mode) => mode === "catalyst" ? "催化剂特化" : "金币特化");
   const urgentModeText = urgentModeNames.length ? urgentModeNames.join("、") : "仅保留两个非目标任务";
   logTo(email, `开始${taskName}：${sceneName} × ${cfg.count} 次${supName ? `（助战 ${supName}）` : "（无助战）"}${cfg.urgentEnabled ? `，清理紧急任务（${urgentModeText}）` : ""}`);
   let batchId;
   let done = 0;
-  let stopped = false;
+  let stop = null;
   let urgentSpecializations = cfg.urgentEnabled ? [...cfg.urgentSpecializations] : null;
+  const status = taskLog.start(email, "活动扫荡", cfg.count);
   try {
     if (cfg.autoSale) batchId = await startSaleBatch(email);
     for (let i = 1; i <= cfg.count; i++) {
       await waitRequestDelayBetweenIterations(i, () => actStopReason[email]);
-      if (actStopReason[email]) {
-        stopped = true;
-        break;
-      }
+      if (actStopReason[email]) break;
+      status.progress(i);
       const r = await api("/api/activity/run", {
         account: email, sceneId: cfg.sceneId, teamId: cfg.teamId,
         supportCuid: cfg.supportCuid || null, quick: cfg.quick,
         urgentSpecializations, reserveUrgent: cfg.urgentEnabled, ...(batchId && {batchId}),
       });
       if (r.status) applyStatus(email, r.status, r.nextClaims);
-      if (r.precheckStop) { logTo(email, `[${taskName}] ${r.detail}`, "warn"); break; }
-      logResult({ ...r, name: taskName }, `第${i}次·`, email);
+      stop = logSweepRound(email, taskName, i, r);
+      if (stop) break;
+      done++;
       if (r.urgentCleanup) {
         logActivityUrgentResults(r.urgentCleanup, `第${i}次·紧急任务·`, email);
         if (!r.urgentCleanup.ok) {
@@ -6484,34 +6476,40 @@ async function runActivity(id) {
           logTo(email, "本轮紧急任务自动清理失败，后续活动次数不再重复尝试", "warn");
         }
       }
-      if (!r.ok) { logTo(email, `第 ${i} 次未获得掉落，停止扫荡`, "err"); break; }
-      done++;
-      if (actStopReason[email]) {
-        stopped = true;
-        break;
-      }
+      if (actStopReason[email]) break;
     }
-    if (stopped) logTo(email, `[${taskName}] 已停止扫荡`, "warn");
-    if (summary && email === activeAccount) summary.textContent = `完成 ${done}/${cfg.count} 次`;
   } catch (e) {
-    logTo(email, `活动关卡出错：${e.message}`, "err");
+    stop = sweepFailure(e);
   } finally {
     if (cfg.urgentEnabled && actStopReason[email] !== "connection" && (!cfg.autoSale || batchId)) {
+      status.progress(null, "清理紧急任务");
       try {
         const cleanup = await api("/api/activity/urgent/clear", {
           account: email, teamId: cfg.teamId, supportCuid: cfg.supportCuid || null,
           ...(batchId && {batchId}),
         });
-        if (cleanup.status) applyStatus(email, cleanup.status, cleanup.nextClaims);
+        if (cleanup.status) {
+          applyStatus(email, cleanup.status, cleanup.nextClaims);
+          if (stop && cleanup.status.stamina) stop.lastKnown = false;
+        }
         logActivityUrgentResults(cleanup, "紧急任务·", email);
-        if (cleanup.ok && !(cleanup.results || []).length) {
+        if (!cleanup.ok) {
+          stop ??= { detail: "紧急任务未全部清理", tone: "warn" };
+        } else if (!cleanup.results?.length) {
           logTo(email, "[紧急任务] 最终清理完成，当前没有待处理任务", "ok");
         }
       } catch (error) {
-        logTo(email, `紧急任务最终清理失败：${error.message}`, "err");
+        logRequestFailure(email, "紧急任务最终清理失败", error);
+        stop ??= { detail: "紧急任务未全部清理", tone: "warn" };
+        stop.lastKnown = true;
       }
     }
-    if (batchId) await finishSaleBatch(email, batchId);
+    if (batchId) {
+      status.progress(null, "装备自动分解");
+      await finishSaleBatch(email, batchId);
+    }
+    status.finish();
+    logSweepSummary(email, taskName, summary, done, cfg.count, stop);
     actRunning[email] = false;
     delete actStopReason[email];
     if (email === activeAccount && startBtn.isConnected) {
@@ -6547,6 +6545,18 @@ function applyStateSyncMeta(email, data) {
   if (data.stateRevision != null && data.stateRevision < oldRevision) return false;
   const oldError = a.stateSyncError;
   if (data.stateRevision != null) a.stateRevision = data.stateRevision;
+  if (a.stateRevision !== oldRevision) {
+    taskLog.reset(a);
+    setAccountOptionCache("customizedEquip", null, email);
+    if (email === activeAccount) document.querySelector(".customized-equip-widget")?._reloadCustomizedEquip?.();
+    if (a.shopRuns) shopRefresh.dispose(a, "relogin");
+    if (a.nextClaims?.shop_free?.hold) {
+      delete a.nextClaims.shop_free.hold;
+      if (email === activeAccount) renderShopHold();
+    }
+    if (a.freeShopResult) renderFreeShopResult("shop_free", null, email);
+    if (a.sweepRuns) stopAccountSweeps(email);
+  }
   if (data.stateSyncedAt != null) a.stateSyncedAt = data.stateSyncedAt;
   a.stateSyncError = data.stateSyncError || null;
   const snapshotChanged = (data.stateRevision != null && data.stateRevision !== oldRevision)
@@ -6572,13 +6582,7 @@ function applyStatus(email, status, nextClaims, arena, connection, redeemCodes) 
   // 由 /api/arena/config 单独写入，且 /api/toggles 已改成按 key 合并不会抹掉它，
   // 所以后端就是唯一真源，不需要再在前端做"保留本地勾选"的兜底。
   if (arena) a.arena = arena;
-  if (redeemCodes) {
-    a.redeemCodes = redeemCodes;
-    if (email === activeAccount) {
-      const root = $("auto-redeem_code");
-      if (root) { const body = root.querySelector(".auto-body"); if (body) body.innerHTML = renderRedeemCodeOptions(); }
-    }
-  }
+  if (redeemCodes) applyRedeemCodes(email, redeemCodes);
   if (email === activeAccount) {
     if (status) renderStatus(status);
     if (nextClaims) { NEXT_CLAIMS = nextClaims; renderNextClaims(); }
@@ -6605,6 +6609,8 @@ async function manualRefresh() {
   const account = ACCOUNTS[email];
   if (!account || account.refreshPending) return;
   account.refreshPending = true;
+  shopRefresh.stopAll(account, "relogin");
+  stopAccountSweeps(email);
   renderConnectionState(email);
   try {
     const data = await api("/api/status/refresh", { account: email });
@@ -6619,10 +6625,10 @@ async function manualRefresh() {
       if (email === activeAccount) renderArenaList("arena_npc");
     }
     if (snapshotChanged) await reloadStoreAfterStateSync(email);
-    loadRoster(email, true);   // 重登后团员/物品也刷新
+    loadRoster(email, true);   // 重登后刷新背包
     logTo(email, "状态已刷新（重新登录）", "ok");
   } catch (e) {
-    if (ACCOUNTS[email] === account) logTo(email, `重新登录失败：${e.message}`, "err");
+    if (ACCOUNTS[email] === account) logRequestFailure(email, "重新登录失败", e);
   } finally {
     account.refreshPending = false;
     if (email === activeAccount && ACCOUNTS[email] === account) renderConnectionState(email);
@@ -6928,9 +6934,13 @@ async function pollAutoLogs() {
       const abyssRequest = abyssRequests[email];
       const activityRequest = actProgressRequests[email];
       const mainStoryLive = accountOptionCache("mainStoryLive", email);
+      const updateTaskStatus = taskLog.poll(a);
       try {
-        const data = await api(`/api/logs/auto?account=${encodeURIComponent(email)}&since=${a.logSeq || 0}`);
+        const data = await api(`/api/logs/auto?account=${encodeURIComponent(email)}&since=${a.logSeq || 0}&redeemSync=${a.redeemCodes?.syncRevision ?? -1}`);
         if (ACCOUNTS[email] !== a) continue;
+        if (a.shopRuns) shopRefresh.observeWaiting(a, data.taskStatus?.waitingIds);
+        updateTaskStatus(data);
+        if (data.redeemCodes) applyRedeemCodes(email, data.redeemCodes);
         if (abyssRequest === abyssRequests[email]) applyAbyssBattle(email, data.abyssBattle);
         const activityFinished = activityRequest === actProgressRequests[email]
           && applyActivityProgress(email, data.activityProgress);
@@ -6970,13 +6980,11 @@ async function pollAutoLogs() {
           if ((!snapshotChanged || data.stateSyncError) && entries.some(entry => entry.result?.id === "main_story")) {
             reloadMainStoryAfterStateSync(email);
           }
-          // 有新巡检日志 → 该账号状态多半变了，刷新其状态缓存
-          refreshAccountStatus(email);
         }
-        if (snapshotChanged) {
-          refreshAccountStatus(email);
-          await reloadStoreAfterStateSync(email);
-        }
+        // 重登日志和快照更新可能同时到达，同一轮只需读取一次账号状态。
+        if (entries?.length || snapshotChanged) refreshAccountStatus(email);
+        if (snapshotChanged) await reloadStoreAfterStateSync(email);
+        else if (data.gameDataSnapshot) void syncStoreDataVersion(email, data.gameDataSnapshot);
       } catch (e) { /* 账号可能已下线，忽略 */ }
     }
   } finally {
@@ -7011,22 +7019,16 @@ function showEquipPopup(key, anchor) {
   const card = EQUIP_DROPS[key];
   if (!card) return;
   const pop = ensureEquipPopup();
-  pop.innerHTML = `<button type="button" class="ep-close">✕</button>${equipCardHTML(card)}`;
+  pop.innerHTML = `<button type="button" class="ep-close" aria-label="关闭装备详情">✕</button>${equipCardHTML(card)}`;
   pop.classList.remove("hidden");
   pop.querySelector(".ep-close").addEventListener("click", hideEquipPopup);
 
-  // 定位在链接附近，超出视口则回退
+  // 优先在链接下方显示。窗口缩放、横竖屏切换时由 CSS 约束卡片和关闭按钮。
   const r = anchor.getBoundingClientRect();
-  const pw = pop.offsetWidth, ph = pop.offsetHeight;
-  let left = r.left + window.scrollX;
-  let top = r.bottom + window.scrollY + 8;
-  const vw = window.innerWidth, vh = window.innerHeight;
-  if (left + pw > vw + window.scrollX - 12) left = vw + window.scrollX - pw - 12;
-  if (left < window.scrollX + 12) left = window.scrollX + 12;
-  // 下方放不下就翻到链接上方
-  if (r.bottom + ph + 12 > vh) top = r.top + window.scrollY - ph - 8;
-  pop.style.left = `${Math.max(window.scrollX + 8, left)}px`;
-  pop.style.top = `${Math.max(window.scrollY + 8, top)}px`;
+  const ph = pop.offsetHeight;
+  const top = r.bottom + ph + 20 <= window.innerHeight ? r.bottom + 8 : r.top - ph - 8;
+  pop.style.setProperty("--ep-x", `${r.left}px`);
+  pop.style.setProperty("--ep-y", `${top}px`);
 }
 
 function hideEquipPopup() {
@@ -7131,10 +7133,22 @@ if ($("loginCancel")) $("loginCancel").onclick = returnToLoggedInAccount;
 document.querySelectorAll("#sideNav .nav-item").forEach((n) =>
   n.addEventListener("click", () => showSection(n.dataset.section))
 );
-// 团员/物品 tab 切换
+// 背包分类切换
 document.querySelectorAll(".roster-tabs .rtab").forEach((b) =>
   b.addEventListener("click", () => { rosterTab = b.dataset.rtab; applyRosterTab(); })
 );
+$("rosterEquipmentStatus").addEventListener("click", event => {
+  if (event.target.closest("button")) updateRosterEquipment();
+});
+window.addEventListener("lucima:section-change", event => {
+  if (event.detail.section === "info") updateRosterEquipment();
+});
+window.addEventListener("lucima:account-change", () => {
+  if (ENCYCLOPEDIA_STATE.statusContext?.trigger?.hasAttribute("data-roster-status-filter")) {
+    closeEncyclopediaStatusFilter(false);
+  }
+  if ($("rosterEquipmentGrid").equipment !== activeAcc()?.equipment) setRosterEquipment(null);
+});
 // 明暗切换
 $("themeToggle").onclick = toggleMode;
 $("loginThemeBtn").onclick = toggleMode;
@@ -7167,6 +7181,43 @@ document.querySelectorAll("#modeSeg button").forEach((b) =>
 
 // ---------- 系统设置 ----------
 let runtimePlatform = "windows";
+
+function initIOSBackground() {
+  const section = $("iosBackgroundSettings");
+  const control = $("iosAudioEnabled");
+  if (runtimePlatform !== "ios" || !section || !control) return;
+  section.classList.remove("hidden");
+  const bridge = window.webkit?.messageHandlers?.lucima;
+  let timeout;
+  let pulse;
+  let playing = false;
+  window.onLucimaAudio = (state) => {
+    clearTimeout(timeout);
+    playing = state.playing === true;
+    control.checked = playing;
+    control.disabled = !bridge;
+    $("iosAudioNotice").textContent = state.notice || "";
+  };
+  const unavailable = () => window.onLucimaAudio({ playing, notice: "未收到系统响应，请稍后重试。" });
+  const send = (message) => {
+    control.disabled = true;
+    clearTimeout(timeout);
+    timeout = setTimeout(unavailable, 4000);
+    try { bridge.postMessage(message); } catch { unavailable(); }
+  };
+  if (!bridge) { unavailable(); return; }
+  control.onchange = () => send({ op: "audio", enabled: control.checked });
+  const visibility = () => {
+    clearInterval(pulse);
+    if (document.hidden) {
+      pulse = setInterval(() => bridge.postMessage({ op: "pulse" }), 1000);
+    } else {
+      send({ op: "state" });
+    }
+  };
+  document.addEventListener("visibilitychange", visibility);
+  visibility();
+}
 
 function requestDelayNotice(message, cls = "ok") {
   const el = $("requestDelayNotice");
@@ -7287,6 +7338,7 @@ async function loadConfig() {
   try {
     const cfg = await api("/api/config");
     runtimePlatform = cfg.platform || "windows";
+    initIOSBackground();
     syncRequestDelayUI(cfg.requestDelay);
     autoReloginConfig = cfg.autoRelogin || autoReloginConfig;
     syncAutoReloginUI(autoReloginConfig);
@@ -7315,6 +7367,17 @@ function androidDownloadLocation() {
 function syncDownloadPathUI(config = {}) {
   const input = $("downloadPathInput");
   if (!input) return;
+  if (runtimePlatform === "ios") {
+    input.readOnly = true;
+    input.classList.add("hidden");
+    const location = $("iosDownloadPath");
+    location.textContent = config.downloadPath;
+    location.classList.remove("hidden");
+    input.closest(".download-path-row")?.classList.add("ios-documents");
+    $("browseDownloadPathBtn")?.classList.add("hidden");
+    $("resetDownloadPathBtn")?.classList.add("hidden");
+    return;
+  }
   const nativeAndroid = runtimePlatform === "android" && window.LucimaFiles;
   input.readOnly = Boolean(nativeAndroid);
   input.value = nativeAndroid
@@ -7324,7 +7387,7 @@ function syncDownloadPathUI(config = {}) {
 
 async function persistDownloadPath(path) {
   const normalized = String(path || "").trim();
-  if (!normalized || runtimePlatform === "android") return;
+  if (!normalized || runtimePlatform === "android" || runtimePlatform === "ios") return;
   try {
     const config = await api("/api/config", { downloadPath: normalized });
     syncDownloadPathUI(config);
@@ -7441,6 +7504,7 @@ function renderUpdateProgress(progressState) {
   const percent = total ? Math.min(100, Math.max(0, Number(progressState?.percent) || 0)) : 0;
   const labels = {
     preparing: "正在准备下载",
+    "checking-base": "正在校验已安装的应用",
     downloading: "正在下载更新",
     verifying: "正在校验更新",
     "applying-delta": "正在合成增量更新",
@@ -7545,6 +7609,7 @@ function checkUpdatesFromAbout(manual = true) {
 
 function openUpdateDialog(state = updateState) {
   if (!state?.available) return;
+  window.LucimaIntro?.clear();
   updateDialogMode = "update";
   updateState = state;
   const forced = !!state.forced;
@@ -7564,16 +7629,18 @@ function openUpdateDialog(state = updateState) {
   const installButton = $("updateInstallBtn");
   // A forced manifest without a package must remain blocking, but the only
   // available action is a retry instead of a permanently disabled dialog.
-  const canRetryManifest = forced && (!state.artifactAvailable || !state.installSupported);
-  installButton.disabled = canRetryManifest ? false : (!state.artifactAvailable || !state.installSupported || !!state.installing);
+  const supported = state.installSupported || state.manualDownload;
+  const canRetryManifest = forced && (!state.artifactAvailable || !supported);
+  installButton.disabled = canRetryManifest ? false : (!state.artifactAvailable || !supported || !!state.installing);
   installButton.textContent = canRetryManifest
     ? "重新检查"
-    : (state.installing ? "正在准备…" : "立即更新");
+    : (state.installing ? "正在准备…" : state.manualDownload ? "下载 IPA" : "立即更新");
   if (state.installing) renderUpdateProgress(state.progress);
   else resetUpdateProgress();
   $("updateStatus").className = "update-status";
   $("updateStatus").textContent = !state.artifactAvailable
     ? "服务器尚未提供当前平台的安装包。"
+    : state.manualDownload ? "请在「文件」中取出 IPA，使用原签名身份重新签名并覆盖安装。"
     : (!state.installSupported ? "源码调试模式不会覆盖本地工程，请在打包版本中测试安装。" : "");
   $("updateModal").classList.remove("hidden");
   document.body.classList.add("update-dialog-open");
@@ -7732,7 +7799,7 @@ async function installCurrentUpdate() {
     return;
   }
   if (!updateState?.available) return;
-  if (!updateState.artifactAvailable || !updateState.installSupported) {
+  if (!updateState.artifactAvailable || (!updateState.installSupported && !updateState.manualDownload)) {
     // Keep a forced dialog actionable even if the server published its
     // manifest before the platform artifact finished uploading.
     if (updateState.forced) {
@@ -7752,7 +7819,14 @@ async function installCurrentUpdate() {
   try {
     const result = await api("/api/update/install", {});
     stopUpdateProgressPolling();
-    if (result.platform === "android") {
+    if (result.platform === "ios") {
+      $("updateStatus").className = "update-status ok";
+      $("updateStatus").textContent = `已校验并保存到「文件」中的 LucimaTools 文件夹。请自行签名安装 ${result.fileName}`;
+      renderUpdateProgress({ phase: "ready", downloadedBytes: 1, totalBytes: 1 });
+      installButton.textContent = "重新下载";
+      installButton.disabled = false;
+      ignoreButton.disabled = false;
+    } else if (result.platform === "android") {
       if (!window.LucimaUpdate?.installUpdate) throw new Error("Android 安装桥不可用");
       $("updateStatus").className = "update-status ok";
       $("updateStatus").textContent = "校验完成，正在打开系统安装界面。";
@@ -7865,7 +7939,7 @@ function showMessageToast(message, type = "ok") {
     warn: { duration: 4000, icon: "ui-triangle-alert" },
     err: { duration: 5000, icon: "ui-triangle-alert" },
   };
-  const tone = Object.hasOwn(tones, type) ? type : "ok";
+  const tone = Object.prototype.hasOwnProperty.call(tones, type) ? type : "ok";
   const { duration, icon } = tones[tone];
   const toast = document.createElement("div");
   toast.className = `message-toast ${tone}`;
@@ -7935,12 +8009,7 @@ async function saveDevLog() {
 }
 if ($("saveDevLogBtn")) $("saveDevLogBtn").onclick = saveDevLog;
 
-// ---------- 开发者模式 · 协议控制台 ----------
-// 入口靠口令解锁：设置页底部一个无提示输入框（#devGate），输对了控制台就出现，
-// 输错了什么都不发生（没有确认按钮、没有报错文案，这是刻意的）。
-// 口令**不写在前端**，输入的内容交后端 /api/dev/unlock 校验（真源 config.DEV_PASSPHRASE）。
-// ⚠️ 隐藏 UI 不是门禁：真正的门禁是 /api/dev/call 每次都要带口令，由后端验。
-// 记住上次输入（按账号），免得每次重开都要重敲
+// 请求草稿按账号区分。
 const devLsKey = () => `ark_dev_console::${activeAccount || "_"}`;
 function devSaveInput() {
   try {
@@ -8345,14 +8414,10 @@ async function devSend() {
   }
 }
 
-// 解锁态：口令存在本机，随每次 /api/dev/call 带上（后端每次都验）。
-// ⚠️ **只存内存，不落盘**：每次重启（以及刷新页面）都要重新输口令才显控制台。
-// 故意不用 localStorage/sessionStorage —— 否则口令会留在 WebView 的 profile 里，
-// 既违背"每次重启要重输"的要求，也等于把口令写在用户磁盘上。
+// 当前页面的临时状态不写入持久化存储。
 let DEV_PASS = "";
 const devPass = () => DEV_PASS;
 
-// 输入框防抖校验：停手 250ms 才问后端一次，别每敲一个字母发一个请求。
 let devGateTimer = null;
 function bindDevGate() {
   const box = $("devGate");
@@ -8365,10 +8430,9 @@ function bindDevGate() {
     devGateTimer = setTimeout(async () => {
       let ok = false;
       try { ok = !!(await api("/api/dev/unlock", { pass: v })).ok; } catch { ok = false; }
-      // 口令错：静默，什么都不做（不清空、不提示）——用户只当这是个普通空框。
       if (!ok) return;
       DEV_PASS = v.trim();
-      box.value = "";       // 别把口令留在框里
+      box.value = "";
       box.blur();
       renderDevConsole();
     }, 250);
@@ -8442,7 +8506,6 @@ async function checkDevUpdateChannel(channel = null) {
   }
 }
 
-// 显隐整张卡片：以本次运行有没有输过正确口令为准（进程重启即回到隐藏）
 function renderDevConsole() {
   const card = $("devConsoleCard");
   if (!card) return;
@@ -8513,12 +8576,9 @@ function renderDevConsole() {
   }
 }
 
-// 启动：控制台一律从隐藏开始（DEV_PASS 是内存态，每次启动都是空的），
-// 只把那个无提示口令框接上事件。
 function initDevGate() {
   bindDevGate();
-  // 清掉旧版本(v73)遗留在磁盘上的口令：那时是存 localStorage 的，现在不再持久化，
-  // 留着既没用又是把口令写在用户机器上。
+  // 删除旧版持久化的状态。
   frontendStorageRemove("ark_dev_pass");
   renderDevConsole();
 }
@@ -8884,6 +8944,63 @@ function renderCharacterFilterGroups(host, filters, scope, collection, types = n
     return `<div class="encyclopedia-filter-group"><span class="encyclopedia-filter-label">${label}</span>
       <div class="encyclopedia-filter-options" id="${scope}${type[0].toUpperCase()}${type.slice(1)}Filters">${buttons}</div></div>`;
   }).join("");
+}
+
+function ownedCharacterFiltersHTML(scope, className) {
+  return `<div class="encyclopedia-filter-panel ${className}" aria-label="角色筛选器">
+        <div class="encyclopedia-search-row" data-${scope}-search-row>
+          <div class="encyclopedia-search">
+            <svg aria-hidden="true"><use href="#ui-search"></use></svg>
+            <input data-${scope}-search type="search" autocomplete="off" spellcheck="false" aria-label="搜索团员" placeholder="搜索角色名、别名、ID 或拼音">
+            <button type="button" class="encyclopedia-search-clear" data-${scope}-search-clear aria-label="清除搜索" hidden><svg aria-hidden="true"><use href="#ui-x"></use></svg></button>
+          </div>
+        </div>
+        <div class="encyclopedia-filter-groups" data-${scope}-filter-groups></div>
+        <div class="encyclopedia-filter-group encyclopedia-status-filter-group"><span class="encyclopedia-filter-label">状态</span><div class="encyclopedia-status-filter-controls">
+          <button type="button" class="encyclopedia-status-filter-button" data-${scope}-status-filter aria-haspopup="dialog" aria-expanded="false" aria-controls="encyclopediaStatusModal"><span>选择状态</span><svg aria-hidden="true"><use href="#ui-chevron-down"></use></svg></button>
+          <div class="encyclopedia-status-selected-icons" data-${scope}-status-icons role="list" aria-label="已选状态"></div>
+        </div></div>
+        <button type="button" class="mini hidden" data-${scope}-filter-retry>重试加载筛选</button>
+      </div>`;
+}
+
+// 已拥有团员的筛选面板。背包和深渊共享图鉴的选项、多选规则和索引。
+function ownedCharacterCatalog(index = encyclopediaCharacterState().index) {
+  const catalog = encyclopediaCharacterState();
+  return { catalogIndex: index, ui: catalog.ui || {}, search: catalog.search,
+    metadata: new Map((index || []).map(entry => [entry.id, entry])) };
+}
+
+function filterOwnedCharacters(panel, scope, roles, context, types = null) {
+  const { metadata, filters, ui } = context;
+  const element = name => panel.querySelector(`[data-${scope}-${name}]`);
+  const input = element("search");
+  if (input.value !== (filters.query || "")) input.value = filters.query || "";
+  element("search-clear").hidden = !input.value;
+  const host = element("filter-groups");
+  renderCharacterFilterGroups(host, filters, scope, "characters", types);
+  const entries = roles.map(role => {
+    const id = role.staticId || role.StaticID || role.id, entry = metadata.get(id);
+    return { ...role, ...entry, id, name: entry?.name || role.name, star: entry?.star ?? role.initialStar };
+  });
+  let availableFilters = filters;
+  if (!metadata.size) {
+    const localTypes = CHARACTER_FILTER_GROUPS.map(group => group.type).filter(type => entries.some(entry => entry[type] != null));
+    availableFilters = Object.fromEntries(localTypes.map(type => [type, filters[type]]));
+    for (const button of host.querySelectorAll(`[data-${scope}-filter]`)) {
+      button.disabled = !localTypes.includes(button.getAttribute(`data-${scope}-filter`));
+    }
+  }
+  const status = element("status-filter"), options = encyclopediaStatusOptions(ui);
+  const lazy = scope === "roster" && !context.catalogIndex && !context.error;
+  status.disabled = !lazy && !(options.buff.length + options.debuff.length);
+  status.classList.toggle("active", filters.statuses.length > 0);
+  status.setAttribute("aria-label", filters.statuses.length ? `状态筛选，已选 ${filters.statuses.length} 种状态` : "选择状态，不限状态");
+  status.querySelector("span").textContent = context.loading && !metadata.size ? "加载中…" : "选择状态";
+  element("status-icons").innerHTML = characterStatusIconsHTML(filters.statuses, ui);
+  element("filter-retry").classList.toggle("hidden", !context.error);
+  const matches = characterListMatcher(availableFilters, filters.query, context.search);
+  return roles.filter((_, index) => matches(entries[index], metadata.has(entries[index].id)));
 }
 
 function renderEncyclopediaFilters() {
@@ -9772,12 +9889,12 @@ const EQUIP_FILTER_LS = "ark_equipment_filter_schemes_v2";
 const EQUIP_FILTER_EXPORT_FORMAT = "ark-equipment-filter-scheme";
 const EQUIP_FILTER_EXPORT_VERSION = 2;
 const EQUIP_FILTER_SLOTS = Object.freeze([
-  { id: "weapon", label: "武器", icon: "weapon.png" },
-  { id: "helmet", label: "头盔", icon: "helmet.png" },
-  { id: "armor", label: "铠甲", icon: "armor.png" },
-  { id: "necklace", label: "项链", icon: "necklace.png" },
-  { id: "ring", label: "戒指", icon: "ring.png" },
-  { id: "boots", label: "鞋子", icon: "boots.png" },
+  { id: "weapon", part: "Weapon", label: "武器", icon: "weapon.png" },
+  { id: "helmet", part: "Helmet", label: "头盔", icon: "helmet.png" },
+  { id: "armor", part: "Armor", label: "铠甲", icon: "armor.png" },
+  { id: "necklace", part: "Necklace", label: "项链", icon: "necklace.png" },
+  { id: "ring", part: "Ring", label: "戒指", icon: "ring.png" },
+  { id: "boots", part: "Shoes", label: "鞋子", icon: "boots.png" },
 ]);
 const EQUIP_FILTER_SETS = Object.freeze([
   { id: "Attack", label: "攻击", icon: "Attack" },
@@ -9798,9 +9915,11 @@ const EQUIP_FILTER_SETS = Object.freeze([
   { id: "Rage", label: "暴怒", icon: "Rage" },
   { id: "Torrent", label: "飞流", icon: "Riptide" },
 ]);
-// 装备活动的可选套装不包含飞流；装备过滤器仍保留完整套装列表。
+// 制作活动沿用客户端 sd_EquipmentSet 表序，名称和图标与背包共用。
 const CUSTOMIZED_EQUIP_SETS = Object.freeze(
-  EQUIP_FILTER_SETS.filter((set) => set.id !== "Torrent"),
+  ["Attack", "Defense", "Health", "Speed", "Critical", "Destruction", "Hit", "Resist",
+    "Lifesteal", "Counter", "Pinch", "Immunity", "Rage", "Penetration", "Revenge", "Injury", "Torrent"]
+    .map((id) => EQUIP_FILTER_SETS.find((set) => set.id === id)),
 );
 const EQUIP_FILTER_STATS = Object.freeze([
   { id: "AttackValue", label: "攻击力", unit: "", icon: "Attack.png" },
@@ -10759,23 +10878,30 @@ function saveEquipmentFilterSchemes() {
   if (optionSignature !== equipmentFilterSchemeOptionSignature) {
     equipmentFilterSchemeOptionSignature = optionSignature;
     refreshFilterSchemeDropdowns();
+  } else {
+    // 只修改细则不会重建下拉框，但可能改变当前制作目标是否有适用规则。
+    document.querySelectorAll(".customized-equip-widget").forEach(root => syncCustomizedEquipControls(root));
   }
 }
 
-let shopFreeSchemeSyncTimer = null;
 function syncShopFreeSchemeSnapshot() {
-  const a = activeAcc();
+  const email = activeAccount;
+  const a = ACCOUNTS[email];
   const cfg = a?.params?.shop_free;
   if (!a || !cfg?.equipmentEnabled) return;
   const schemeId = cfg.equipmentSchemeId || EQUIP_FILTER_SCHEMES_DATA[0]?.id;
   const scheme = EQUIP_FILTER_SCHEMES_DATA.find((item) => item.id === schemeId);
   if (!scheme) return;
+  const serialized = JSON.stringify(scheme);
+  if (cfg.equipmentSchemeId === scheme.id && JSON.stringify(cfg.equipmentScheme) === serialized) return;
   a.params = {
     ...a.params,
-    shop_free: { ...cfg, equipmentSchemeId: scheme.id, equipmentScheme: JSON.parse(JSON.stringify(scheme)) },
+    shop_free: { ...cfg, equipmentSchemeId: scheme.id, equipmentScheme: JSON.parse(serialized) },
   };
-  if (shopFreeSchemeSyncTimer) clearTimeout(shopFreeSchemeSyncTimer);
-  shopFreeSchemeSyncTimer = setTimeout(() => { shopFreeSchemeSyncTimer = null; syncToggles(); }, 350);
+  clearTimeout(a.shopFreeSchemeSyncTimer);
+  a.shopFreeSchemeSyncTimer = setTimeout(() => {
+    if (ACCOUNTS[email] === a) syncToggles(email);
+  }, 350);
 }
 
 function filterEscape(value) {
@@ -11499,6 +11625,7 @@ function showDesktopCloseDialog() {
   const confirm = $("desktopCloseConfirm");
   const cancel = $("desktopCloseCancel");
   if (!modal) return false;
+  window.LucimaIntro?.clear();
   desktopCloseBusy = false;
   desktopCloseReturnFocus = document.activeElement;
   if (tray) tray.checked = desktopCloseMinimizeToTray;
@@ -12052,7 +12179,6 @@ async function initApp() {
   initAccounts();
   initDevGate();
   initToolbox();
-  initEquipCardShells();
   initUpdateUI();
 }
 

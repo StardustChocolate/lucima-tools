@@ -1,7 +1,6 @@
 import hashlib
 import json
 import os
-import shutil
 import sys
 import tempfile
 import unittest
@@ -115,6 +114,52 @@ class DeltaTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), self.new.read_bytes())
         download.assert_called_once_with(descriptor, "1.2.7")
         self.assertFalse(self.patch.exists())
+
+    def test_android_unusable_baseline_downloads_only_full_apk(self):
+        service = updater.UpdateService()
+        descriptor = {"fromVersion": config.APP_VERSION, "format": ANDROID_FORMAT, "size": 15,
+                      "baseSize": self.old.stat().st_size, "baseSha256": file_hash(self.old)}
+        for reason, path, override, reads in (
+            ("no path", "", {}, 0),
+            ("missing", str(self.root / "missing.apk"), {}, 0),
+            ("wrong size", str(self.old), {"baseSize": descriptor["baseSize"] + 1}, 0),
+            ("wrong hash", str(self.old), {"baseSha256": "0" * 64}, 1),
+        ):
+            artifact = {**self.artifact, "deltas": [{**descriptor, **override}]}
+            with self.subTest(reason=reason), patch.dict(os.environ, {"ARK_ANDROID_APK_PATH": path}), \
+                    patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest, \
+                    patch.object(service, "_download", return_value=self.new) as download, \
+                    self.assertLogs(updater.log, level="WARNING") as logs:
+                result = service._prepare_update(artifact, "1.2.7", "android")
+                self.assertEqual(result, (self.new, False))
+                download.assert_called_once_with(artifact, "1.2.7")
+                self.assertEqual(digest.call_count, reads)
+                self.assertIn("改用完整包", logs.output[0])
+
+    def test_android_checks_once_and_selects_smallest_matching_patch_before_download(self):
+        descriptor = build_update_delta.build_android(self.old, self.new, self.patch, "1.2.7")
+        descriptor.update(fromVersion=config.APP_VERSION, size=self.patch.stat().st_size)
+        artifact = {**self.artifact, "deltas": [
+            {**descriptor, "size": 1, "baseSha256": "0" * 64},
+            {**descriptor, "size": descriptor["size"] + 1},
+            descriptor,
+        ]}
+        service = updater.UpdateService()
+
+        def download(item, version):
+            self.assertEqual(digest.call_count, 1)
+            self.assertEqual(service.status()["progress"]["phase"], "checking-base")
+            self.assertEqual(item, descriptor)
+            return self.patch
+
+        with patch.dict(os.environ, {"ARK_ANDROID_APK_PATH": str(self.old)}), \
+                patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest, \
+                patch.object(service, "_download", side_effect=download) as request:
+            path, stage = service._prepare_update(artifact, "1.2.7", "android")
+            self.assertEqual(digest.call_count, 1)
+        request.assert_called_once_with(descriptor, "1.2.7")
+        self.assertFalse(stage)
+        self.assertEqual(path.read_bytes(), self.new.read_bytes())
 
     def test_bad_patch_falls_back_once_and_cleans_temporary_files(self):
         self.patch.write_bytes(b"corrupted patch")
@@ -231,7 +276,13 @@ class PromotionTests(unittest.TestCase):
             previous_bytes = stable.read_bytes()
             publish_update.write_manifest(preview, publish_update.sign_payload(payload, private_path, public_path))
             preview_bytes = preview.read_bytes()
-            publish_update.promote(preview, stable, root, private_path, public_path)
+            with self.assertRaisesRegex(SystemExit, "当前更新服务器"):
+                publish_update.promote(preview, stable, root, private_path, public_path,
+                                       base_url="https://other.example")
+            self.assertEqual(stable.read_bytes(), previous_bytes)
+            self.assertFalse((root / "stable-history").exists())
+            publish_update.promote(preview, stable, root, private_path, public_path,
+                                   base_url="https://download.example")
             result = verify_manifest_envelope(stable.read_bytes(), public_key=public)
             self.assertEqual(result["channel"], "stable")
             self.assertEqual(result["platforms"], payload["platforms"])
@@ -245,10 +296,12 @@ class PromotionTests(unittest.TestCase):
             stable_bytes = stable.read_bytes()
             (release / "android.zip").write_bytes(b"changed")
             with self.assertRaisesRegex(SystemExit, "missing or changed"):
-                publish_update.promote(preview, stable, root, private_path, public_path)
+                publish_update.promote(preview, stable, root, private_path, public_path,
+                                       base_url="https://download.example")
             self.assertEqual(stable.read_bytes(), stable_bytes)
             with self.assertRaisesRegex(SystemExit, "separate stable.json"):
-                publish_update.promote(preview, preview, root, private_path, public_path)
+                publish_update.promote(preview, preview, root, private_path, public_path,
+                                       base_url="https://download.example")
             self.assertEqual(preview.read_bytes(), preview_bytes)
 
 
@@ -269,6 +322,42 @@ class BaselinePolicyTests(unittest.TestCase):
     def record(self, path, version, channel="stable"):
         payload = {"schema": 1, "channel": channel, "latestVersion": version}
         publish_update.write_manifest(path, publish_update.sign_payload(payload, self.private_path, self.public_path))
+
+    def test_ios_required_from_first_three_platform_release(self):
+        version = "1.4.0"
+        folder = self.root / version
+        folder.mkdir()
+        preview = self.root / "preview.json"
+        stable = self.root / "stable.json"
+        platforms = {}
+        payload = {"schema": 1, "channel": "preview", "latestVersion": version,
+                   "minSupportedVersion": "1.2.1", "platforms": platforms}
+
+        def prepare():
+            signed = publish_update.sign_payload(payload, self.private_path, self.public_path)
+            publish_update.write_manifest(preview, signed)
+            return publish_update.prepare_promotion(preview, stable, self.root, self.private_path, self.public_path,
+                                                    base_url="https://download.example")
+
+        def add(name, filename):
+            path = folder / filename
+            path.write_bytes(name.encode())
+            platforms[name] = publish_update.artifact(path, "https://download.example", version,
+                                                       updater.RELEASE_FORMATS[name])
+
+        add("windows", "test.zip")
+        add("android", "test.apk")
+        with self.assertRaisesRegex(SystemExit, "ios"):
+            prepare()
+        add("ios", "test.ipa")
+        result, previous = prepare()
+        self.assertIsNone(previous)
+        stable_payload = verify_manifest_envelope(json.dumps(result), public_key=self.public)
+        self.assertEqual(stable_payload["platforms"], platforms)
+        (folder / "test.ipa").write_bytes(b"bad")
+        with self.assertRaisesRegex(SystemExit, "missing or changed"):
+            prepare()
+        self.assertFalse(stable.exists())
 
     def test_last_two_stable_releases_and_latest_candidate(self):
         for version in ("1.2.5", "1.2.6", "1.2.7", "1.2.8", "1.2.9", "1.3.0"):

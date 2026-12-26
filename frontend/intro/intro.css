@@ -1,0 +1,77 @@
+.lci-root, .lci-root * {box-sizing:border-box}
+/* Keep a fast login behind the translucent opening fold. Layout stays measurable. */
+body:has(> .lci-root[data-phase="intro"]) > .app-view[inert] {visibility:hidden}
+.lci-root {
+  position:fixed;inset:0;isolation:isolate;z-index:2147483000;
+  overflow:hidden;touch-action:none;overscroll-behavior:none;
+  user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;
+  background:transparent;cursor:default;contain:strict;color:#fff;
+}
+.lci-root .lci-scene,.lci-root .lci-fx,.lci-root .lci-shroud {
+  position:absolute;inset:0;display:block;width:100%;height:100%;overflow:hidden;pointer-events:none;
+}
+.lci-root .lci-scene {
+  background:radial-gradient(ellipse at 68% 42%,#201A40 0,#100E24 38%,#090817 75%,#080712);
+  opacity:0;transform-origin:50% 50%;
+}
+.lci-root .lci-shroud {background:var(--bg,#070b14);opacity:0}
+.lci-root .lci-matte {
+  position:absolute;width:100%;height:100%;inset:0;overflow:hidden;pointer-events:none;transform:translateZ(0);
+  background:#110e23 url("./media/field.webp?v=2") center / cover no-repeat;
+}
+.lci-root .lci-frame {
+  position:absolute;isolation:isolate;overflow:hidden;pointer-events:none;
+}
+.lci-root .lci-frame > * {
+  margin:0;padding:0;border:none;position:absolute;display:block;inset:0;width:100%;height:100%;
+  max-width:none;max-height:none;object-fit:fill;opacity:0;pointer-events:none;
+}
+.lci-root .lci-frame > .lci-live {opacity:1}
+.lci-root .lci-previous {animation:lci-dissolve .21s ease-in-out both}
+@keyframes lci-dissolve {from{opacity:1}to{opacity:0}}
+.lci-root .lci-frame > .lci-static {
+  animation:lci-breathe 6s ease-in-out infinite alternate;
+}
+.lci-root video::-webkit-media-controls {display:none!important}
+.lci-root .lci-spinner {
+  width:43px;height:43px;position:absolute;top:calc(50% - 21.5px);left:calc(50% - 21.5px);
+  filter:drop-shadow(0 0 13px #dc518b9e);
+  animation:lci-wait 9.6s cubic-bezier(.43,.07,.27,.96) infinite;
+  display:grid;place-items:center;
+}
+.lci-root .lci-spinner[hidden] {display:none}
+.lci-root .lci-skip {
+  position:absolute;bottom:max(16px,env(safe-area-inset-bottom));right:max(18px,env(safe-area-inset-right));
+  border:1px solid transparent;border-radius:22px;display:grid;place-items:center;margin:0;
+  height:39px;width:54px;padding:0;opacity:0;color:#f7eeff;background-color:#170b2a36;
+  cursor:pointer;transition:opacity .26s ease,border-color .26s ease,background-color .26s ease;
+}
+.lci-root .lci-skip svg {width:22px;height:22px;display:block;fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.5}
+.lci-root .lci-skip[hidden] {display:none}
+.lci-root[data-control] .lci-skip,.lci-root .lci-skip:focus-visible,.lci-root .lci-skip:hover {
+  border-color:#f3c0ff52;opacity:.85;background:#10082199;
+}
+.lci-root .lci-skip:focus-visible{outline:2px solid #ffdaed;outline-offset:2px}
+.lci-root .lci-readout {
+  position:absolute;left:0;right:0;bottom:max(32px,env(safe-area-inset-bottom));text-align:center;
+  font:500 12px/1.6 system-ui,sans-serif;letter-spacing:.16em;color:#eee1ffb8;pointer-events:none;
+}
+@keyframes lci-breathe {from{transform:scale(1)}to{transform:scale(1.022)}}
+/* 边缘高光有方向。每 2.4 秒转 90° 并呼吸一次，转满一圈后再循环。 */
+@keyframes lci-wait {
+  0%    {transform:rotate(0deg) scale(.92)}
+  12.5% {transform:rotate(45deg) scale(1.06)}
+  25%   {transform:rotate(90deg) scale(.92)}
+  37.5% {transform:rotate(135deg) scale(1.06)}
+  50%   {transform:rotate(180deg) scale(.92)}
+  62.5% {transform:rotate(225deg) scale(1.06)}
+  75%   {transform:rotate(270deg) scale(.92)}
+  87.5% {transform:rotate(315deg) scale(1.06)}
+  100%  {transform:rotate(360deg) scale(.92)}
+}
+@media(prefers-reduced-motion:reduce){
+  .lci-root *{animation:none!important;transition:none!important}
+}
+@media(forced-colors:active){
+  .lci-root .lci-skip{opacity:1}
+}

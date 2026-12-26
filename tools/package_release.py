@@ -17,12 +17,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from backend.version import APP_VERSION  # noqa: E402
+from backend.update_endpoint import manifest_origin, update_origin  # noqa: E402
 from backend.update_security import verify_manifest_envelope  # noqa: E402
+from ios.client_package import SERVICE_ENDPOINTS, filename as ipa_filename, validate_ipa  # noqa: E402
 
 
 DEFAULT_OUTPUT = ROOT / "releases"
 ENDPOINT_PATH = "assets/web/update-endpoint.json"
-SERVICE_ENDPOINTS = ("encyclopedia-endpoint.json", "redeem-codes-endpoint.json")
 SAFE_VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]*$")
 
 
@@ -175,10 +176,11 @@ def validate_android(apk: Path, expected_url: str) -> str:
 
 
 def archive_windows(source: Path, destination: Path) -> None:
+    source = source.resolve()
     with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        for path in sorted(source.resolve().rglob("*"), key=lambda item: item.as_posix().lower()):
+        for path in sorted(source.rglob("*"), key=lambda item: item.as_posix().lower()):
             if path.is_file():
-                archive.write(path, path.relative_to(source.resolve()).as_posix())
+                archive.write(path, path.relative_to(source).as_posix())
 
 
 def write_checksums(directory: Path) -> None:
@@ -195,6 +197,7 @@ def main() -> int:
     parser.add_argument("--version", default=APP_VERSION)
     parser.add_argument("--windows-dir", type=Path)
     parser.add_argument("--android-apk", type=Path)
+    parser.add_argument("--ios-ipa", type=Path)
     parser.add_argument("--update-url", required=True)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--clean", action="store_true")
@@ -204,14 +207,20 @@ def main() -> int:
     update_url = args.update_url.strip()
     if version != APP_VERSION or not SAFE_VERSION_RE.fullmatch(version):
         raise SystemExit("Release version must match backend/version.py")
-    if not update_url.startswith(("http://", "https://")):
-        raise SystemExit("LUCIMA_UPDATE_URL must be an HTTP(S) URL")
-    if not args.windows_dir and not args.android_apk:
+    try:
+        origin = manifest_origin(update_url)
+        if origin != update_origin(os.environ.get("LUCIMA_UPDATE_BASE_URL") or origin):
+            raise ValueError("LUCIMA_UPDATE_URL 与当前更新服务器不一致")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    if not any((args.windows_dir, args.android_apk, args.ios_ipa)):
         raise SystemExit("At least one platform artifact is required")
 
     if args.windows_dir:
         validate_windows(args.windows_dir, update_url)
     fingerprint = validate_android(args.android_apk, update_url) if args.android_apk else ""
+    if args.ios_ipa:
+        validate_ipa(args.ios_ipa, debug=False, update_url=update_url)
 
     output_root = args.output_dir.resolve()
     stable = output_root / "stable.json"
@@ -236,6 +245,8 @@ def main() -> int:
                 args.android_apk,
                 staging / f"LucimaTools-android-{version}.apk",
             )
+        if args.ios_ipa:
+            shutil.copy2(args.ios_ipa, staging / ipa_filename(version))
         write_checksums(staging)
         destination.mkdir(parents=True, exist_ok=True)
         staged_names = {path.name for path in staging.iterdir()}

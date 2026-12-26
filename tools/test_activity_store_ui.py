@@ -109,7 +109,7 @@ class ActivityStoreUITests(unittest.TestCase):
                 '/api/update/status': {'testServer': True, 'available': False},
                 '/api/update/check': {'testServer': True, 'available': False},
                 '/api/resources/status': {'phase': 'ready'},
-                '/api/logs/auto': {'entries': [], 'logSeq': 0},
+                '/api/logs/auto': {'entries': [], 'logSeq': 0, 'gameDataSnapshot': self.states[email]['dataVersion']},
                 '/api/toggles': {'ok': True, 'params': self.params[email]},
                 '/api/activity-store/options': self.states[email],
                 '/api/status': {'status': {}, 'nextClaims': {'activity_store': self.states[email]}},
@@ -136,6 +136,87 @@ class ActivityStoreUITests(unittest.TestCase):
         self.root.locator('.activity-store-toggle').click()
         self.page.wait_for_function("!!accountOptionCache('activityStore')")
         self.assertTrue(self.root.locator('.activity-store-wrap').is_visible())
+
+    def test_auto_select_all_confirms_once_and_only_changes_current_shop(self):
+        self.open_options()
+        all_box = self.root.get_by_role('checkbox', name='全选', exact=True)
+        label = self.root.locator('.activity-store-all')
+        modal = self.page.locator('#confirmModal')
+
+        def saves():
+            return [body for path, body in self.requests if path == '/api/toggles' and body]
+
+        label.click()
+        self.assertEqual(modal.locator('#confirmMessage').inner_text(),
+                         '全选会实时生效，确定商店中没有不想购买的物品吗？')
+        self.assertFalse(all_box.is_checked())
+        modal.locator('.confirm-cancel').click()
+        self.assertEqual(saves(), [])
+        self.root.locator(f'[data-event-store="{OLD}"]').click()
+        self.root.locator(f'[data-event-good="{OLD}_2"]').click()
+        self.root.locator(f'[data-event-store="{CURRENT}"]').click()
+        self.root.locator(f'[data-event-good="{ITEM}"]').click()
+        self.assertTrue(all_box.evaluate('el => el.indeterminate'))
+        label.click()
+        modal.locator('.confirm-backdrop').click(position={'x': 5, 'y': 5})
+        self.assertTrue(all_box.evaluate('el => el.indeterminate'))
+        self.assertEqual(len(saves()), 2)
+        self.assertEqual(self.root.locator('.guild-store-balances').text_content(), '478/ 450')
+
+        all_box.press('Space')
+        updated = deepcopy(self.states['first'])
+        updated['serverNowMs'] += 1000
+        updated['stores'][0]['wallet']['AH806'] = 298
+        updated['stores'][0]['goods'][0].update(bought=2, remaining=3)
+        self.page.evaluate("value => {NEXT_CLAIMS.activity_store=value;renderNextClaims()}", updated)
+        with self.page.expect_response('**/api/toggles'):
+            modal.locator('#confirmAction').click()
+        self.assertTrue(all_box.is_checked())
+        self.assertEqual(self.root.locator('.guild-store-balances').text_content(), '298/ 1,470')
+        self.assertEqual(len(saves()), 3)
+        saved = saves()[-1]
+        self.assertFalse(saved['toggles'].get('activity_store'))
+        targets = saved['params']['activity_store']
+        self.assertCountEqual(targets['items'], [OLD + '_2', ITEM, CURRENT + '_1'])
+        self.assertEqual(targets['periods'][CURRENT], updated['stores'][0]['startMs'])
+        with self.page.expect_response('**/api/toggles'):
+            label.click()
+        self.assertFalse(modal.is_visible())
+        self.assertEqual(len(saves()), 4)
+        self.assertEqual(saves()[-1]['params']['activity_store']['items'], [OLD + '_2'])
+        self.assertEqual(self.root.locator('.guild-store-good.selected').count(), 0)
+        self.assertFalse(any(path in ('/api/tasks/auto', '/api/activity-store/buy') for path, _ in self.requests))
+
+    def test_auto_select_all_rejects_changed_shelf_or_account(self):
+        self.open_options()
+        label = self.root.locator('.activity-store-all')
+        snapshot = deepcopy(self.states['first'])
+        for change in ('period', 'goods', 'account'):
+            with self.subTest(change=change):
+                label.click()
+                if change == 'account':
+                    self.page.evaluate("activeAccount='second'; NEXT_CLAIMS={}; renderAutoPanel(TOGGLE_TASKS)")
+                else:
+                    if change == 'period':
+                        snapshot['stores'][0]['startMs'] += 1000
+                    else:
+                        snapshot['stores'][0]['goods'][0]['id'] = 'new-product'
+                    snapshot['serverNowMs'] += 1000
+                    self.page.evaluate("value => {NEXT_CLAIMS.activity_store=value;renderNextClaims()}", snapshot)
+                self.page.locator('#confirmAction').click()
+                self.assertEqual(self.params, {'first': {}, 'second': {}})
+                self.assertFalse(any(path == '/api/toggles' and body for path, body in self.requests))
+
+    def test_auto_select_all_failed_save_restores_partial_selection(self):
+        self.open_options()
+        self.root.locator(f'[data-event-good="{ITEM}"]').click()
+        self.page.route('**/api/toggles', lambda route: route.fulfill(status=503, json={'detail': '保存异常'}))
+        self.root.locator('.activity-store-all').click()
+        self.page.locator('#confirmAction').click()
+        self.page.locator('#log .l-err').filter(has_text='保存购买目标失败：保存异常').wait_for(state='attached')
+        self.assertTrue(self.root.locator('.activity-store-all input').evaluate('el => el.indeterminate'))
+        self.assertEqual(self.root.locator('.guild-store-good.selected').count(), 1)
+        self.assertEqual(self.root.locator('.guild-store-balances').text_content(), '478/ 450')
 
     def test_shops_switch_and_limited_targets_save_without_starting_when_disabled(self):
         self.open_options()
@@ -292,6 +373,98 @@ class ActivityStoreUITests(unittest.TestCase):
             self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
         self.page.wait_for_function("[...document.querySelectorAll('.activity-store-wrap img')].every(img => img.hidden || img.complete && img.naturalWidth > 0)")
 
+    def test_shelf_heading_centers_deadline_and_keeps_select_all_on_the_right(self):
+        self.check_shelf_heading()
+
+    def test_amount_and_requirement_share_the_same_baseline(self):
+        self.states['first']['stores'][0]['wallet']['AH806'] = 590
+        self.open_options()
+        amount = self.root.locator('.activity-store-amount')
+        self.assertEqual(amount.inner_text().replace('\n', ''), '590/ 0')
+        for width in (320, 390, 1050):
+            self.page.set_viewport_size({'width': width, 'height': 900})
+            self.assertTrue(amount.evaluate("""el => {
+                const [left, right] = [...el.children];
+                const a = getComputedStyle(left), b = getComputedStyle(right);
+                return a.fontFamily === b.fontFamily && a.lineHeight === b.lineHeight &&
+                    a.fontSize === b.fontSize && getComputedStyle(el).alignItems === 'baseline' &&
+                    Math.abs(left.getBoundingClientRect().bottom - right.getBoundingClientRect().bottom) < 1;
+            }"""))
+
+    def test_data_rebuild_refreshes_both_open_shelves_once_without_relogin(self):
+        self.page.evaluate("clearInterval(autoLogTimer); ensureAccountStarted = () => {}")
+        self.states['first']['dataVersion'] = 'catalog_117147-b18'
+        self.open_options()
+        self.root.locator(f'[data-event-good="{ITEM}"]').click()
+        self.page.evaluate("showSection('manual')")
+        manual = self.page.locator('#store-store_buy')
+        manual.locator('.store-toggle').click()
+        manual.locator(f'[data-event-store="{CURRENT}"]').click()
+        row = manual.locator(f'[data-manual-good="{ITEM}"]')
+        row.locator('.count-in').fill('2')
+        row.locator('.manual-store-pick').click()
+        snapshot = self.states['first']
+        snapshot['dataVersion'] = 'catalog_117147-b32'
+        snapshot['stores'].append({**snapshot['stores'][0], 'id': 'Normal', 'name': '一般',
+                                   'regular': True, 'endMs': None, 'goods': []})
+        self.requests.clear()
+        self.page.evaluate('pollAutoLogs()')
+        manual.locator('[data-event-store="Normal"]').wait_for()
+        self.assertEqual(row.locator('.count-in').input_value(), '2')
+        self.assertTrue(row.get_by_role('checkbox').is_checked())
+        self.page.evaluate("showSection('auto')")
+        self.root.locator('[data-event-store="Normal"]').wait_for()
+        self.assertTrue(self.root.locator(f'[data-event-good="{ITEM}"] input').is_checked())
+        self.page.evaluate('pollAutoLogs()')
+        self.assertEqual([path for path, _ in self.requests].count('/api/activity-store/options'), 1)
+        self.assertFalse(any(path in ('/api/activity-store/buy', '/api/login', '/api/refresh') for path, _ in self.requests))
+
+    def test_shelf_heading_on_webviews_without_has_or_container_queries(self):
+        # Simulate a WebView that ignores unsupported selectors and at-rules.
+        self.page.evaluate("""() => {
+            for (const sheet of document.styleSheets) {
+                for (let i = sheet.cssRules.length - 1; i >= 0; i--) {
+                    const rule = sheet.cssRules[i];
+                    if (rule.selectorText?.includes(':has(') || rule.cssText.startsWith('@container')) {
+                        sheet.deleteRule(i);
+                    }
+                }
+            }
+        }""")
+        self.check_shelf_heading()
+
+    def check_shelf_heading(self):
+        self.states['first']['stores'][0]['wallet']['AH806'] = 1234567
+        self.states['first']['stores'][1].update(endMs=None, goods=[])
+        self.open_options()
+        manual = self.page.locator('#store-store_buy')
+        for root in (self.root, manual):
+            if root is manual:
+                self.page.evaluate("showSection('manual')")
+                manual.locator('.store-toggle').click()
+            heading = root.locator('.activity-store-heading')
+            for width in (320, 360, 390, 412, 1050):
+                with self.subTest(manual=root is manual, width=width):
+                    self.page.set_viewport_size({'width': width, 'height': 900})
+                    self.assertTrue(heading.evaluate("""el => {
+                        const rect = selector => el.querySelector(selector).getBoundingClientRect();
+                        const bar = el.getBoundingClientRect(), wallet = rect('.guild-store-balances');
+                        const time = rect('.activity-store-deadline'), all = rect('.activity-store-all');
+                        return Math.abs(time.left + time.right - bar.left - bar.right) < 2 &&
+                            Math.abs(time.top + time.bottom - all.top - all.bottom) < 2 &&
+                            wallet.right <= time.left && time.right <= all.left && Math.abs(bar.right - all.right) < 1 &&
+                            [...el.querySelectorAll('.activity-store-amount, .activity-store-all')].every(
+                                item => item.scrollWidth <= item.clientWidth + 1);
+                    }"""))
+            root.locator(f'[data-event-store="{OLD}"]').click()
+            self.assertEqual(heading.locator('.activity-store-deadline').count(), 0)
+            self.assertTrue(heading.get_by_role('checkbox', name='全选').is_disabled())
+            self.assertTrue(heading.evaluate("""el => {
+                const bar = el.getBoundingClientRect();
+                const all = el.querySelector('.activity-store-all').getBoundingClientRect();
+                return Math.abs(bar.right - all.right) < 1 && Math.abs(bar.top + bar.bottom - all.top - all.bottom) < 2;
+            }"""))
+
     def prepare_long_store_and_short_store(self):
         store = next(s for s in self.states['first']['stores'] if s['id'] == CURRENT)
         template = next(g for g in store['goods'] if g['id'] == ITEM)
@@ -369,6 +542,53 @@ class ActivityStoreUITests(unittest.TestCase):
 
         self.check_short_store(manual, shelf)
 
+    def test_manual_select_all_keeps_counts_and_other_shops_until_batch_purchase(self):
+        self.states['first']['stores'][0]['goods'][1].update(bought=1, remaining=0, buyable=0)
+        self.page.evaluate("showSection('manual')")
+        manual = self.page.locator('#store-store_buy')
+        manual.locator('.store-toggle').click()
+        all_box = manual.get_by_role('checkbox', name='全选', exact=True)
+        label = manual.locator('.activity-store-all')
+        summary = manual.locator('.manual-store-summary')
+        manual.locator(f'[data-event-store="{OLD}"]').click()
+        manual.locator(f'[data-manual-good="{OLD}_2"]').click()
+        manual.locator(f'[data-event-store="{CURRENT}"]').click()
+        self.assertFalse(all_box.is_checked())
+        self.assertFalse(all_box.evaluate('el => el.indeterminate'))
+        count = manual.locator(f'[data-manual-good="{ITEM}"] .count-in')
+        count.fill('2')
+        label.click()
+        self.assertFalse(self.page.locator('#confirmModal').is_visible())
+        self.assertTrue(all_box.is_checked())
+        self.assertEqual(manual.locator('.guild-store-good.selected input:checked').count(), 2)
+        self.assertIn('已售罄', manual.locator('.guild-store-good.selected').last.inner_text())
+        self.assertIn('已选 3 项', summary.inner_text())
+        self.assertEqual(summary.locator('.guild-store-balances b').all_text_contents(), ['180', '450'])
+        label.click()
+        self.assertEqual(manual.locator('.guild-store-good.selected').count(), 0)
+        self.assertIn('已选 1 项', summary.inner_text())
+        self.assertEqual(count.input_value(), '2')
+        manual.locator(f'[data-manual-good="{CURRENT}_1"]').click()
+        self.assertTrue(all_box.evaluate('el => el.indeterminate'))
+        label.click()
+        manual.locator(f'[data-event-store="{OLD}"]').click()
+        self.assertTrue(all_box.evaluate('el => el.indeterminate'))
+        manual.locator(f'[data-event-store="{CURRENT}"]').click()
+        self.assertTrue(all_box.is_checked())
+        self.assertEqual(count.input_value(), '2')
+        self.assertFalse(any(path in ('/api/toggles', '/api/activity-store/buy') for path, _ in self.requests))
+
+        pending = []
+        self.page.route('**/api/activity-store/buy', lambda route: pending.append(route))
+        with self.page.expect_request('**/api/activity-store/buy'):
+            manual.locator('.manual-store-buy').click()
+        self.assertTrue(all_box.is_disabled())
+        self.serve(pending[0])
+        self.page.locator('#log').get_by_text('[商店购买] 已购买 2 项 · 售罄跳过 1 项').wait_for(state='attached')
+        self.assertTrue(all_box.is_enabled())
+        self.assertTrue(all_box.is_checked())
+        self.assertEqual(count.input_value(), '2')
+
     def test_manual_store_batches_selected_counts_and_keeps_sold_out_items_editable(self):
         self.states['first']['stores'][0]['goods'][0].update(bought=3, remaining=2, buyable=2)
         self.states['first']['stores'][0]['goods'][1].update(bought=1, remaining=0, buyable=0)
@@ -383,7 +603,8 @@ class ActivityStoreUITests(unittest.TestCase):
         goods.first.wait_for()
         self.assertEqual(manual.locator('[data-event-store]').all_text_contents(), tabs)
         self.assertEqual(manual.locator('.guild-store-name').all_text_contents(), names)
-        self.assertEqual(manual.locator('input[type=checkbox]').count(), goods.count())
+        self.assertEqual(manual.locator('.manual-store-goods input[type=checkbox]').count(), goods.count())
+        self.assertEqual(manual.get_by_role('checkbox', name='全选', exact=True).count(), 1)
         for width, cols in ((320, 1), (390, 1), (1280, 2)):
             with self.subTest(width=width):
                 self.page.set_viewport_size({'width': width, 'height': 900})

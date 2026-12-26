@@ -16,10 +16,11 @@ import threading
 import time
 from pathlib import Path
 
+from .dev_access import check_dev_pass as check_dev_pass
 from .version import APP_VERSION  # noqa: F401  （版本唯一真源，见 version.py）
 
 # ---------- 平台标志 ----------
-# 由入口（desktop/run.py 或 Android 桥）设置为 "windows" / "android"。
+# 由各端入口在导入前设置为 "windows" / "android" / "ios"。
 PLATFORM = os.environ.get("ARK_PLATFORM", "windows")
 # start.bat is the local test server. In this mode a page refresh may restore
 # the single in-memory session without forcing another login click.
@@ -174,8 +175,10 @@ def get_request_delay_config() -> dict:
 
 def request_delay_seconds() -> float:
     delay = get_request_delay_config()
+    if not delay["enabled"]:
+        return 0
     spread = delay["jitter"] / 100
-    return delay["ms"] / 1000 * random.uniform(1 - spread, 1 + spread) if delay["enabled"] else 0
+    return delay["ms"] / 1000 * random.uniform(1 - spread, 1 + spread)
 
 
 def set_request_delay_config(enabled=None, delay_ms=None, jitter_percent=None) -> dict:
@@ -318,6 +321,8 @@ def data_dir() -> Path:
 
 def default_download_directory() -> Path:
     """Return the platform's default user-visible download directory."""
+    if PLATFORM == "ios":
+        return Path(os.environ["ARK_IOS_DOCUMENTS"])
     if PLATFORM == "windows":
         try:
             import winreg
@@ -340,12 +345,18 @@ def default_download_directory() -> Path:
 
 
 def get_download_directory() -> Path:
+    if PLATFORM == "ios":
+        return default_download_directory()
     value = str(_load_settings().get("download_directory") or "").strip()
     return Path(value).expanduser() if value else default_download_directory()
 
 
 def set_download_directory(value: str | None) -> Path:
     """Persist a custom Windows-style directory; blank restores the default."""
+    if PLATFORM == "ios":
+        if value:
+            raise ValueError("iOS 使用「文件」中的 LucimaTools 目录")
+        return default_download_directory()
     with _SETTINGS_LOCK:
         settings = _load_settings()
         raw = str(value or "").strip()
@@ -444,8 +455,22 @@ def _unprotect_auth(email: str, ciphertext: str) -> dict:
     return _normalize_auth(value)
 
 
+def _discard_ios_reference(email: str, reference: str) -> None:
+    if PLATFORM == "ios" and reference:
+        from .token_vault import discard_ios
+        discard_ios(reference, email)
+
+
 def load_accounts(only: str | None = None) -> dict:
     """读取全部或指定账号的存档，只解密本次读取的凭证。"""
+    if PLATFORM == "ios":
+        # Keep the reference alive until the matching Keychain read finishes.
+        with _SETTINGS_LOCK:
+            return _read_accounts(only)
+    return _read_accounts(only)
+
+
+def _read_accounts(only: str | None) -> dict:
     s = _load_settings()
     accs = s.get("accounts") or {}
     if only is not None:
@@ -475,6 +500,7 @@ def save_account(email: str, *, auth: dict | None | object = _AUTH_UNSET,
         s = _load_settings()
         accs = s.get("accounts") or {}
         rec = dict(accs.get(email) or {})
+        previous = rec.get("auth_blob", "")
         if "order" not in rec:
             rec["order"] = len(accs)
         # 无论调用方是否传 auth，都清掉旧版密码字段。
@@ -497,8 +523,13 @@ def save_account(email: str, *, auth: dict | None | object = _AUTH_UNSET,
             rec["leader_sid"] = leader_sid
         accs[email] = rec
         s["accounts"] = accs
+        replacement = rec.get("auth_blob", "")
         if not _save_settings(s):
+            if replacement != previous:
+                _discard_ios_reference(email, replacement)
             raise RuntimeError("无法保存账号设置，请检查数据目录写入权限")
+        if previous != replacement:
+            _discard_ios_reference(email, previous)
 
 
 def mark_auth_rejected(email: str, expected_blob: str) -> bool:
@@ -515,37 +546,48 @@ def mark_auth_rejected(email: str, expected_blob: str) -> bool:
 
 
 def load_redeem_codes() -> dict:
-    """Return the persisted shared redeem-code cache."""
-    value = _load_settings().get("redeem_codes") or {}
-    return dict(value) if isinstance(value, dict) else {}
+    """Read the shared snapshot, retaining the previous settings cache on upgrade."""
+    try:
+        value = json.loads((_DATA_DIR / "redeem-codes-cache.json").read_text(encoding="utf-8"))
+        if isinstance(value, dict) and isinstance(value.get("codes", []), list):
+            return value
+    except (OSError, ValueError):
+        pass
+    value = _load_settings().get("redeem_codes")
+    return value if isinstance(value, dict) and isinstance(value.get("codes", []), list) else {}
 
 
 def save_redeem_codes(value: dict) -> None:
-    """Persist the shared redeem-code cache without touching accounts."""
-    with _SETTINGS_LOCK:
-        settings = _load_settings()
-        settings["redeem_codes"] = dict(value or {})
-        if not _save_settings(settings):
-            raise RuntimeError("cannot save redeem code cache")
+    """The single sync worker writes independently of the account settings lock."""
+    _DATA_DIR.mkdir(parents=True, exist_ok=True)
+    path = _DATA_DIR / "redeem-codes-cache.json"
+    temporary = path.with_suffix(".json.tmp")
+    try:
+        temporary.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
 
 def delete_account(email: str) -> None:
     with _SETTINGS_LOCK:
         s = _load_settings()
         accs = s.get("accounts") or {}
         if email in accs:
-            del accs[email]
+            removed = accs.pop(email)
             s["accounts"] = accs
             if not _save_settings(s):
                 raise RuntimeError("无法删除账号设置，请检查数据目录写入权限")
+            _discard_ios_reference(email, (removed or {}).get("auth_blob", ""))
 
 
 # ---------- 助战收藏夹 ----------
 # **按账号存**: settings.json 的 accounts[email].support_favs（同 toggles/params）。
 # 换号即换收藏夹，账号间互不干涉；删号时随 delete_account 一起清掉。
 # 结构: {cuid(str): 裁剪后的助战条目}，条目形如
-#   {"IsFriend":0/1, "PlayerInfo":{...8字段...}, "RoleDataList":[队长条目]}
+#   {"IsFriend":0/1, "PlayerInfo":{...玩家简介...}, "RoleDataList":[选中的助战栏位]}
 # 保持与 QueryBattleSupportDataList 原始条目同构 → tasks._build_support 可零改动复用。
-# 只留队长（整条 8~28KB，仅队长约 4KB）。
+# 优先队长，无队长时保留第一个有效栏位。
 
 
 def load_support_favs(email: str) -> dict:
@@ -557,6 +599,26 @@ def load_support_favs(email: str) -> dict:
 def save_support_fav(email: str, cuid: str, entry: dict) -> None:
     """新增/覆盖一个收藏（覆盖=用助战列表里的新快照刷新旧数据）。"""
     _update_support_favs(email, lambda favs: favs.__setitem__(str(cuid), entry))
+
+
+def refresh_support_favs(email: str, entries: dict, friends: dict | None = None) -> dict:
+    """一次更新已有收藏，后台请求完成时不会把刚取消的收藏重新加回来。"""
+    current = {}
+    changed = False
+
+    def op(favs):
+        nonlocal changed
+        for cuid, saved in favs.items():
+            entry = entries.get(cuid, saved)
+            if friends is not None:
+                entry = {**entry, "IsFriend": int(cuid in friends)}
+            if entry != saved:
+                favs[cuid] = entry
+                changed = True
+        current.update(favs)
+
+    _update_support_favs(email, op, skip_save=lambda: not changed)
+    return current
 
 
 def delete_support_fav(email: str, cuid: str) -> bool:
@@ -633,23 +695,3 @@ def android_login_common(device_id: str) -> dict:
     }
 
 HTTP_TIMEOUT = 30.0
-
-# ---------- 开发者模式（原始协议控制台）----------
-# 可任意构造 route + 参数直接打游戏后端，用来抓协议、核对报文（例如免费刷商店被拒时的
-# 真实响应，那次因为 route 没被 trace 而事后无法复原）。
-# 入口靠**口令**解锁：设置页底部一个无提示输入框，输对口令才显示控制台。
-# （原先是绑定测试账号白名单，换成口令后不再与某个具体账号耦合。）
-# ⚠️ 口令必须在**后端**校验：本工具会打包成 exe/APK 分发，光靠前端隐藏入口等于
-# 没有限制——任何能访问 localhost:27843 的人都能直接 POST /api/dev/call。
-# 故 /api/dev/call 每次都要带上口令，由这里判定；前端不写死口令（真源只此一处）。
-DEV_PASSPHRASE = "openrubi"
-
-
-def check_dev_pass(value: str | None) -> bool:
-    """口令是否正确。大小写敏感（它是口令不是账号名），容错首尾空格。
-
-    用 compare_digest 而非 `==`：避免逐字符短路带来的时序侧信道。
-    """
-    if not value:
-        return False
-    return secrets.compare_digest(value.strip(), DEV_PASSPHRASE)

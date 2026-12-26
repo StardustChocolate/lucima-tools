@@ -17,7 +17,7 @@ from .activity_rewards import build_catalog as build_activity_rewards
 from .anniversary import build_catalog as build_anniversary_catalog
 from .gacha_milestones import build_catalog as build_gacha_milestones
 
-BUILD_VERSION = 31
+BUILD_VERSION = 32
 
 SLOTS = {"Weapon": "weapon", "Head": "helmet", "Body": "armor", "Necklace": "necklace", "Ring": "ring", "Shoes": "boots"}
 SKILL_FIELDS = ("ID", "TargetTypeFun", "SkillType", "TargetType", "TargetCamp", "NoSelf",
@@ -120,6 +120,8 @@ def compile_data(source: Path, version: str, previous):
         limit = int(row["LimitCount"]) if row["LimitCount"] else None
         rule = {"store": row["Store"], "resetType": reset,
                 "limit": limit if limit is None or limit >= 0 else None}
+        if row["Store"] == "SecretShop":
+            rule.update(price=int(row["Price"]), currency=row["PriceItemID"])
         if row["Store"] == "CaptainShop":
             if any(row.get(field) for field in ("PriceItemID2", "Price2", "Cost", "Condition", "Discount")):
                 raise ValueError(f"团长商品 {key} 的购买规则不受支持")

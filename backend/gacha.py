@@ -15,7 +15,8 @@ from . import config, runtime_data as resources, game_clock
 from . import gacha_milestones, inventory_sale
 from .game_client import GameError, GameMessage, TaskDeferred, _instance_id
 from .game_data import activity_open
-from .logutil import log
+from .logutil import log, network_error_message
+from .task_state import account_task, task_step
 
 
 def build_free_bonuses(statuses):
@@ -583,7 +584,7 @@ class JobManager:
 
     def change_selection(self, acc, pool_id, role, expected, remove):
         from .tasks import _buy_payload, _synth_record
-        with acc.lock, resources.pin():
+        with account_task(acc, "设置招募目标"), resources.pin():
             if not self._current(acc) or not acc.client.is_connected():
                 raise GameError('账号会话已变化，请重新打开抽卡页')
             if self.status(acc)['running'] or self.blocked(acc):
@@ -642,7 +643,8 @@ class JobManager:
             except Exception as error:
                 with self._lock:
                     self._uncertain[acc.email] = (acc, revision)
-                raise GameError('招募目标变更结果未确认，请重新登录同步') from error
+                detail = network_error_message(error, '招募目标变更结果未确认') or '招募目标变更结果未确认'
+                raise GameError(detail + '，请重新登录同步') from error
 
     def status(self, acc):
         with self._lock:
@@ -667,7 +669,7 @@ class JobManager:
             return value
 
     def claim_milestones(self, acc, pool_id):
-        with acc.lock, resources.pin():
+        with account_task(acc, "领取累计招募奖励"), resources.pin():
             if not self._current(acc) or not acc.client.is_connected():
                 raise GameError('账号已断联，请先重新登录')
             if self.status(acc)['running'] or self.blocked(acc):
@@ -792,6 +794,7 @@ class JobManager:
                 return
             try:
                 with acc._request_scope():
+                    task_step("领取累计招募奖励")
                     result = gacha_milestones.claim(acc, pool, continue_claiming=lambda: not event.is_set())
             except TaskDeferred:
                 return
@@ -802,11 +805,9 @@ class JobManager:
         try:
             while job['completed'] < job['requested']:
                 self._check(acc, job, event)
-                if not acc.lock.acquire(timeout=.2):
-                    continue
-                try:
+                with account_task(acc, "自动抽卡", f'第 {job["completed"] + 1} 抽',
+                                  check=lambda: self._check(acc, job, event)):
                     with resources.pin():
-                        self._check(acc, job, event)
                         pool = catalog().get('pools', {}).get(params['poolId'])
                         if not pool or not pool_open(pool, acc.client.account_state or {},
                                                      now=game_clock.now_ms(acc.client) / 1000):
@@ -883,6 +884,7 @@ class JobManager:
                         sale_rule = job['_saleRules'].get(result['kind'])
                         if sale_rule is not None and not event.is_set():
                             try:
+                                task_step("自动分解")
                                 sold = _sell_drawn_copy(acc.client, result, response, sale_rule, owned_before)
                             except (GameMessage, GameError) as error:
                                 self._finish(acc, job, f'第 {job["completed"]} 抽已完成，自动分解未完成：{error}', 'failed')
@@ -898,8 +900,6 @@ class JobManager:
                             message = '已抽到保证目标' if mystic else f'已抽到 UP {label}'
                             self._finish(acc, job, f'{message}·{result["name"]}')
                             return
-                finally:
-                    acc.lock.release()
                 if job['completed'] < job['requested']:
                     delay = config.get_request_delay_config()
                     seconds = delay.get('ms', 0) / 1000 if delay.get('enabled') else 0
@@ -917,11 +917,13 @@ class JobManager:
                 log.warning('[gacha] pool=%s result unconfirmed: %s', params['poolId'], error)
                 with self._lock:
                     self._uncertain[acc.email] = (acc, job['_revision'])
-                self._finish(acc, job, '本次抽卡结果未确认，等待登录同步刷新', 'uncertain')
+                detail = network_error_message(error, '本次抽卡结果未确认') or '本次抽卡结果未确认'
+                self._finish(acc, job, detail + '，等待登录同步刷新', 'uncertain')
             else:
                 if not isinstance(error, GameError):
                     log.exception('[gacha] job failed before request')
-                self._finish(acc, job, str(error) if isinstance(error, GameError) else '抽卡执行失败，已停止',
+                detail = network_error_message(error, '抽卡执行失败') or '抽卡执行失败'
+                self._finish(acc, job, str(error) if isinstance(error, GameError) else detail + '，已停止',
                              'stopped' if isinstance(error, GameError) else 'failed')
         finally:
             with self._lock:

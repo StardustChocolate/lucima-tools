@@ -1,8 +1,8 @@
 """Main story discovery and server-confirmed room battles."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
-import random
 import re
 
 import httpx
@@ -12,7 +12,9 @@ from .abyss_battle import run_single_team_battle
 from .abyss_state import metadata
 from .activity_progress import cleared, finish_once, records, single_team_start_info
 from .game_client import GameError, GameMessage
+from .logutil import failure_message, network_error_message
 from .game_data import activity_open, enabled
+from .task_state import task_step, WaitCancelled
 from .tasks import _build_support, _daily_quest_list, _format_drop_items, _localized_text, _merge_daily_quests, list_teams
 
 
@@ -64,7 +66,7 @@ def claim_rewards(client) -> dict:
                     "RewardQuestInfos": [{"ID": sid, "Index": 0} for sid in ids], "CommodityID": "",
                 }))
             except (GameMessage, GameError, httpx.HTTPError) as error:
-                return finish(f"主线奖励领取失败：{error}")
+                return finish(failure_message("主线奖励领取失败", error))
             results = response.get("Results") if isinstance(response, dict) else None
             if not isinstance(results, list):
                 return finish("领奖结果未确认，请同步账号后再试")
@@ -132,14 +134,15 @@ def current_stage(state: dict, now: float, include_side: bool = False, *, replay
 
 
 def options(client, include_side: bool = False, *, replay_incomplete: bool = False,
-            replayed: set[str] | None = None) -> dict:
+            replayed: set[str] | None = None, active_scene=None) -> dict:
     state = client.account_state or {}
     stage, detail = current_stage(state, game_clock.now_ms(client) / 1000, include_side,
                                   replay_incomplete=replay_incomplete, replayed=replayed)
     teams = {str(team.get("ID")) for team in state.get("Teams", {}).get("Settings", [])
              if (team.get("TeamSetting") or {}).get("RolePosMap")}
     pending_battle = getattr(client, "_activity_pending", None)
-    pending = bool(pending_battle and pending_battle[0] is state)
+    # 仅选项预览可忽略仍在进行的活动战斗。真正进入主线时在锁内重新检查结算。
+    pending = bool(pending_battle and pending_battle[0] is state and pending_battle[1] != active_scene)
     if pending:
         detail = "上次战斗结算待确认，请先同步账号进度"
     return {"stage": stage, "detail": detail, "teams": [team for team in list_teams(client) if team["id"] in teams],
@@ -148,8 +151,7 @@ def options(client, include_side: bool = False, *, replay_incomplete: bool = Fal
 
 @resources.pinned
 def run(client, team_id: str, support_entry=None, *, include_side: bool = False, replay_incomplete: bool = False,
-        cancel_event, on_clear=None, on_progress=None, on_stage=None) -> dict:
-    state = client.account_state
+        cancel_event, on_clear=None, on_progress=None, on_stage=None, stage_turn=nullcontext) -> dict:
     support = _build_support(support_entry) if support_entry else None
     completed = []
     replayed = set()
@@ -159,7 +161,10 @@ def run(client, team_id: str, support_entry=None, *, include_side: bool = False,
         return {"ok": ok, "detail": detail, "completedScenes": completed, "lines": lines}
 
     tables = metadata()["tables"]
-    while not cancel_event.is_set():
+
+    def run_one():
+        nonlocal replay_incomplete
+        state = client.account_state
         current = options(client, include_side, replay_incomplete=replay_incomplete, replayed=replayed)
         stage = current["stage"]
         if current["pending"] or not stage:
@@ -185,6 +190,7 @@ def run(client, team_id: str, support_entry=None, *, include_side: bool = False,
         record = deepcopy(records(state).get(sid) or {"StaticID": sid, "Stars": [0, 0, 0], "PassCount": 0})
         info = single_team_start_info(state, record, scene, team_id, support)
         room_battle = stage["serverBattle"]
+        task_step("准备战斗" if room_battle else "等待结算", stage=stage["name"])
         progress = None
         if room_battle and on_progress is not None:
             progress = lambda battle: on_progress({**battle, "stageName": stage["name"]})
@@ -195,7 +201,8 @@ def run(client, team_id: str, support_entry=None, *, include_side: bool = False,
         except Exception as error:
             pending = getattr(client, "_activity_pending", None)
             suffix = "，请先同步账号进度" if pending and pending[0] is state else ""
-            return result(f"{stage['name']} · {error}{suffix}")
+            detail = network_error_message(error, "推关中断") or str(error)
+            return result(f"{stage['name']} · {detail}{suffix}")
         finally:
             if progress is not None:
                 on_progress(None)
@@ -219,9 +226,15 @@ def run(client, team_id: str, support_entry=None, *, include_side: bool = False,
             on_clear({"id": "main_story", "name": f"主线关卡 · {action}{stage['name']}", "ok": True, "lines": drops})
         else:
             lines.extend(drops)
-        delay = config.get_request_delay_config()
-        if delay.get("enabled"):
-            ms = delay["ms"] * (1 + random.uniform(-1, 1) * delay["jitter"] / 100)
-            if cancel_event.wait(ms / 1000):
-                break
+
+    while not cancel_event.is_set():
+        try:
+            with stage_turn():
+                outcome = run_one()
+        except WaitCancelled as error:
+            return result(str(error))
+        if outcome is not None:
+            return outcome
+        if cancel_event.wait(config.request_delay_seconds()):
+            break
     return result("自动推关已停止")

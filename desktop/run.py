@@ -29,12 +29,12 @@ else:
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-# 资源根（frontend/ assets/）与数据目录（settings.json / .browser_profile）
-os.environ.setdefault("ARK_ASSET_ROOT", str(_ROOT))
-# 数据目录：冻结时放 exe 同级（可写），源码时放项目根
+# 打包版只读自身资源和更新入口，不能继承终端中旧版本的资源目录。
 if getattr(sys, "frozen", False):
+    os.environ["ARK_ASSET_ROOT"] = str(_ROOT)
     _DATA = Path(sys.executable).resolve().parent
 else:
+    os.environ.setdefault("ARK_ASSET_ROOT", str(_ROOT))
     _DATA = _ROOT
 os.environ.setdefault("ARK_DATA_DIR", str(_DATA))
 os.environ.setdefault("ARK_PLATFORM", "windows")

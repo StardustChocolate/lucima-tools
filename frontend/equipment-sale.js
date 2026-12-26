@@ -15,7 +15,7 @@ function saleRule(email) {
   try { saved = JSON.parse(raw); } catch { /* Invalid saved rules select nothing. */ }
   const selected = (labels, values) => labels.map((_, i) => i).filter(i => Array.isArray(values) && values.includes(i));
   const tiersByLevel = SALE_LEVELS.map((_, i) => {
-    if (saved && Object.hasOwn(saved, "tiersByLevel")) return selected(SALE_TIERS, saved.tiersByLevel?.[i]);
+    if (saved && Object.prototype.hasOwnProperty.call(saved, "tiersByLevel")) return selected(SALE_TIERS, saved.tiersByLevel?.[i]);
     return Array.isArray(saved?.level) && saved.level.includes(i) ? selected(SALE_TIERS, saved.tier) : [];
   });
   return {tiersByLevel, enhance: selected(SALE_ENHANCE, saved?.enhance), reserveChips: saved?.reserveChips === true};
@@ -35,7 +35,7 @@ async function finishSaleBatch(email, batchId) {
     await api("/api/equipment-sale/batch/finish", {account: email, batchId});
     activeSaleBatches.delete(batchId);
   } catch (error) {
-    logTo(email, `装备分解结算失败：${error.message}`, "err");
+    logRequestFailure(email, "装备分解结算失败", error);
   }
 }
 
@@ -168,7 +168,7 @@ function enterEquipmentSale() {
         logTo(email, result.detail, "ok");
         if (current()) showMessageToast(result.detail);
       } catch (error) {
-        logTo(email, error.message, "err");
+        logTo(email, filterEscape(error.message), "err");
         if (current()) showMessageToast(error.message, "err");
       } finally {
         if (current()) enterEquipmentSale();
@@ -263,7 +263,7 @@ function renderInventorySale(email, kind, current) {
       logTo(email, result.detail, "ok");
       if (current()) showMessageToast(result.detail);
     } catch (error) {
-      logTo(email, error.message, "err");
+      logTo(email, filterEscape(error.message), "err");
       if (current()) showMessageToast(error.message, "err");
     } finally {
       inventorySalesInFlight.delete(key);

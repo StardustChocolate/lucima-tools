@@ -32,6 +32,26 @@
    "resetType": null,
    "limit": 1
   },
+  "GIFTFes2027NewYear1": {
+   "store": "Gift",
+   "resetType": null,
+   "limit": 3
+  },
+  "GIFTFes2027NewYear2": {
+   "store": "Gift",
+   "resetType": null,
+   "limit": 2
+  },
+  "GIFTFes2027NewYear3": {
+   "store": "Gift",
+   "resetType": null,
+   "limit": 3
+  },
+  "GIFTFes2027NewYear4": {
+   "store": "Gift",
+   "resetType": null,
+   "limit": 2
+  },
   "GIFTCoop01": {
    "store": "Gift",
    "resetType": null,
@@ -21157,6 +21177,56 @@
    "resetType": null,
    "limit": null
   },
+  "PUSummonH005H180H601_1": {
+   "store": "PUSummonH005H180H601",
+   "resetType": null,
+   "limit": null
+  },
+  "PUSummonH005H180H601_2": {
+   "store": "PUSummonH005H180H601",
+   "resetType": null,
+   "limit": null
+  },
+  "PUSummonH005H180H601_3": {
+   "store": "PUSummonH005H180H601",
+   "resetType": null,
+   "limit": null
+  },
+  "PUSummonH005H180H601_4": {
+   "store": "PUSummonH005H180H601",
+   "resetType": null,
+   "limit": 1
+  },
+  "PUSummonH005H180H601_5": {
+   "store": "PUSummonH005H180H601",
+   "resetType": null,
+   "limit": 1
+  },
+  "PUSummonH005H180H601_6": {
+   "store": "PUSummonH005H180H601",
+   "resetType": null,
+   "limit": 1
+  },
+  "PUSummonH005H180H601_7": {
+   "store": "PUSummonH005H180H601",
+   "resetType": null,
+   "limit": 5
+  },
+  "PUSummonH005H180H601_8": {
+   "store": "PUSummonH005H180H601",
+   "resetType": null,
+   "limit": 5
+  },
+  "PUSummonH005H180H601_9": {
+   "store": "PUSummonH005H180H601",
+   "resetType": null,
+   "limit": 5
+  },
+  "PUSummonH005H180H601_10": {
+   "store": "PUSummonH005H180H601",
+   "resetType": null,
+   "limit": null
+  },
   "MultiSummonNewbie_1": {
    "store": "MultiSummonNewbie",
    "resetType": null,
@@ -22367,6 +22437,11 @@
    "resetType": null,
    "limit": null
   },
+  "PUSummonH005H180H601": {
+   "store": "Summon",
+   "resetType": null,
+   "limit": null
+  },
   "MultiSummonNewbie": {
    "store": "Summon",
    "resetType": null,
@@ -22470,87 +22545,121 @@
   "SecretShop1": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 24000,
+   "currency": "1"
   },
   "SecretShop2": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 184000,
+   "currency": "1"
   },
   "SecretShop3": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 280000,
+   "currency": "1"
   },
   "SecretShop4": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 29000,
+   "currency": "1"
   },
   "SecretShop1_1": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 100000,
+   "currency": "1"
   },
   "SecretShop2_1": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 100000,
+   "currency": "1"
   },
   "SecretShop3_1": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 100000,
+   "currency": "1"
   },
   "SecretShop4_1": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 100000,
+   "currency": "1"
   },
   "SecretShop5_1": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 100000,
+   "currency": "1"
   },
   "SecretShop6_1": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 100000,
+   "currency": "1"
   },
   "SecretShop7_1": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 100000,
+   "currency": "1"
   },
   "SecretShop8_1": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 100000,
+   "currency": "1"
   },
   "SecretShop9_1": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 100000,
+   "currency": "1"
   },
   "SecretShop10_1": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 100000,
+   "currency": "1"
   },
   "SecretShop11_1": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 100000,
+   "currency": "1"
   },
   "SecretShop12_1": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 100000,
+   "currency": "1"
   },
   "SecretShop13_1": {
    "store": "SecretShop",
    "resetType": "Hour",
-   "limit": 1
+   "limit": 1,
+   "price": 100000,
+   "currency": "1"
   },
   "MinaShop1": {
    "store": "MinaShop",

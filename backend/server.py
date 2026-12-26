@@ -12,6 +12,9 @@ from __future__ import annotations
 import json
 import mimetypes
 import posixpath
+import re
+import select
+import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse, parse_qs
@@ -26,13 +29,18 @@ from .resource_update import service as resource_service
 from . import runtime_data as resources
 from . import maintenance
 from .appcore import ApiError
+from .task_state import WaitCancelled, request_abandoned
 from .game_client import DuplicateLoginError, MaintenanceError
-from .logutil import setup as _setup_log
+from .logutil import network_error_message, setup as _setup_log
 
 log = _setup_log()
 
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
+
+# WebView 需要可定位的媒体响应，才能在切换横竖屏时从相同进度接播。
+_MEDIA_TYPES = {".mp4": "video/mp4"}
+_MEDIA_RANGE = re.compile(r"bytes=([0-9]{0,19})-([0-9]{0,19})", re.IGNORECASE)
 
 # 静态挂载点：URL 前缀 -> 本地目录
 _STATIC_MOUNTS = {
@@ -44,6 +52,35 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 27843
 
 
+def _shop_trace(run) -> str:
+    """只记录前端生成的本轮编号和次数，不记录账号、登录标识或筛选内容。"""
+    if not isinstance(run, dict):
+        return ""
+    trace, number = run.get("id"), run.get("round")
+    if (not isinstance(trace, str) or not re.fullmatch(r"[0-9a-f]{8}", trace)
+            or type(number) is not int or not 0 <= number <= 999):
+        return ""
+    return f" run={trace} round={number}"
+
+
+def _log_shop_event(body: dict) -> dict:
+    if not isinstance(body, dict):
+        raise ApiError(400, "商店诊断参数无效")
+    trace = _shop_trace(body)
+    shop, event, phase = body.get("shop"), body.get("event"), body.get("phase")
+    counts = [body.get(key) for key in ("seq", "requests", "matches")]
+    if (not trace or shop not in ("secret", "star")
+            or event not in ("start", "matched", "skip", "bought", "stop", "logout", "delete",
+                             "replace", "maintenance", "relogin", "restore", "timeout", "error", "end")
+            or phase not in ("querying", "running", "matched", "buying", "stopped", "empty", "error", "idle")
+            or any(type(n) is not int or not 0 <= n <= 999999 for n in counts)):
+        raise ApiError(400, "商店诊断参数无效")
+    log.info("[shop-ui] shop=%s%s seq=%d event=%s phase=%s requests=%d matches=%d waiting=%s active=%s",
+             shop, trace, counts[0], event, phase, counts[1], counts[2],
+             body.get("waiting") is True, body.get("active") is True)
+    return {"ok": True}
+
+
 @resources.pinned
 @maintenance.operation
 def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
@@ -51,8 +88,8 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
     多账号：account 参数 POST 从 body 取、GET 从 query 取。"""
     update_routes = {
         "/api/update/status", "/api/update/check", "/api/update/ignore", "/api/update/install", "/api/update/channel",
-        "/api/logs", "/api/logs/auto", "/api/logs/save", "/api/config",
-        "/api/preferences", "/api/diagnostics/runtime",
+        "/api/logs", "/api/logs/auto", "/api/logs/save", "/api/config", "/api/tasks/cancel-wait",
+        "/api/preferences", "/api/diagnostics/runtime", "/api/diagnostics/shop",
         "/api/encyclopedia/resources", "/api/encyclopedia/save-image",
     }
     if update_service.is_installing() and path not in update_routes and not path.startswith("/api/encyclopedia/"):
@@ -72,19 +109,26 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return appcore.run_auto(body.get("account"), body.get("taskIds", []), body.get("params", {}))
         if path == "/api/tasks/run":
             return appcore.run(body.get("account"), body.get("taskIds", []), body.get("params", {}))
+        if path == "/api/diagnostics/shop":
+            return _log_shop_event(body)
+        if path == "/api/tasks/cancel-wait":
+            return appcore.cancel_waiting(body.get("account"), body.get("requestIds"))
         if path == "/api/shop/reset":
             return appcore.shop_reset_ep(
                 body.get("account"), body.get("useGold", True), body.get("autoBuy", []),
-                body.get("equipmentScheme"),
+                body.get("equipmentScheme"), body.get("shopRun"),
             )
+        if path == "/api/shop/release":
+            return appcore.shop_release_ep(
+                body.get("account"), body.get("holdId"), body.get("shopRun"), body.get("wanted"))
         if path == "/api/shop/buy":
-            return appcore.shop_buy_ep(body.get("account"), body["index"])
+            return appcore.shop_buy_ep(body.get("account"), body["index"], body.get("shopRun"))
         if path == "/api/star-source/query":
-            return appcore.star_source_query_ep(body.get("account"))
+            return appcore.star_source_query_ep(body.get("account"), body.get("shopRun"))
         if path == "/api/star-source/refresh":
-            return appcore.star_source_refresh_ep(body.get("account"), body.get("scheme"))
+            return appcore.star_source_refresh_ep(body.get("account"), body.get("scheme"), body.get("shopRun"))
         if path == "/api/star-source/buy":
-            return appcore.star_source_buy_ep(body.get("account"), body.get("index"))
+            return appcore.star_source_buy_ep(body.get("account"), body.get("index"), body.get("shopRun"))
         if path == "/api/customized-equip/action":
             return appcore.customized_equip_ep(body.get("account"), body.get("action"), body)
         if path == "/api/store/buy":
@@ -104,7 +148,8 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
                 execute=path.endswith("/sell"), confirmation=body.get("confirmation"))
         if path == "/api/sweep/run":
             return appcore.sweep_run(body.get("account"), body["sceneId"], body["teamId"],
-                                     body.get("quick", True), body.get("saleRule"), body.get("batchId"))
+                                     body.get("quick", True), body.get("saleRule"), body.get("batchId"),
+                                     body.get("sweepRun"))
         if path == "/api/activity/run":
             urgent_modes = (body.get("urgentSpecializations")
                             if "urgentSpecializations" in body
@@ -166,6 +211,8 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return appcore.guild_action(body.get("account"), body.get("action"), body)
         if path == "/api/guild/store/buy":
             return appcore.guild_store_buy(body.get('account'), body)
+        if path == "/api/support/search":
+            return appcore.support_search(body.get("account"), body.get("query"))
         if path == "/api/support/favorite":
             return appcore.support_fav_add(body.get("account"), body["cuid"])
         if path == "/api/support/unfavorite":
@@ -173,6 +220,8 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
         if path == "/api/arena/config":
             return appcore.arena_set(body.get("account"), body.get("picked"),
                                      body.get("teamId"))
+        if path == "/api/redeem-codes/refresh":
+            return appcore.refresh_redeem_codes(body.get("account"))
         if path == "/api/status/refresh":
             return appcore.refresh_status(body.get("account"))
         if path == "/api/toggles":
@@ -212,7 +261,7 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return update_service.request_check()
         if path == "/api/update/channel":
             if not config.check_dev_pass(body.get("pass")):
-                raise ApiError(403, "开发者模式未解锁")
+                raise ApiError(403, "无权执行此操作")
             try:
                 return update_service.set_channel(str(body.get("channel") or ""))
             except (UpdateError, ValueError, RuntimeError) as exc:
@@ -228,13 +277,10 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             except UpdateError as exc:
                 raise ApiError(400, str(exc)) from exc
         if path == "/api/dev/unlock":
-            # 设置页那个无提示输入框：只问口令对不对，不暴露口令本身。
             return appcore.dev_unlock(body.get("pass"))
         if path == "/api/dev/history":
             return appcore.dev_request_history(body.get("account"), body.get("pass"))
         if path == "/api/dev/call":
-            # 开发者模式原始协议控制台。门禁在 appcore.dev_call 里验口令
-            # （前端隐藏入口不算限制，见 config.DEV_PASSPHRASE 的注释）。
             return appcore.dev_call(body.get("account"), body.get("route"),
                                     body.get("data"), body.get("useAuth", True),
                                     body.get("pass"))
@@ -247,14 +293,17 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
             return appcore.mailbox_options(query.get("account"), query.get("refresh") == "1")
         if path == "/api/roster":
             return appcore.roster(query.get("account"))
-        if path == "/api/inventory":
+        if path in ("/api/inventory", "/api/roster/equipment"):
             try:
                 since = int(query["since"]) if query.get("since") else None
             except (ValueError, TypeError):
-                raise ApiError(400, "道具版本号无效")
+                raise ApiError(400, "背包版本号无效")
+            if path == "/api/roster/equipment":
+                return appcore.roster_equipment(query.get("account"), since, query.get("epoch"))
             return appcore.inventory(query.get("account"), since, query.get("epoch"))
         if path == "/api/logs/auto":
-            return appcore.auto_logs(query.get("account"), int(query.get("since") or 0))
+            return appcore.auto_logs(query.get("account"), int(query.get("since") or 0),
+                                     redeem_sync=query.get("redeemSync"))
         if path == "/api/tasks":
             return appcore.tasks()
         if path == "/api/sweep/options":
@@ -270,6 +319,8 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
                                               replay_incomplete=query.get("replayIncomplete") == "1")
         if path == "/api/activity/supports":
             return appcore.activity_supports(query.get("account"))
+        if path == "/api/support/friends":
+            return appcore.support_friends(query.get("account"))
         if path == "/api/abyss/options":
             return appcore.abyss_options(query.get("account"))
         if path == "/api/arena/options":
@@ -321,6 +372,12 @@ def _route_api(method: str, path: str, body: dict, query: dict) -> dict:
         if path == "/api/logs":
             return appcore.get_logs()
     raise ApiError(404, f"未知接口 {method} {path}")
+
+
+class LocalHTTPServer(ThreadingHTTPServer):
+    # WebView 启动时会同时请求脚本、图标和片头。默认仅排队 5 个连接时，
+    # Windows 偶尔直接拒绝新连接，导致首屏缺少资源。
+    request_queue_size = max(32, ThreadingHTTPServer.request_queue_size)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -386,11 +443,68 @@ class Handler(BaseHTTPRequestHandler):
         if not target.is_file():
             self._send_json({"detail": "文件不存在"}, 404)
             return True
+        media_type = _MEDIA_TYPES.get(target.suffix.lower())
+        if media_type:
+            self._serve_media(target, media_type)
+            return True
         ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
             ctype += "; charset=utf-8"
         self._send_bytes(target.read_bytes(), ctype)
         return True
+
+    def _serve_media(self, target: Path, ctype: str):
+        """支持浏览器发送的单段 Range，普通请求及多段请求返回完整媒体。"""
+        size = target.stat().st_size
+        start, stop = 0, size  # stop 不包含在响应中
+        match = _MEDIA_RANGE.fullmatch(self.headers.get("Range", "").strip())
+        partial = match and any(match.groups())
+        if partial:
+            first, last = match.groups()
+            if first:
+                start = int(first)
+                if last:
+                    stop = min(size, int(last) + 1)
+            else:
+                start = max(0, size - int(last))
+            if start >= stop:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        if partial:
+            self.send_header("Content-Range", f"bytes {start}-{stop - 1}/{size}")
+        self.send_header("Content-Length", str(stop - start))
+        try:
+            self.end_headers()
+            with target.open("rb") as media:
+                media.seek(start)
+                remaining = stop - start
+                while remaining:
+                    block = media.read(min(128 * 1024, remaining))
+                    if not block:
+                        break
+                    self.wfile.write(block)
+                    remaining -= len(block)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # 跳过动画、退出或切换构图时，WebView 会主动放弃尚未读完的片段。
+            pass
+
+    def _request_abandoned(self):
+        # 此时已读完本次请求体。只窥视连接关闭信号，不读取数据或改变套接字超时。
+        conn = self.connection
+        try:
+            readable, _, _ = select.select([conn], [], [], 0)
+            return bool(readable) and not conn.recv(1, socket.MSG_PEEK)
+        except (BlockingIOError, InterruptedError):
+            return False
+        except (OSError, ValueError):
+            return True
 
     # ---- 请求分派 ----
     def _dispatch(self, method: str):
@@ -416,25 +530,43 @@ class Handler(BaseHTTPRequestHandler):
             request_account = body.get("account") if isinstance(body, dict) else None
             if not request_account:
                 request_account = query.get("account")
+            shop_trace = (_shop_trace(body.get("shopRun")) if isinstance(body, dict)
+                          and path.startswith(("/api/shop/", "/api/star-source/")) else "")
             try:
-                result = _route_api(method, path, body, query)
+                probe = self._request_abandoned if isinstance(getattr(self, "connection", None), socket.socket) else None
+                token = request_abandoned.set(probe)
+                try:
+                    result = _route_api(method, path, body, query)
+                except WaitCancelled:
+                    if probe and probe():
+                        log.info("%s %s -> abandoned before execution%s", method, path, shop_trace)
+                        return
+                    result = {"ok": False, "cancelled": True, "detail": "已取消等待，本次操作未执行"}
+                finally:
+                    request_abandoned.reset(token)
                 result = appcore.attach_connection(result, request_account)
-                self._send_json(result)
+                try:
+                    self._send_json(result)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    # 退出账号、页面超时等会丢弃在途响应。操作已返回，不能再发送一次错误响应。
+                    log.warning("%s %s -> response abandoned%s", method, path, shop_trace)
+                    return
                 # 日志增量接口由每个在线页面持续轮询；正常响应没有诊断价值，
                 # 记录它只会刷屏并挤掉真正有用的开发者日志。异常仍走下方分支记录。
-                if path not in {"/api/logs/auto", "/api/inventory", "/api/dev/history", "/api/update/status", "/api/resources/status"}:
-                    log.info("%s %s -> 200", method, path)
+                if path not in {"/api/logs/auto", "/api/inventory", "/api/roster/equipment", "/api/dev/history",
+                                "/api/update/status", "/api/resources/status", "/api/diagnostics/shop"}:
+                    log.info("%s %s -> 200%s", method, path, shop_trace)
             except EncyclopediaError as e:
                 self._send_json({"detail": str(e)}, 503)
             except ApiError as e:
-                self._send_json(
-                    appcore.attach_connection({"detail": e.message}, request_account),
-                    e.status,
-                )
-                log.warning("%s %s -> %d %s", method, path, e.status, e.message)
+                detail = {"detail": e.message}
+                if e.network_error:
+                    detail["networkError"] = True
+                self._send_json(appcore.attach_connection(detail, request_account), e.status)
+                log.warning("%s %s -> %d%s %s", method, path, e.status, shop_trace, e.message)
             except MaintenanceError as error:
                 self._send_json(appcore.attach_connection({"detail": str(error)}, request_account), 409)
-                log.warning("%s %s -> 409 %s", method, path, error)
+                log.warning("%s %s -> 409%s %s", method, path, shop_trace, error)
             except DuplicateLoginError:
                 # Direct task endpoints can propagate the protocol marker;
                 # normalize it so the UI receives the disconnected state.
@@ -443,14 +575,16 @@ class Handler(BaseHTTPRequestHandler):
                     appcore.attach_connection({"detail": detail}, request_account),
                     409,
                 )
-                log.warning("%s %s -> 409 %s", method, path, detail)
+                log.warning("%s %s -> 409%s %s", method, path, shop_trace, detail)
             except KeyError as e:
                 self._send_json({"detail": f"缺少参数 {e}"}, 400)
-                log.warning("%s %s -> 400 缺少参数 %s", method, path, e)
+                log.warning("%s %s -> 400%s 缺少参数 %s", method, path, shop_trace, e)
             except Exception as e:
-                self._send_json({"detail": f"服务器错误：{e}"}, 500)
+                network = network_error_message(e)
+                self._send_json({"detail": network, "networkError": True} if network
+                                else {"detail": f"服务器错误：{e}"}, 500)
                 # 未预期异常：记完整 traceback 供排查
-                log.exception("%s %s -> 500 %s", method, path, e)
+                log.exception("%s %s -> 500%s %s", method, path, shop_trace, e)
             return
         # 非 API：GET 静态资源
         if method == "GET":
@@ -465,11 +599,11 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch("POST")
 
 
-def make_server(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST) -> ThreadingHTTPServer:
+def make_server(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST, *, handler=Handler) -> ThreadingHTTPServer:
     redeem_codes.start_scheduler()
     update_service.start()
     resource_service.start()
-    return ThreadingHTTPServer((host, port), Handler)
+    return LocalHTTPServer((host, port), handler)
 
 
 def serve(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST):

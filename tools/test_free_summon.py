@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import httpx
+
 from backend import config, gacha, runtime_data, tasks
 from backend.game_client import GameClient, GameMessage, TaskDeferred
 
@@ -208,6 +210,21 @@ class FreeSummonTests(unittest.TestCase):
                 self.assertIn('等待登录同步刷新', self.status()['blocked'])
                 self.run_free()
                 self.assertEqual(len(self.client.calls), 1)
+
+    def test_second_batch_disconnect_is_shown_after_the_first_drop(self):
+        self.client.account_state['StatusContainer']['List'].append(
+            {'StaticID': 'TIME18', 'EndTime': {'$date': NOW + 3_600_000}})
+
+        def disconnect_next(response):
+            self.client.error = httpx.ReadError('connection reset')
+            return response
+
+        self.client.transform = disconnect_next
+        result = self.run_free()
+        self.assertIn('获得', result['lines'][0])
+        self.assertEqual(result['lines'][1], '免费招募结果未确认，网络连接异常：connection reset，等待登录同步刷新')
+        self.assertTrue(self.run_free()['skipped'])
+        self.assertEqual(len(self.client.calls), 2)
 
     def test_timeout_is_not_retried_but_explicit_refusal_can_retry(self):
         self.client.error = TimeoutError('no response')

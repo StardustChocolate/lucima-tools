@@ -1,6 +1,6 @@
 # 付费月卡领取链核对
 
-核对日期：2026-10-09。通过已有资源、采集记录与恢复的 ARM64 客户端代码核对；分析和测试没有向游戏发送请求。`capture-20261009-142412` 已验证三种月卡的直接奖励、额外邮件与状态更新；现已将账户每日奖励查询并入“每日签到”，与月历、活动签到共用登录后的调度时机。领取实现通过离线模拟请求验证；用户另通过本软件协议控制台验证了同日重复月历签到，首次发奖尚未在本软件实测。活动签到的客户端规则和采集依据见 `docs/activity_signin_analysis.md`。
+核对日期：2026-10-09。通过已有资源、采集记录与恢复的 ARM64 客户端代码核对；分析和测试没有向游戏发送请求。`capture-20261009-142412` 已验证三种月卡的直接奖励、额外邮件与状态更新；现已将账户每日奖励查询并入“每日签到”，与月历、活动签到共用登录后的调度时机。领取流程通过了离线模拟验证。用户另行验证了同日重复月历签到，首次发奖尚未在本软件实测。活动签到的客户端规则和采集依据见 `docs/activity_signin_analysis.md`。
 
 ## 已确认的客户端链
 
@@ -20,7 +20,7 @@
 
 这不是 `AccountHandler.Login` 内部的月卡专用请求。客户端在大厅系统弹窗流程中查询账户状态；进入大厅后和继续停留在大厅时都可能运行，购买后的 `OnBuy` 回调也会调用同一提示流程。请求同时处理其它账户状态，不只处理月卡。邮件查询与领取邮件分属不同方法，这条链没有自动调用 `ReceivedMail` 或 `ReceiceAllMail`。
 
-离线代码来源为 [global-metadata-decrypted.dat](/E:/Project/ark2/tools/work/il2cpp/global-metadata-decrypted.dat)、同目录的 `libil2cpp.so` 与 `libil2cpp_rebuilt.so`。使用项目现有 `il2cpp_meta.py`、`analyze_damage_metadata.py`、`damage_binary_probe.py`、`extract_damage_disassembly.py` 在内存中映射元数据与恢复的函数体。关键证据位置如下，RVA 是客户端 ELF 虚拟地址，不是文本行号：
+离线代码来源为 外部资源项目中的 `ark2/tools/work/il2cpp/global-metadata-decrypted.dat`、同目录的 `libil2cpp.so` 与 `libil2cpp_rebuilt.so`。使用项目现有 `il2cpp_meta.py`、`analyze_damage_metadata.py`、`damage_binary_probe.py`、`extract_damage_disassembly.py` 在内存中映射元数据与恢复的函数体。关键证据位置如下，RVA 是客户端 ELF 虚拟地址，不是文本行号：
 
 | 方法 | RVA / 关键指令 | 已验证行为 |
 |---|---|---|
@@ -39,7 +39,7 @@
 {"route":"ServerStatusHandler.Query","data":{"AID":"<账户标识>","SessionID":"<会话标识>"}}
 ```
 
-采集证据：[2026-09-14 记录](/E:/Project/ark_auto/capture/records/capture-20260914-003317.jsonl:1124)、[2026-10-09 早期记录](/E:/Project/ark_auto/capture/records/capture-20261009-084854.jsonl:2353)、[有效月卡请求](/E:/Project/ark_auto/capture/records/capture-20261009-142412.jsonl:1442)。这里只列字段名，未记录任何实际账户标识或会话值。
+本地采集证据保存在 `capture/records/`。9 月 14 日的首次查询见 `capture-20260914-003317.jsonl` 第 1124 行，10 月 9 日的两次查询分别见 `capture-20261009-084854.jsonl` 第 2353 行和 `capture-20261009-142412.jsonl` 第 1442 行。本文只列字段名。
 
 该路由走公共 `ServerBaseResult` 响应。客户端处理 `Drop`、`AccountStatusList` 和公共同步数据；`HasMail` 决定是否补查邮箱。有效月卡样本实际返回 `Event`、`MultiplierList`、`Drop`、`VirtualDrop`、`GuildDropResult`、`AccountStatusList`、`HasMail`、`Utc`；成功发奖时 `Event` 仍是 `"None"`，不能据此认定未领取。后续无奖励的查询仍返回 `AccountStatusList`，更早的无月卡样本则会省略该字段。
 
@@ -62,7 +62,7 @@ NowTime > TriggerTime
 
 ## 三种月卡与直接奖励、额外邮件
 
-原始资源链为 `sd_Commodity.Drops → sd_Drop.TagString → sd_ServerStatus`。物品名称对照本项目 [item_names.json](/E:/Project/ark_auto/backend/item_names.json)，数量及关联以原始表为准：
+原始资源链为 `sd_Commodity.Drops → sd_Drop.TagString → sd_ServerStatus`。物品名称对照本项目 [item_names.json](../backend/item_names.json)，数量及关联以原始表为准：
 
 | 商品 | 购买时的一次性掉落 | 加入的账户状态 | 每日 `GetItem` 奖励 | 额外邮件附件 |
 |---|---|---|---|---|
@@ -74,18 +74,17 @@ NowTime > TriggerTime
 
 表中直接奖励与邮件附件是两条数据定义，新样本已分别验证。客户端查询成功后处理 `Drop`，并在 `HasMail` 为真时补查邮箱；不能把“邮件没出现”直接等同于“所有月卡奖励都没领取”。三种邮件均配置 `RetentionHours=168`（7 天）。
 
-原始文本证据：
+原始数据表位于外部资源项目的 `ark2/out/assets/文本/数据表/` 目录。
 
-- [sd_Commodity.txt](/E:/Project/ark2/out/assets/文本/数据表/sd_Commodity.txt:874)，三种商品的 `Drops`。
-- [sd_Drop.txt 购买掉落](/E:/Project/ark2/out/assets/文本/数据表/sd_Drop.txt:5664)，购买掉落及加入的状态，包含 `TIME24`。
-- [sd_ServerStatus.txt](/E:/Project/ark2/out/assets/文本/数据表/sd_ServerStatus.txt:7)，账户状态的奖励与邮件配置；`TIME24` 在第 12 行。
-- [sd_Mail.txt](/E:/Project/ark2/out/assets/文本/数据表/sd_Mail.txt:34)，三种邮件附件组与 168 小时保留期。
-- [sd_Drop.txt 邮件附件](/E:/Project/ark2/out/assets/文本/数据表/sd_Drop.txt:9490)，三个邮件附件组。
-- [loc_CHS_FINAL.json](/E:/Project/ark2/tools/work/loc_live_v2/loc_CHS_FINAL.json:2114)，游戏提示当天奖励错过后无法补领；第 82131 行起为三种月卡邮件正文。
+- `sd_Commodity.txt` 第 874 行记录三种商品的 `Drops`。
+- `sd_Drop.txt` 第 5664 行记录购买掉落及加入的状态，包含 `TIME24`。第 9490 行记录三个邮件附件组。
+- `sd_ServerStatus.txt` 第 7 行记录账户状态的奖励与邮件配置，`TIME24` 在第 12 行。
+- `sd_Mail.txt` 第 34 行记录三种邮件附件组及 168 小时保留期。
+- `ark2/tools/work/loc_live_v2/loc_CHS_FINAL.json` 第 2114 行提示当天奖励错过后无法补领，第 82131 行起为三种月卡邮件正文。
 
 ## 本次成功样本
 
-证据文件：[HAR](/E:/Project/ark_auto/capture/records/capture-20261009-142412.har)、[JSONL](/E:/Project/ark_auto/capture/records/capture-20261009-142412.jsonl)。下表时间为采集机的北京时间；`Utc`、`TriggerTime` 则来自服务器，两种时钟不能混用。
+本地证据文件为 `capture-20261009-142412.har` 和同名的 JSONL 文件。下表采用采集机的北京时间，`Utc`、`TriggerTime` 则来自服务器，两种时钟不能混用。
 
 | 操作 | 请求正文 / 响应正文 JSONL 行号 | 采集请求时间 | 验证结果 |
 |---|---|---|---|
@@ -149,7 +148,7 @@ NowTime > TriggerTime
 
 ## 月历同日重复调用实测
 
-用户在已完成签到的账号上，通过本软件协议控制台再次调用 `MonthSignInHandler.SignIn`，业务参数为空并自动补鉴权。接口返回 HTTP 200 和正常月历记录，没有返回“已领取”错误消息。省略真实记录 ID 后，关键字段为：
+用户在已完成签到的账号上再次调用 `MonthSignInHandler.SignIn`，业务参数为空并自动补鉴权。接口返回 HTTP 200 和正常月历记录，没有返回“已领取”错误消息。省略真实记录 ID 后，关键字段为：
 
 ```json
 {

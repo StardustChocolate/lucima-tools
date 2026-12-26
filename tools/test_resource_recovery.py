@@ -132,7 +132,7 @@ class ResourceRecoveryTests(unittest.TestCase):
 
     def test_existing_status_and_log_poll_share_the_projected_gauges(self):
         from backend import appcore
-        acc = SimpleNamespace(email="resource-test", client=self.client, state_revision=1,
+        acc = SimpleNamespace(email="resource-test", client=self.client, state_revision=1, toggles={},
                               state_synced_at=LOCAL_MS, state_sync_error=None,
                               logs_since=lambda since: [], guild_snapshot=lambda: {})
         self.clock += 600_000

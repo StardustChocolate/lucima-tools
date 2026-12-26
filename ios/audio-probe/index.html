@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; connect-src http://127.0.0.1:*; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>LucimaTools · 后台测试</title>
+<style>
+* { box-sizing: border-box; }
+:root { color-scheme: dark; --pink: #ff8db6; --muted: #96a5c0; --line: #ffffff13; --green: #51dfb0; }
+body { margin: 0; min-height: 100vh; font: 15px/1.55 -apple-system, system-ui, sans-serif; color: #e6eaf6;
+  background: radial-gradient(460px 400px at top right,#39204777,transparent),
+              radial-gradient(500px 500px at bottom left,#22164788,transparent),#070b14; }
+main { margin: auto; max-width: 550px; padding: max(24px,env(safe-area-inset-top)) 18px max(24px,env(safe-area-inset-bottom)); }
+header, .row, .stat, .brand, .state, .top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+header { padding: 8px 2px 18px; }
+.brand { font-size: 17px; font-weight: 700; }
+.brand img { height: 35px; width: 35px; border-radius: 10px; }
+.brand small { font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.state { font-size: 13px; color: var(--muted); gap: 6px; }
+.state:before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.running .state { color: var(--green); }
+section { margin-bottom: 16px; background: #101827ed; border: 1px solid #f7b4ff22; border-radius: 18px; padding: 17px; }
+h1,h2 { font-size: 17px; margin: 0; letter-spacing: .4px; }
+.row { margin: 15px 0; }
+fieldset { display: flex; gap: 3px; margin: 0; border: 1px solid #ffffff12; padding: 3px; border-radius: 11px;
+  background: #070d19; width: 63%; min-width: 0; }
+button { -webkit-appearance: none; font: inherit; font-weight: 550; border: none; background: none;
+  border-radius: 8px; padding: 7px 0; color: var(--muted); cursor: pointer; touch-action: manipulation; }
+fieldset button { flex: 1; font-size: 13px; white-space: nowrap; }
+button[aria-pressed=true] { color: #ffabcc; background: #ff85b321; }
+button:active:enabled { filter: brightness(.82); }
+button:disabled, fieldset:disabled button { cursor: default; }
+button:focus-visible { outline: 2px solid var(--pink); }
+#action { display: block; width: 100%; margin-top: 16px; font-weight: 700; padding: 11px; border-radius: 11px;
+  color: #230e25; background: linear-gradient(110deg,#ff94bc,#c69bff); }
+.running #action { background: #ff7fac16; color: #ffadc7; box-shadow: inset 0 0 0 1px #ff7fac55; }
+#action:disabled { opacity: .5; }
+#copy { color: var(--pink); padding: 2px; font-size: 14px; }
+#copy:disabled { color: var(--muted); opacity: .6; }
+p, small, .stat { font-size: 13px; color: var(--muted); margin: 0; }
+#note { color: var(--pink); margin-top: 8px; }
+#note:empty, [hidden] { display: none !important; }
+#elapsed,.stat strong { font-variant-numeric: tabular-nums; }
+#elapsed { color: #d5bcff; font-size: 14px; }
+.reading { padding: 13px 0 3px; border-top: 1px solid var(--line); margin-top: 13px; }
+.reading .top { font-size: 15px; font-weight: 650; }
+.reading .top small { font-weight: 500; }
+.reading p { margin-top: 5px; }
+.stat { margin-top: 6px; }
+.stat strong { font-weight: 560; color: #dfe6f5; text-align: right; overflow-wrap: anywhere; max-width: 72%; }
+.reading .top small, .stat strong { font-variant-numeric: tabular-nums; }
+.reading .error { color: #ffbd92; overflow-wrap: anywhere; }
+.line { margin: 11px 0; height: 1px; background: var(--line); }
+#brief { margin-top: 12px; }
+#brief strong { color: var(--green); font-weight: 600; }
+#note { overflow-wrap: anywhere; }
+.running #action { margin-top: 12px; }
+#modes { width: 68%; }
+#modes button { flex: 1; }
+#modes button:first-child { flex: 1.18; }
+.running .live { color: var(--green); }
+.foot { padding: 0 5px; }
+@media(max-width:355px) { main { padding-inline: 10px; } section { padding: 14px; } fieldset { width: 66%; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand"><img src="Icon-120.png" alt="">LucimaTools <small>v__PROBE_VERSION__</small></div>
+    <span id="state" class="state">准备中</span>
+  </header>
+  <section>
+    <div class="top"><h1>后台运行测试</h1><span id="elapsed"></span></div>
+    <div class="row">测试方式
+      <fieldset aria-label="测试方式" id="modes">
+        <button data-value="combined" aria-pressed="true">综合</button>
+        <button data-value="audio" aria-pressed="false">仅音频</button>
+        <button data-value="control" aria-pressed="false">无音频</button>
+      </fieldset>
+    </div>
+    <div class="row">测试时长
+      <fieldset aria-label="测试时长" id="lengths">
+        <button data-value="180" aria-pressed="false">3 分钟</button>
+        <button data-value="600" aria-pressed="false">10 分钟</button>
+        <button data-value="4200" aria-pressed="true">70 分钟</button>
+      </fieldset>
+    </div>
+    <p id="hint">同时检查原生、网页、Python 调度和网络。</p>
+    <p id="brief" role="status" hidden><strong>可以锁屏了</strong> · <span id="until"></span></p>
+    <button id="action" disabled>开始 70 分钟综合测试</button>
+    <p id="note" role="status"></p>
+  </section>
+  <section>
+    <div class="top"><h2>后台记录</h2><button id="copy" disabled>复制报告</button></div>
+    <div id="combined" class="reading"></div>
+    <div id="control" class="reading"></div>
+    <div id="audio" class="reading"></div>
+  </section>
+  <p class="foot">计时只统计后台时段，每秒尝试记录一次。每种方式保留最近一份记录，报告仅保存在本机。</p>
+</main>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const send = (op, fields = {}) => window.webkit.messageHandlers.probe.postMessage({op, ...fields});
+const labels = {combined:'综合', audio:'轻声音频', control:'无音频'};
+let run = '', preparing = false, mode = 'combined', seconds = 4200, interval = null, report = '';
+let fetchController = null, seq = 0, nextPing = 0, preflightID = '', lastData;
+
+async function ping(id, port, preflight = false) {
+  if (fetchController || !port || (!preflight && Date.now() < nextPing)) return;
+  nextPing = Date.now() + 30000;
+  const controller = new AbortController();
+  fetchController = controller;
+  const token = ++seq;
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  if (!preflight) send('fetch', {run:id, seq:token});
+  let ok = false;
+  try {
+    const r = await fetch('http://127.0.0.1:' + port + '/ping', {
+      cache:'no-store', credentials:'omit', redirect:'error', signal:controller.signal
+    });
+    ok = r.ok && await r.text() === 'pong';
+  } catch (_) {
+    // Failure is reflected by a missing successful reply in the report.
+  } finally {
+    clearTimeout(timeout);
+    if (fetchController === controller) fetchController = null;
+    if (run === id) send(preflight ? 'webcheck' : 'reply', {run:id, seq:token, ok});
+  }
+}
+
+function configure() {
+  for (const id of ['modes','lengths']) {
+    const group = el(id);
+    group.disabled = !!run;
+    for (const button of group.children) {
+      button.setAttribute('aria-pressed', String(button.dataset.value === (id === 'modes' ? mode : String(seconds))));
+    }
+  }
+  el('hint').textContent = preparing ? '请保持前台，允许联网。自检通过后会自动开始计时。'
+    : run ? '测试正在运行，返回后可复制报告。'
+    : mode === 'combined' ? '播放轻声海浪，同时检查原生、网页、Python 和网络。将访问 Apple 连通性测试页，不登录游戏。'
+        + (seconds === 4200 ? '第 60 分 01 秒检查定时唤醒。' : '短测不含一小时唤醒。')
+    : mode === 'audio' ? '将播放低音量环境声，可与音乐混播。锁屏后仍可能听到声音，也会增加耗电。到时或被系统中断时结束。'
+    : '只检查原生和网页计时，不播放音频，不访问网络。';
+  el('action').textContent = preparing ? '取消自检' : run ? '停止测试' : '开始 ' + seconds / 60 + ' 分钟' + labels[mode] + '测试';
+}
+for (const id of ['modes','lengths']) {
+  for (const button of el(id).children) button.onclick = () => {
+    if (run) return;
+    if (id === 'modes') mode = button.dataset.value;
+    else seconds = Number(button.dataset.value);
+    if (lastData) receive(lastData);
+    else configure();
+  };
+}
+el('action').onclick = () => run ? send('stop', {run}) : send('start', {mode, seconds});
+el('copy').onclick = () => send('copy', {text:report});
+function copied() {
+  el('copy').textContent = '已复制';
+  setTimeout(() => { el('copy').textContent = '复制报告'; }, 1500);
+}
+function time(n) {
+  return Math.floor(n / 60) + ':' + String(Math.floor(n % 60)).padStart(2, '0');
+}
+function draw(key, v, live) {
+  const box = el(key);
+  box.replaceChildren();
+  box.hidden = key !== mode;
+  if (box.hidden) return '';
+  const row = (cls, title, val) => {
+    const line = document.createElement('div');
+    line.className = cls;
+    line.append(title);
+    const item = document.createElement(cls === 'top' ? 'small' : 'strong');
+    item.textContent = val;
+    line.append(item);
+    box.append(line);
+  };
+  row('top', labels[key], v.start ? '后台 ' + time(v.background) : '尚未测试');
+  if (!v.start) return '';
+  const stats = [['原生', v.nativeCount, v.nativeGap],['网页', v.webCount, v.webGap]];
+  if (v.checks) stats.splice(1, 0, ['Python',v.pythonCount,v.pythonGap]);
+  const lines = [labels[key] + ' · ' + new Date(v.start * 1000).toLocaleString('zh-CN'),
+    '用时 ' + time(v.elapsed) + ' / ' + time(v.limit) + ' · 后台 ' + v.background.toFixed(1) + ' 秒'];
+  for (const [name,count,gap] of stats) {
+    const text = count + ' 次 · 最长间隔 ' + gap.toFixed(1) + ' 秒';
+    row('stat',name,text);
+    lines.push(name + ' ' + text);
+  }
+  const metric = (name,text) => {
+    row('stat',name,text);
+    lines.push(name + ' ' + text);
+  };
+  const checks = v.checks;
+  if (checks) {
+    const line = document.createElement('div');
+    line.className = 'line';
+    box.append(line);
+    const due = checks.due;
+    if (v.limit > 3601) {
+      const msg = due ? (due.background ? '后台' : '前台') + ' · 延迟 ' + due.delay.toFixed(2) + ' 秒'
+        : v.elapsed < 3601 ? (live ? '等待中' : '未到时') : '未记录到唤醒';
+      metric('60 分 01 秒',msg);
+    }
+    const plan = checks.planned;
+    const expired = plan.filter(t => t + 15 <= v.elapsed).length;
+    for (const [channel, title] of [['https','外网 HTTPS'], ['http','本机 HTTP'], ['ws','本机 WS']]) {
+      const data = checks[channel];
+      const text = data.attempts ? '后台成功 ' + data.bg + ' · 总成功 ' + data.ok + '/' + data.attempts : '尚未采样';
+      metric(title,text);
+      lines[lines.length - 1] += ' · 计划 ' + plan.length + ' · 到期未完成 ' + Math.max(0,expired-data.attempts)
+        + ' · 最长 ' + data.maxMs + 'ms';
+      if (data.lastError) {
+        const err = document.createElement('p');
+        err.className = 'error';
+        err.textContent = data.lastError;
+        box.append(err);
+        lines.push('最近失败 ' + data.lastError);
+      }
+    }
+    metric('网页 → 本机', (v.pageReady ? '前台正常' : '前台失败') + ' · 后台 ' + v.pageOK + '/' + v.pageSent);
+    for (const min of [3,10,60]) {
+      if (min * 60 >= v.limit || min * 60 > v.elapsed) continue;
+      const snap = v.milestones?.[min];
+      if (!snap) {
+        if (min * 60 + 3 <= v.elapsed) lines.push(min + ' 分钟 · 未按时采样');
+        continue;
+      }
+      lines.push(min + ' 分钟 · 后台 ' + Math.round(snap.background) + 's · 原生 ' + snap.native
+        + ' · Python ' + snap.python + ' · 网页 ' + snap.web
+        + (snap.battery >= 0 ? ' · 电量 ' + snap.battery + '%' : ''));
+    }
+    lines.push(checks.versions);
+  }
+  if (v.batteryStart >= 0 && v.batteryEnd >= 0) {
+    metric('电量',v.batteryStart + '% → ' + v.batteryEnd + '%' + (v.charged ? ' · 接过电源' : ''));
+  }
+  if (v.mode) lines.push('低电量模式 ' + (v.lowPower ? '有' : '无') + ' · 网页重启 ' + v.restarts + ' 次');
+  if (v.lastRoute) {
+    const names = {0:'原因未知',1:'新设备可用',2:'设备断开',3:'音频类别变化',4:'切换输出',
+      6:'唤醒',7:'无适用输出',8:'配置变化'};
+    const reason = names[v.lastRoute.code] || '原因 ' + v.lastRoute.code;
+    lines.push('音频路由变更 ' + v.routeCount + ' 次 · 最近 ' + time(v.lastRoute.at) + ' ' + reason);
+  }
+  if (v.end) {
+    const end = v.end;
+    lines.push('结束来源 ' + end.source + ' · ' + (end.background ? '后台' : '前台')
+      + ' · 开始后 ' + end.at.toFixed(2) + ' 秒');
+    if (end.clip) lines.push('音频计划 ' + end.clip.toFixed(2) + ' 秒 × ' + end.plays
+      + ' · 结束时片段位置 ' + end.position.toFixed(2) + ' 秒');
+  }
+  const status = document.createElement('p');
+  // A 0.2.1 report may still be in UserDefaults after an in-place upgrade.
+  // Keep its actual counters and never turn a short run into a completed run.
+  const legacyEarly = v.result === '到时结束' && v.elapsed < v.limit;
+  const result = legacyEarly ? (v.audio ? '音频提前结束' : '测试提前结束') + '（旧版记录）' : v.result;
+  const remaining = v.limit - v.elapsed;
+  const early = !live && remaining > 0 && (legacyEarly || v.end);
+  if (live) status.className = 'live';
+  else if (early) status.className = 'error';
+  status.textContent = result
+    + (early ? ' · 剩余 ' + (remaining < 1 ? '不足 1 秒' : time(Math.ceil(remaining))) : '')
+    + (v.background < 1 && !live ? ' · 未记录到足够的后台时间' : '');
+  box.append(status);
+  lines.push(status.textContent);
+  return lines.join('\n');
+}
+function receive(data) {
+  lastData = data;
+  const pending = !!data.preparing;
+  if (run !== data.run || preparing !== pending) {
+    clearInterval(interval);
+    fetchController?.abort();
+    fetchController = null;
+    run = data.run;
+    preparing = pending;
+    if (run && !preparing) {
+      mode = data.current.mode;
+      seconds = Math.round(data.current.limit);
+      const id = run;
+      nextPing = Date.now() + 10000;
+      interval = setInterval(() => {
+        send('pulse', {run:id});
+        if (data.port) ping(id, data.port);
+      },1000);
+    }
+  }
+  if (pending && data.port && run && preflightID !== run) {
+    preflightID = run;
+    ping(run, data.port, true);
+  }
+  const active = !!run && !preparing;
+  document.body.classList.toggle('running',!!run);
+  el('state').textContent = preparing ? '自检中' : active ? '测试中' : '待机';
+  el('elapsed').textContent = active ? time(data.current.elapsed) + ' / ' + time(seconds) : '';
+  el('brief').hidden = !active;
+  if (active) {
+    const end = new Date((data.current.start + seconds) * 1000);
+    el('until').textContent = '预计 ' + end.toLocaleTimeString('zh-CN',{hour12:false}) + ' 结束';
+  }
+  const notice = !data.noticeMode || data.noticeMode === mode ? data.notice || '' : '';
+  el('note').textContent = notice;
+  el('action').disabled = false;
+  configure();
+  const results = Object.keys(labels).map(key => {
+    const live = active && mode === key;
+    return draw(key,live ? data.current : data[key],live);
+  }).filter(Boolean);
+  const failed = !active && !pending && notice !== data[mode]?.result && /失败|超时|自检中断/.test(notice);
+  el('copy').disabled = preparing || (!failed && results.length === 0);
+  const version = active || failed ? '__PROBE_VERSION__' : data[mode]?.version || '旧版';
+  report = ['LucimaTools 后台测试 ' + version + ' · iOS ' + data.system, ...(failed ? [notice] : results)].join('\n\n');
+}
+if (window.webkit?.messageHandlers?.probe) send('ready');
+else {
+  el('state').textContent = '未连接';
+  el('note').textContent = '请在 iPhone 验证版中运行';
+}
+</script>
+</body>
+</html>

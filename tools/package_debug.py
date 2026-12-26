@@ -1,4 +1,4 @@
-"""Package locally built Windows and Android debug artifacts by app version."""
+"""Package locally built Windows, Android and iOS debug artifacts by app version."""
 from __future__ import annotations
 
 import argparse
@@ -14,6 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from backend.version import APP_VERSION  # noqa: E402
+from ios.client_package import filename as ipa_filename, validate_ipa  # noqa: E402
 
 
 SAFE_VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]*$")
@@ -51,10 +52,10 @@ def package_windows(source: Path, destination: Path) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def package_android(source: Path, destination: Path) -> None:
+def package_mobile(source: Path, destination: Path) -> None:
     source = source.resolve()
     if not source.is_file() or not zipfile.is_zipfile(source):
-        raise SystemExit(f"Android debug APK is missing or invalid: {source}")
+        raise SystemExit(f"Mobile debug package is missing or invalid: {source}")
     temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
     try:
         shutil.copy2(source, temporary)
@@ -68,6 +69,7 @@ def main() -> int:
     parser.add_argument("--version", default=APP_VERSION)
     parser.add_argument("--windows-dir", type=Path)
     parser.add_argument("--android-apk", type=Path)
+    parser.add_argument("--ios-ipa", type=Path)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--clean", action="store_true")
     args = parser.parse_args()
@@ -75,8 +77,12 @@ def main() -> int:
     version = args.version.strip()
     if not SAFE_VERSION_RE.fullmatch(version):
         raise SystemExit("Version contains unsupported characters")
-    if not args.windows_dir and not args.android_apk:
+    if not any((args.windows_dir, args.android_apk, args.ios_ipa)):
         raise SystemExit("At least one platform artifact is required")
+    if args.ios_ipa:
+        if version != APP_VERSION:
+            raise SystemExit("iOS debug version must match backend/version.py")
+        validate_ipa(args.ios_ipa, debug=True)
 
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -93,7 +99,11 @@ def main() -> int:
             packaged.append(destination)
         if args.android_apk:
             destination = package_dir / f"LucimaTools-android-debug-{version}.apk"
-            package_android(args.android_apk, destination)
+            package_mobile(args.android_apk, destination)
+            packaged.append(destination)
+        if args.ios_ipa:
+            destination = package_dir / ipa_filename(version, debug=True)
+            package_mobile(args.ios_ipa, destination)
             packaged.append(destination)
         if staging_dir:
             version_dir.mkdir(parents=True, exist_ok=True)

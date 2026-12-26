@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from . import runtime_data as resources, game_clock, game_data
+from .task_state import task_step, WaitCancelled
 
 import inspect
 import json
@@ -15,12 +16,15 @@ import random
 import re
 import time
 import uuid
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Callable
 
-from .game_client import GameClient, GameError, GameMessage, TaskDeferred
+from .game_client import DuplicateLoginError, GameClient, GameError, GameMessage, TaskDeferred
+from .logutil import failure_message, network_error_message
+from .secret_shop import Pending, ShopGuard, gold_balance, gold_price, slot_key
 from .voting import status as voting_status, task as task_activity_vote
 from .anniversary import status as anniversary_status, task as task_anniversary
 from .chip_craft import task as task_chip_craft
@@ -169,7 +173,7 @@ def task_month_signin(c: GameClient, params: dict | None = None,
             except TaskDeferred:
                 raise
             except Exception as error:
-                errors.append(f"月历签到失败：{error}")
+                errors.append(failure_message("月历签到失败", error))
             else:
                 game_clock.sync(c, res)
                 runtime["calendarCheckedRevision"] = revision
@@ -194,7 +198,7 @@ def task_month_signin(c: GameClient, params: dict | None = None,
         except TaskDeferred:
             raise
         except Exception as error:
-            errors.append(f"月卡日奖励查询失败：{error}")
+            errors.append(failure_message("月卡日奖励查询失败", error))
         else:
             game_clock.sync(c, res)
             runtime["statusCheckedRevision"] = revision
@@ -220,7 +224,7 @@ def task_month_signin(c: GameClient, params: dict | None = None,
         except TaskDeferred:
             raise
         except Exception as error:
-            errors.append(f"奖励邮件查询失败：{error}")
+            errors.append(failure_message("奖励邮件查询失败", error))
         else:
             runtime.pop("pendingMailRevision", None)
             raw["mail"] = {"count": len(mails)}
@@ -518,7 +522,7 @@ def _task_activity_signins(c: GameClient, runtime: dict) -> dict:
         except TaskDeferred:
             raise
         except Exception as error:
-            errors.append(f"活动签到：失败，{error}")
+            errors.append(network_error_message(error, "活动签到失败") or f"活动签到：失败，{error}")
     if not errors:
         runtime["activityCheckedRevision"] = revision
     if not details and not errors:
@@ -681,7 +685,7 @@ def task_send_meal(c: GameClient, params: dict | None = None,
         except TaskDeferred:
             raise
         except Exception as error:
-            return retry(f"{label}体力投递失败：{error}")
+            return retry(failure_message(f"{label}体力投递失败", error))
         # 登录快照和接口响应的字段名不同，必须写回登录字段才可在下轮正确去重。
         timing = response.get("TimingMealData")
         if isinstance(timing, dict):
@@ -695,7 +699,7 @@ def task_send_meal(c: GameClient, params: dict | None = None,
     except TaskDeferred:
         raise
     except Exception as error:
-        return retry(f"{label}体力邮件查询失败：{error}")
+        return retry(failure_message(f"{label}体力邮件查询失败", error))
     match = next((mail for mail in mails
                   if _meal_mail_matches(mail, meal_id, start_ms, end_ms)), None)
     if match is None:
@@ -790,8 +794,13 @@ def _claimable_mails(c: GameClient, now_ms: int, params: dict | None = None) -> 
     return valid, expired, reserved, next_claim
 
 
-def _claim_cached_mails(c: GameClient, params: dict | None = None) -> dict:
+def _claim_cached_mails(c: GameClient, params: dict | None = None, *, mail_id: str | None = None) -> dict:
     valid, expired, _reserved, _next_claim = _claimable_mails(c, game_clock.now_ms(c), params)
+    if mail_id is not None:
+        if mail_id not in valid:
+            return {"ok": True, "skipped": True, "detail": "该邮件已领取、已过期或不可领取"}
+        valid = {mail_id: valid[mail_id]}
+        expired = 0
     if not valid:
         tail = f"（{expired} 封已过期跳过）" if expired else ""
         return {"ok": True, "skipped": True, "detail": f"没有可领取的邮件{tail}", "raw": {"expired": expired}}
@@ -812,7 +821,7 @@ def _claim_cached_mails(c: GameClient, params: dict | None = None) -> dict:
         return {"ok": False, "detail": f"领取失败：{msg.msg}", "raw": msg.msg}
     except Exception as error:
         require_sync(valid)
-        return {"ok": False, "detail": f"邮件领取未确认：{error}，将先同步邮箱"}
+        return {"ok": False, "detail": failure_message("邮件领取未确认", error) + "，将先同步邮箱"}
 
     got = res.get("Results") if isinstance(res, dict) else None
     confirmed = {}
@@ -842,8 +851,18 @@ def _claim_cached_mails(c: GameClient, params: dict | None = None) -> dict:
     return {"ok": not missing, "detail": summary, "lines": lines, "raw": list(confirmed.values())}
 
 
-def task_claim_mail(c: GameClient) -> dict:
-    """手动一键领取，先用较宽的窗口补齐登录快照。"""
+def task_claim_mail(c: GameClient, params: dict | None = None) -> dict:
+    """单封仅领取当前邮箱中指定的邮件。一键领取先补齐登录快照。"""
+    if params is not None and params != {}:
+        mid = params.get("mailId") if isinstance(params, dict) else None
+        if not isinstance(mid, str) or not mid.strip():
+            return {"ok": False, "detail": "邮件编号无效"}
+        # A lost response may mean the reward was already granted. Reconcile before retrying.
+        if mid in getattr(c, "_mail_recovery_ids", set()):
+            _query_mail(c)
+            if mid in c._mail_recovery_ids:
+                return {"ok": False, "detail": "该邮件领取状态尚未确认，请稍后重试"}
+        return _claim_cached_mails(c, mail_id=mid)
     try:
         _query_mail(c)
     except GameMessage:
@@ -887,7 +906,7 @@ def task_auto_claim_mail(c: GameClient, params: dict | None = None) -> dict:
             return result
         raise
     except Exception as error:
-        detail = f"邮件查询失败：{error}"
+        detail = failure_message("邮件查询失败", error)
         return {"ok": False, "detail": detail, "lines": [*result.get("lines", []), detail]}
     if not enabled():
         return result
@@ -1347,7 +1366,14 @@ _EQUIP_REF = None
 
 
 def _equip_ref() -> dict:
-    return _EQUIP_REF if _EQUIP_REF is not None else resources.read_json("backend/equip_ref.json", {})
+    return _EQUIP_REF if _EQUIP_REF is not None else _resource_equip_ref()
+
+
+@resources.cached
+def _resource_equip_ref() -> dict:
+    # 按资源版本复用装备表，避免浏览背包时为每一件装备重新解析文件路径。
+    return resources.read_json("backend/equip_ref.json", {})
+
 
 def _aux_score(subs: list) -> int:
     """副属性分数：Σ(值×系数)，百分比按整数百分点。四舍五入(.5舍去)。"""
@@ -1406,7 +1432,7 @@ def _prop_text(prop: dict) -> dict:
 
 
 def parse_equipment(equip: dict) -> dict:
-    """把货架里的 Equipment 对象解析成卡片用数据（用已知字段，缺失项留空待图鉴）。"""
+    """将背包、商店、定制及掉落的 Equipment 统一为装备卡片数据。"""
     cl = equip.get("ClassLV")
     enhance = equip.get("Enhance")
     if enhance is None:
@@ -1416,7 +1442,7 @@ def parse_equipment(equip: dict) -> dict:
     except (TypeError, ValueError):
         enhance = 0
     main = _prop_text(equip.get("MainProp", {}) or {})
-    raw_subs = (equip.get("SubProps", {}) or {}).get("SourceValues", [])
+    raw_subs = (equip.get("SubProps") or {}).get("SourceValues") or []
     subs = [_prop_text(s) for s in raw_subs]
     st = equip.get("Set", "")
     sid = equip.get("StaticID")
@@ -1440,6 +1466,7 @@ def parse_equipment(equip: dict) -> dict:
         "img": image,
         "classLV": cl,
         "enhance": enhance,
+        "locked": bool(equip["IsLock"]) if equip.get("IsLock") in (0, 1) else None,
         "tierName": CLASSLV_TIER.get(cl, f"品阶{cl}"),
         "isLegendary": cl == LEGENDARY_CLASSLV,
         # 掉落展示用：图鉴查不到时不判定(None)，不阻断展示。
@@ -1592,10 +1619,16 @@ def _record_equipment(rec: dict):
     return items[0].get("Equipment")
 
 
-def _secret_shop_records(state: dict) -> list:
+def secret_shop_records(state: dict) -> list:
     """从账号状态取当前秘密商店 6 档货架。"""
     recs = (state or {}).get("StoreRecordContainer", {}).get("Records", [])
     return [r for r in recs if r.get("Store") == SECRET_STORE_ID]
+
+
+def secret_shop_has_stock(state: dict) -> bool:
+    """登录快照中是否有尚未售出的秘密商店商品。"""
+    return any(not r.get("BuyCount") and (r.get("DropResult") or {}).get("Items")
+               for r in secret_shop_records(state))
 
 
 # 秘密商店免费刷新：游戏冷却为 1 小时，工具额外等待 1 秒再发请求。
@@ -1613,7 +1646,7 @@ def secret_shop_next_free(state: dict) -> int | None:
     取 max 是为了万一某档滞后也不会把档期算早、导致每轮空发请求换回 CantReset。
     """
     stamps = [
-        ms for ms in (_ms(r.get("LastResetTime")) for r in _secret_shop_records(state))
+        ms for ms in (_ms(r.get("LastResetTime")) for r in secret_shop_records(state))
         if ms is not None and ms > 0        # C# DateTime.MinValue 是负数，代表"从未刷过"
     ]
     if not stamps:
@@ -1637,36 +1670,79 @@ def _buy_payload(c: GameClient, rec: dict, count: int = 1, extra: dict | None = 
     return c._auth_data(data)
 
 
-def _buy_from_shelf(c: GameClient, records: list, wanted: list, counter: dict) -> list:
-    """买下货架上 StaticID∈wanted 且未买(BuyCount==0)的档位，产出累加进 counter。
+def shop_free_options(params):
+    params = params or {}
+    wanted = params.get("wanted")
+    wanted = {str(sid) for sid in wanted} if isinstance(wanted, list) else set(DEFAULT_SHOP_WANTED)
+    scheme = params.get("equipmentScheme") if params.get("equipmentEnabled", True) else None
+    mode = "auto" if params.get("equipmentMode") == "auto" else "display"
+    return wanted, scheme if isinstance(scheme, dict) else None, mode
 
-    返回购买失败的档位说明列表（缺钱/已售罄等）；单档失败不影响其它档继续买，
-    也不丢弃本次已买到的东西——之前 raise 会让上层 catch 后直接返回失败，
-    连同一批已经买成功、已经花了钱的道具也从结果里消失了。
-    """
-    errors = []
-    for rec in records:
-        if rec.get("BuyCount"):
-            continue
+
+def sync_shop_selection(guard, source, records, wanted, auto_equipment=None):
+    """用当前配置核对待购项。即使关掉了定时任务，取消勾选也应立即生效。"""
+    guard.reconcile(records)
+    matches = _equipment_matches_in_shelf(records, auto_equipment) if auto_equipment else []
+    selected = {c["index"] for c in matches}
+    guard.deselect(source, wanted, {slot_key(records[i], i) for i in selected})
+    return matches
+
+
+def _buy_from_shelf(c, records, wanted, counter, guard, source, *, auto_equipment=None):
+    """两个入口均在换货前后调用。只买本入口授权的目标，任一目标待购都保留整架。"""
+    matches = sync_shop_selection(guard, source, records, wanted, auto_equipment)
+    targets = {}
+    for i, rec in enumerate(records):
         sid = _record_goods_sid(rec)
-        if sid is None or str(sid) not in wanted:
+        if sid is not None and str(sid) in wanted:
+            item = rec["DropResult"]["Items"][0]["Item"]
+            targets[i] = (str(sid), f"{item_name(sid)} ×{item.get('Count') or 1}")
+    # 延续原先道具优先、装备其次的顺序，单档缺钱时其余目标仍可购买。
+    for card in matches:
+        label = "·".join(str(x) for x in (card.get("setCN"), card.get("slotCN")) if x)
+        targets[card["index"]] = (None, label or "命中装备")
+
+    equipment_bought = 0
+    errors = []
+    for i, (sid, label) in targets.items():
+        rec = records[i]
+        key = slot_key(rec, i)
+        if rec.get("BuyCount") or key in guard.skipped:
             continue
-        payload = c._auth_data({
-            "Record": _to_send_format(rec),
-            "Count": 1,
-            "ItemIndex": -1,
-            "Platform": "WebGLPlayer",
-            "LoginType": "Erolabs",
-            "NewErolabs": 0,
-            "SelectRoleID": "",
-        })
+        previous = next((p for p in guard.pending if p.key == key), None)
+        if previous and previous.reason == "unknown":
+            continue
+        price = gold_price(rec)
+        gold = gold_balance(getattr(c, "account_state", None))
+        owner = previous.source if previous else source
+        if price and gold is not None and gold < price:
+            guard.retain(Pending(key, owner, sid, label, price, "gold"))
+            continue
+        if source == "auto" and previous and previous.reason != "retry" and not previous.affordable(gold):
+            continue
+        task_step(f"购买第 {i + 1} 档")
+        payload = _buy_payload(c, rec)
         try:
-            res = c.call("StoreHandler.BuyCommodity", payload)
-        except GameMessage as m:
-            errors.append(f"{item_name(sid)}购买失败：{m.msg}")
+            response = c.call("StoreHandler.BuyCommodity", payload)
+        except (DuplicateLoginError, TaskDeferred, WaitCancelled):
+            raise
+        except GameMessage as message:
+            # 余额或旧版价格表缺失时，仍以游戏明确的裁决为准。
+            shortage = re.search(r"notenoughgold|goldnotenough|insufficientgold|金币不足",
+                                 re.sub(r"[\s_-]", "", message.msg), re.I)
+            guard.retain(Pending(key, owner, sid, label, price, "gold" if shortage else "rejected", gold))
+            errors.append(f"第 {i + 1} 档({label})购买失败：{message.msg}")
             continue
-        _collect_items((res.get("Drop", {}) or {}).get("Items", []), counter)
-    return errors
+        except Exception:
+            # 请求可能已经在游戏侧成功，禁止两个入口按旧快照重买或换货。
+            guard.retain(Pending(key, owner, sid, label, price, "unknown"))
+            raise
+        guard.purchased(key)
+        if sid is None:
+            equipment_bought += 1
+        else:
+            _collect_items((response.get("Drop") or {}).get("Items", []), counter)
+    return equipment_bought, errors
 
 
 def _equipment_matches_in_shelf(records: list, scheme: dict | None) -> list[dict]:
@@ -1687,95 +1763,55 @@ def _equipment_matches_in_shelf(records: list, scheme: dict | None) -> list[dict
     return matches
 
 
-def _buy_equipment_matches(c: GameClient, records: list, cards: list[dict]) -> tuple[int, list[str]]:
-    """自动购买命中的装备档位，返回(成功数量, 逐档失败说明)。"""
-    errors = []
-    bought = 0
-    for card in cards:
-        try:
-            idx = int(card.get("index"))
-        except (TypeError, ValueError):
-            errors.append("命中装备购买失败：货架位置无效")
-            continue
-        if idx < 0 or idx >= len(records):
-            errors.append("命中装备购买失败：货架已失效")
-            continue
-        rec = records[idx]
-        try:
-            c.call("StoreHandler.BuyCommodity", _buy_payload(c, rec))
-            bought += 1
-        except GameMessage as message:
-            label = "·".join(str(x) for x in (card.get("setCN"), card.get("slotCN")) if x)
-            errors.append(f"{label or '命中装备'}购买失败：{message.msg}")
-    return bought, errors
-
-
-# ---- 钻石刷商店：原子接口（前端编排循环，严格保证"上一次买完再刷下一次") ----
 def shop_reset(c: GameClient, use_gold: bool, auto_buy_sids: list,
-               equipment_scheme: dict | None = None) -> dict:
-    """刷新一次秘密商店：
-    1) ResetRandomStore（use_gold 决定花钻/免费）
-    2) 服务器端立即买掉普通档里 StaticID∈auto_buy_sids 的
-    3) 收集 85 级传说装备；提供筛选方案时，只返回命中的装备供前端选择
-    返回本次结果 + 缓存本次货架 records（供 shop_buy_index 用）。
-    """
-    wanted = [str(x) for x in (auto_buy_sids or [])]
+               equipment_scheme: dict | None = None, *, guard: ShopGuard | None = None) -> dict:
+    """主动刷新。先补购当前货架，实际换货成功才计一次刷新。"""
+    guard = guard or ShopGuard()
+    state = getattr(c, "account_state", None) or {}
+    records = secret_shop_records(state)
+    wanted = {str(sid) for sid in (auto_buy_sids or [])}
+    counter = {}
+    _, errors = _buy_from_shelf(c, records, wanted, counter, guard, "manual")
+    result = {"ok": True, "refreshed": False, "records": records, "bought": counter,
+              "preBoughtLines": [f"补购 {_fmt_items(counter)}"] if counter else [],
+              "boughtLines": [], "buyErrors": errors, "legendaries": [], "legendaryMatches": []}
+    if guard.pending:
+        return {**result, "hold": guard.view(state)}
+
+    task_step("刷新货架")
     try:
         res = c.call("StoreHandler.ResetRandomStore",
                      c._auth_data({"StoreID": SECRET_STORE_ID, "IsUseGold": 1 if use_gold else 0}))
     except GameMessage as m:
-        return {"ok": False, "error": m.msg, "records": [], "bought": {}, "boughtLines": [], "legendaries": []}
+        return {**result, "ok": False, "error": m.msg}
 
+    guard.refresh()
     records = [r for r in res.get("Records", []) if r.get("Store") == SECRET_STORE_ID]
-    counter: dict = {}
-    legendaries = []
-    legendary_matches = []
-    buy_errors = []  # 目标道具购买失败(缺钱等)：不吞掉，暴露给前端而不是悄悄漏买
+    result.update(refreshed=True, records=records)
+    fresh = {}
+    _, errors = _buy_from_shelf(c, records, wanted, fresh, guard, "manual")
+    for sid, count in fresh.items():
+        counter[sid] = counter.get(sid, 0) + count
+    result.update(buyErrors=errors, boughtLines=[f"购买 {_fmt_items(fresh)}"] if fresh else [])
+    if guard.pending:
+        result["hold"] = guard.view(state)
     for idx, rec in enumerate(records):
-        if rec.get("BuyCount"):
-            continue
         equip = _record_equipment(rec)
-        if equip is not None:
-            try:
-                is85 = _is_level_85_legendary(equip)   # 严格只认 85 级传说
-            except UnknownEquipmentError as e:
-                # 数据不全：中止本次刷新，把问题暴露给前端而不是猜测判定
-                lines = [f"购买 {_fmt_items(counter)}"] if counter else []
-                return {
-                    "ok": False,
-                    "error": f"货架第 {idx + 1} 档装备 StaticID={e.static_id} 不在图鉴数据中，"
-                             f"无法判定是否为85级传说，已中止本次刷新——请补充 backend/equip_ref.json",
-                    "records": records, "bought": counter,
-                    "boughtLines": lines, "legendaries": legendaries,
-                }
-            if is85:
-                card = parse_equipment(equip)
-                card["index"] = idx
-                legendaries.append(card)
-                if isinstance(equipment_scheme, dict) and equipment_matches_filter_scheme(equip, equipment_scheme):
-                    legendary_matches.append(card)
+        if rec.get("BuyCount") or equip is None:
             continue
-        sid = _record_goods_sid(rec)
-        if sid is not None and str(sid) in wanted:
-            payload = c._auth_data({
-                "Record": _to_send_format(rec), "Count": 1, "ItemIndex": -1,
-                "Platform": "WebGLPlayer", "LoginType": "Erolabs",
-                "NewErolabs": 0, "SelectRoleID": "",
-            })
-            try:
-                br = c.call("StoreHandler.BuyCommodity", payload)
-                _collect_items((br.get("Drop", {}) or {}).get("Items", []), counter)
-            except GameMessage as m:
-                # 该档买失败(缺钱/已售罄等)：不阻塞其余档位，但要记下来暴露给前端，
-                # 不能悄悄吞掉——否则同屏其它档买成功也会误以为"这次只匹配到一个目标道具"。
-                buy_errors.append(f"第 {idx + 1} 档({item_name(sid)})购买失败：{m.msg}")
-    # 一次刷新里买到的多个目标合并成一条："购买 1下级项链强化芯片、5招募契约"
-    lines = [f"购买 {_fmt_items(counter)}"] if counter else []
-    return {
-        "ok": True, "records": records, "bought": counter,
-        "boughtLines": lines, "buyErrors": buy_errors,
-        "legendaries": legendaries, "legendaryMatches": legendary_matches,
-    }
+        try:
+            if not _is_level_85_legendary(equip):
+                continue
+        except UnknownEquipmentError as e:
+            return {**result, "ok": False, "error":
+                    f"货架第 {idx + 1} 档装备 StaticID={e.static_id} 不在图鉴数据中，"
+                    f"无法判定是否为85级传说，已中止本次刷新——请补充 backend/equip_ref.json"}
+        card = parse_equipment(equip)
+        card["index"] = idx
+        result["legendaries"].append(card)
+        if isinstance(equipment_scheme, dict) and equipment_matches_filter_scheme(equip, equipment_scheme):
+            result["legendaryMatches"].append(card)
+    return result
 
 
 def shop_buy_index(c: GameClient, records: list, index: int) -> dict:
@@ -2042,110 +2078,85 @@ def customized_equip_reward(c: GameClient) -> dict:
     return _customized_equip_call(c, "CustomizedEquipHandler.RewardEquip")
 
 
-def task_shop_free(c: GameClient, params: dict | None = None) -> dict:
-    """刷秘密商店（免费），并避免刷新前遗漏当前货架上的目标道具。
-
-    每次任务触发时先检查缓存中的当前货架并购买目标道具，再尝试免费刷新；
-    刷新成功后再检查新货架。这样即使服务器判定免费冷却尚未结束，刷新前的
-    目标道具也已经处理，不会因为覆盖货架而丢失。
-    """
-    params = params or {}
-    configured_wanted = params.get("wanted")
-    wanted = [str(x) for x in (
-        configured_wanted if isinstance(configured_wanted, list) else DEFAULT_SHOP_WANTED
-    )]
-    equipment_scheme = params.get("equipmentScheme")
-    equipment_mode = str(params.get("equipmentMode") or "display")
-    if equipment_mode not in {"display", "auto"}:
-        equipment_mode = "display"
+def task_shop_free(c: GameClient, params: dict | None = None, runtime: dict | None = None) -> dict:
+    """先处理当前货架，仅在免费额度到期时刷新并处理新货架。"""
+    wanted, equipment_scheme, equipment_mode = shop_free_options(params)
+    runtime = runtime if runtime is not None else {}
+    guard = runtime.setdefault("guard", ShopGuard())
+    was_pending = bool(guard.pending)
+    state = c.account_state or {}
+    next_free = secret_shop_next_free(state)
+    if next_free is None:
+        # 无服务器时间戳时仍遵守账号上一次免费刷新的本地兜底时间。
+        refresh_due = int(time.time() * 1000) >= (runtime or {}).get("fallbackNextMs", 0)
+    else:
+        refresh_due = game_clock.now_ms(c) >= next_free
 
     counter: dict = {}
+    errors = []
     equipment_bought = 0
-    current_records = _secret_shop_records(c.account_state or {})
-    errors = _buy_from_shelf(c, current_records, wanted, counter)
-    # 自动购买模式也要先处理登录快照里上一轮留下的命中装备，避免刷新前覆盖货架。
-    if isinstance(equipment_scheme, dict) and equipment_mode == "auto":
-        try:
-            bought, buy_errors = _buy_equipment_matches(
-                c, current_records, _equipment_matches_in_shelf(current_records, equipment_scheme))
-            equipment_bought += bought
-            errors.extend(buy_errors)
-        except UnknownEquipmentError as error:
-            return {"ok": False, "error": f"装备 StaticID={error.static_id} 不在图鉴数据中，无法判定是否为85级传说",
-                    "bought": counter, "boughtLines": [], "legendaryMatches": [],
-                    "detail": "装备筛选失败"}
-    note = ""
-    try:
-        res = c.call("StoreHandler.ResetRandomStore",
-                     c._auth_data({"StoreID": SECRET_STORE_ID, "IsUseGold": 0}))
-        records = [r for r in res.get("Records", []) if r.get("Store") == SECRET_STORE_ID]
-        if res.get("CostItems"):
-            note = "（注意：本次刷新产生了扣费）"
-    except GameMessage as m:
-        # 免费额度未恢复：服务器回明文 `CantReset`（2026-07-30 真机实测，不扣任何货币）。
-        # 正常情况下调度已按货架 LastResetTime+1h1s 闸门过，不该走到这里；真走到了说明
-        # 档期算早了或货架被游戏客户端刷过。当前货架已在刷新请求前检查，
-        # 因此这里只跳过刷新，不再重复使用缓存货架。
-        if "cantreset" in m.msg.replace(" ", "").lower():
-            pending_matches = []
-            if isinstance(equipment_scheme, dict) and equipment_mode == "display":
-                try:
-                    pending_matches = _equipment_matches_in_shelf(current_records, equipment_scheme)
-                except UnknownEquipmentError as error:
-                    return {"ok": False,
-                            "error": f"装备 StaticID={error.static_id} 不在图鉴数据中，无法判定是否为85级传说",
-                            "detail": "装备筛选失败"}
-            lines = []
-            if counter:
-                lines.append(f"购买 {_fmt_items(counter)}")
-            lines.extend(errors)
-            if counter or errors:
-                lines.append("免费刷新冷却中（服务器：CantReset），本轮跳过")
-            if pending_matches:
-                lines.append(f"当前货架命中 {len(pending_matches)} 件85级传说装备，等待查看")
-            return {
-                "ok": True,
-                "skipped": not bool(counter or errors),
-                "detail": "；".join(lines),
-                "lines": lines,
-                "equipmentMode": equipment_mode,
-                "legendaryMatches": pending_matches,
-                "legendaries": pending_matches,
-                "records": current_records,
-            }
-        raise
-
-    errors.extend(_buy_from_shelf(c, records, wanted, counter))
-
     legendary_matches = []
-    if isinstance(equipment_scheme, dict):
-        try:
+    records = secret_shop_records(state)
+    note = ""
+    refreshed = False
+
+    def buy_targets(shelf):
+        nonlocal equipment_bought
+        bought, buy_errors = _buy_from_shelf(
+            c, shelf, wanted, counter, guard, "auto",
+            auto_equipment=equipment_scheme if equipment_mode == "auto" else None)
+        equipment_bought += bought
+        errors.extend(buy_errors)
+
+    try:
+        buy_targets(records)
+        attempted = refresh_due and not guard.pending
+        if attempted:
+            task_step("免费刷新货架")
+            try:
+                res = c.call("StoreHandler.ResetRandomStore",
+                             c._auth_data({"StoreID": SECRET_STORE_ID, "IsUseGold": 0}))
+            except GameMessage as m:
+                # 游戏客户端可能已经刷新过。保留当前购买结果，避免重复购买。
+                if "cantreset" not in m.msg.replace(" ", "").lower():
+                    raise
+            else:
+                refreshed = True
+                guard.refresh()
+                records = [r for r in res.get("Records", []) if r.get("Store") == SECRET_STORE_ID]
+                if res.get("CostItems"):
+                    note = "（注意：本次刷新产生了扣费）"
+                buy_targets(records)
+
+        # 仅展示仍可手动购买的最终货架，索引必须和缓存的 records 一致。
+        if equipment_mode == "display" and isinstance(equipment_scheme, dict):
             legendary_matches = _equipment_matches_in_shelf(records, equipment_scheme)
-            if equipment_mode == "auto" and legendary_matches:
-                bought, buy_errors = _buy_equipment_matches(c, records, legendary_matches)
-                equipment_bought += bought
-                errors.extend(buy_errors)
-                # 自动购买后不再把同一批卡片显示为待处理。
-                legendary_matches = []
-        except UnknownEquipmentError as error:
-            return {"ok": False,
-                    "error": f"装备 StaticID={error.static_id} 不在图鉴数据中，无法判定是否为85级传说",
-                    "bought": counter, "boughtLines": [], "legendaryMatches": [], "records": records,
-                    "detail": "装备筛选失败"}
+    except UnknownEquipmentError as error:
+        return {"ok": False,
+                "error": f"装备 StaticID={error.static_id} 不在图鉴数据中，无法判定是否为85级传说",
+                "bought": counter, "boughtLines": [], "legendaryMatches": [], "records": records,
+                "detail": "装备筛选失败"}
 
     lines = []
     if counter:
-        lines.append(f"购买 {_fmt_items(counter)}{note}")
-    elif not errors:
+        action = "补购" if was_pending and not refreshed else "购买"
+        lines.append(f"{action} {_fmt_items(counter)}{note}")
+    elif refreshed and not guard.pending and not errors and not equipment_bought:
         lines.append(f"本次无可购买的目标道具{note}")
     lines.extend(errors)
     if equipment_bought:
-        lines.append(f"自动购买 {equipment_bought} 件85级传说装备")
+        lines.append(f"自动购买 {equipment_bought} 件85级传说装备{note if not counter else ''}")
+    hold = guard.view(state)
+    if hold:
+        lines.append(hold["message"])
+    elif was_pending and not lines:
+        lines.append("当前货架已无待购商品")
+    if attempted and not refreshed and lines:
+        lines.append("免费刷新冷却中（服务器：CantReset），本轮跳过")
     if legendary_matches:
         lines.append(f"命中 {len(legendary_matches)} 件85级传说装备，等待查看")
-    detail = "；".join(lines) if lines else "本次无可购买的目标道具"
-    return {"ok": True, "lines": lines, "detail": detail,
-            "records": records,
+    return {"ok": True, "skipped": not lines, "lines": lines, "detail": "；".join(lines),
+            "records": records, "refreshAttempted": attempted, "refreshed": refreshed, "hold": hold,
             "equipmentMode": equipment_mode, "legendaryMatches": legendary_matches,
             "legendaries": legendary_matches}
 
@@ -2699,19 +2710,23 @@ def task_abyss_auto(c: GameClient, params: dict | None = None) -> dict:
                         raise GameError("自动推关已中止")
                 elif seconds:
                     time.sleep(seconds)
-            game_now = game_clock.now_ms(c) / 1000
-            normalized = normalize_abyss_config(c.account_state or {}, scene_id, waves, now=game_now)
-            last_scene_id = scene_id
-            last_result = run_abyss_battle(c, {**params, **normalized})
-            if not last_result.get("ok"):
-                lines.append(f"{label}：战斗失败")
-                return finish(False, f"自动推关已停止：{label}挑战失败，已通关 {len(completed)} 关")
-            scene = next((row for row in abyss_scenes(c.account_state or {}, now=game_now)
-                          if row["id"] == scene_id), None)
-            if not scene or not scene["cleared"]:
-                raise GameError(f"未确认{label}的通关结算")
-            completed.append(scene_id)
-            lines.append(f"{label}：已通关")
+            with params.get("_stage_turn", nullcontext)():
+                task_step("准备战斗", stage=label)
+                game_now = game_clock.now_ms(c) / 1000
+                normalized = normalize_abyss_config(c.account_state or {}, scene_id, waves, now=game_now)
+                last_scene_id = scene_id
+                last_result = run_abyss_battle(c, {**params, **normalized})
+                if not last_result.get("ok"):
+                    lines.append(f"{label}：战斗失败")
+                    return finish(False, f"自动推关已停止：{label}挑战失败，已通关 {len(completed)} 关")
+                scene = next((row for row in abyss_scenes(c.account_state or {}, now=game_now)
+                              if row["id"] == scene_id), None)
+                if not scene or not scene["cleared"]:
+                    raise GameError(f"未确认{label}的通关结算")
+                completed.append(scene_id)
+                lines.append(f"{label}：已通关")
+        except WaitCancelled as error:
+            return finish(False, f"{error}，已通关 {len(completed)} 关")
         except GameError as error:
             detail = (f"自动推关已中止，已通关 {len(completed)} 关" if cancel is not None and cancel.is_set()
                       else f"自动推关已停止：{label}，{error}")
@@ -2807,7 +2822,11 @@ def task_free_summon(c: GameClient, params=None, runtime: dict | None = None) ->
             return {"ok": False, "detail": f"免费招募失败：{error.msg}", "lines": lines,
                     "raw": [*responses, error.msg]}
         except Exception as error:
-            return {"ok": False, "detail": f"免费招募结果未确认：{error}，等待登录同步刷新",
+            detail = failure_message("免费招募结果未确认", error) + "，等待登录同步刷新"
+            # 有前一批掉落时前端只显示 lines，保留本批的异常提示。
+            if lines:
+                lines.append(detail)
+            return {"ok": False, "detail": detail,
                     "lines": lines, "raw": responses, "retryManaged": True}
         responses.append(res)
         try:
@@ -3266,37 +3285,44 @@ def activity_scenes(state: dict, *, now_ms=None) -> list[dict]:
     return out
 
 
-def _support_captain(entry: dict) -> dict | None:
-    """从助战列表条目里取 SupportJob=="Captain"(队长)的角色，无则 None。"""
-    for rd in entry.get("RoleDataList", []):
-        if rd.get("SupportJob") == "Captain":
-            return rd
-    return None
+def _support_role(entry: dict) -> dict | None:
+    """展示、收藏和出战共用同一选择。优先队长，否则取服务端顺序中的首个有效栏位。"""
+    if not isinstance(entry, dict):
+        return None
+    first = None
+    for slot in entry.get("RoleDataList") or ():
+        if not isinstance(slot, dict) or not slot.get("SupportJob"):
+            continue
+        role = slot.get("Role")
+        if not isinstance(role, dict) or not role.get("StaticID"):
+            continue
+        if slot["SupportJob"] == "Captain":
+            return slot
+        if first is None:
+            first = slot
+    return first
 
 
 # 助战成员 PlayerInfo 只保留这些字段(照抓包 Support.PlayerRoleData.PlayerInfo)。
 _SUPPORT_PINFO_KEYS = ["Name", "CUID", "LV", "Dialog", "Frame", "LeaderSID",
-                       "LoginTime", "CreateTime"]
+                       "LoginTime", "CreateTime", "GuildSubInfo"]
 
 
 def support_brief(entry: dict) -> dict | None:
-    """助战条目 -> 前端展示用精简项，无队长/无 CUID 则 None。
-
-    {cuid, name, hero:{id,name,level,star,imprint}}。助战列表和收藏夹共用，
-    保证两边卡片长得一样(avatar/grade 由 appcore 补，见 activity_supports)。
-    """
-    cap = _support_captain(entry)
-    if cap is None:
+    """推荐、名片和收藏共用的助战卡片，头像与潜能字形由 appcore 补上。"""
+    slot = _support_role(entry)
+    if slot is None:
         return None
-    pi = entry.get("PlayerInfo", {})
-    cuid = pi.get("CUID")
-    if cuid is None:
+    pi = entry.get("PlayerInfo")
+    cuid = pi.get("CUID") if isinstance(pi, dict) else None
+    if not cuid:
         return None
-    role = cap.get("Role", {})
+    role = slot["Role"]
     hid = str(role.get("StaticID", ""))
     return {
         "cuid": cuid,
         "name": pi.get("Name") or "",
+        "isFriend": bool(entry.get("IsFriend")),
         "hero": {
             "id": hid,
             "name": item_name(hid),
@@ -3308,51 +3334,72 @@ def support_brief(entry: dict) -> dict | None:
 
 
 def trim_support_entry(entry: dict) -> dict:
-    """裁剪助战条目供收藏夹持久化：只留 PlayerInfo(8字段) + 队长一个职业。
-
-    整条含 7 个职业时 8~28KB，只留队长约 4KB。结构与原始条目同构，
-    所以 _build_support 能直接吃裁剪后的条目，无需特殊分支。
-    """
-    cap = _support_captain(entry)
-    if cap is None:
-        raise GameError("该助战成员没有队长(Captain)角色，无法收藏")
-    pi = entry.get("PlayerInfo", {})
+    """收藏与名片缓存只留玩家简介和实际出战的一个职业，兼容旧队长快照。"""
+    slot = _support_role(entry)
+    if slot is None:
+        raise GameError("该玩家未设置可用的助战角色")
+    pi = entry.get("PlayerInfo") or {}
     return {
         "IsFriend": 1 if entry.get("IsFriend") else 0,
         "PlayerInfo": {k: pi[k] for k in _SUPPORT_PINFO_KEYS if k in pi},
-        "RoleDataList": [cap],
+        "RoleDataList": [slot],
     }
 
 
 def query_support_friends(c: GameClient) -> tuple[list[dict], dict]:
-    """拉取战斗助战列表，只留好友(IsFriend==true)且有队长(Captain)角色的。
-
-    返回 (精简列表 供前端展示, 原始条目缓存 cuid->entry 供构建 payload)。
-    """
+    """战斗推荐同时包含好友和非好友。名片查询独立缓存，不受此列表轮换影响。"""
     res = c.call("SupportFriendHandler.QueryBattleSupportDataList", c._auth_data())
     friends = []
     raw: dict = {}
-    for entry in res.get("Datas", []):
-        if not entry.get("IsFriend"):
-            continue
+    own = str(((c.account_state or {}).get("Info") or {}).get("CUID"))
+    for entry in res.get("Datas") or ():
         brief = support_brief(entry)
-        if brief is None:
+        if brief is None or str(brief["cuid"]) == own or str(brief["cuid"]) in raw:
             continue
         friends.append(brief)
-        raw[str(brief["cuid"])] = entry
+        raw[str(brief["cuid"])] = trim_support_entry(entry)
     return friends, raw
 
 
-def _build_support(entry: dict) -> dict:
-    """把助战列表里某好友的队长(Captain)角色拼成 FinishScene 的 Support 对象。
+def query_support_players(c: GameClient, name: str | None = None) -> dict[str, dict]:
+    """好友名单和昵称搜索只返回账号简介，LeaderSID 仅用于显示账号头像。"""
+    if name is None:
+        res = c.call("FriendHandler.QueryFriendContainer", c._auth_data({"Type": "FriendList"}))
+    else:
+        res = c.call("FriendHandler.SearchFriendList", c._auth_data({"Name": name}))
+    # 实抓空名单只返回 Utc。拒绝异常回包，避免把请求失败当成全员已删除。
+    if not isinstance(res, dict) or (name is None and "FriendInfos" not in res and set(res) != {"Utc"}):
+        raise GameError("好友列表加载失败，请重试")
+    infos = res.get("FriendInfos", [])
+    if not isinstance(infos, list):
+        raise GameError("玩家列表数据异常，请重试")
+    own = str(((c.account_state or {}).get("Info") or {}).get("CUID"))
+    players = {}
+    for pi in infos:
+        if not isinstance(pi, dict) or not pi.get("CUID"):
+            raise GameError("玩家资料不完整，请重试")
+        cuid = str(pi["CUID"])
+        if cuid != own:
+            players[cuid] = {"cuid": cuid, "name": pi.get("Name") or "", "leader": pi.get("LeaderSID")}
+    return players
 
-    结构照抓包: {PlayerRoleData:{PlayerInfo(裁剪), RoleData(_to_send_format)},
-                 IsFriend, Job:"Captain", IsNPC:0}。
-    """
-    cap = _support_captain(entry)
-    if cap is None:
-        raise GameError("该助战成员没有队长(Captain)角色")
-    role = cap.get("Role", {})
+
+def query_support_card(c: GameClient, cuid: str, friends: dict) -> dict:
+    """名片即使是正式好友也返回 IsFriend=false，关系以该账号的好友名单为准。"""
+    res = c.call("AccountHandler.QueryPlayerCardData", c._auth_data({"CUID": int(cuid)}))
+    entry = res.get("BattleSupportData") if isinstance(res, dict) else None
+    pi = entry.get("PlayerInfo") if isinstance(entry, dict) else None
+    if not isinstance(pi, dict) or str(pi.get("CUID")) != cuid:
+        raise GameError("未找到该 UID 对应的玩家")
+    return trim_support_entry({**entry, "IsFriend": cuid in friends})
+
+
+def _build_support(entry: dict) -> dict:
+    """保留实际选中栏位的职业，普通关与房间战共用。"""
+    slot = _support_role(entry)
+    if slot is None:
+        raise GameError("该玩家未设置可用的助战角色")
+    role = slot["Role"]
     pi = entry.get("PlayerInfo", {})
     player_info = {k: _to_send_format(pi[k]) for k in _SUPPORT_PINFO_KEYS if k in pi}
     return {
@@ -3361,7 +3408,7 @@ def _build_support(entry: dict) -> dict:
             "RoleData": _to_send_format(role),
         },
         "IsFriend": 1 if entry.get("IsFriend") else 0,
-        "Job": cap.get("SupportJob", "Captain"),
+        "Job": slot["SupportJob"],
         "IsNPC": 0,
     }
 
@@ -3730,7 +3777,7 @@ def arena_sweep_once(c: GameClient, n: int, team_id: str) -> dict:
     except TaskDeferred:
         raise
     except Exception as error:
-        return wait_for_login(f"领券结果无法确认：{error}")
+        return wait_for_login(failure_message("领券结果无法确认", error))
     log_id = chk.get("LogID") if isinstance(chk, dict) else None
     if not log_id:
         return wait_for_login("领券结果无法确认：未取到战斗编号(LogID)")
@@ -3742,7 +3789,7 @@ def arena_sweep_once(c: GameClient, n: int, team_id: str) -> dict:
     except GameMessage as m:
         return wait_for_login(m.msg)
     except Exception as error:
-        return wait_for_login(f"结算结果无法确认：{error}")
+        return wait_for_login(failure_message("结算结果无法确认", error))
 
     info = res.get("NPCInfo") if isinstance(res, dict) else None
     if not isinstance(info, dict) or "IsWin" not in res:
@@ -3839,7 +3886,7 @@ def task_arena_npc(c: GameClient, params: dict | None = None,
             raise
         except Exception as e:
             # 配置或网络异常也归入当前 NPC，避免整任务退避阻挡其它已到期 NPC。
-            r = {"ok": False, "detail": str(e)}
+            r = {"ok": False, "detail": network_error_message(e, "挑战失败") or str(e)}
         if r.get("waitingForLogin"):
             fail_count += 1
             waiting_map[sid] = True
@@ -3903,7 +3950,7 @@ def task_friend_support(c: GameClient, _params=None, runtime: dict | None = None
         except TaskDeferred:
             raise
         except Exception as error:
-            return {"ok": False, "detail": f"查询助战奖励档期失败：{error}"}
+            return {"ok": False, "detail": failure_message("查询助战奖励档期失败", error)}
         deadline = _support_reward_time(response)
         if deadline is None:
             return {"ok": False, "detail": "助战奖励档期响应异常"}
@@ -3916,7 +3963,7 @@ def task_friend_support(c: GameClient, _params=None, runtime: dict | None = None
     except TaskDeferred:
         raise
     except Exception as error:
-        return {"ok": False, "detail": f"助战奖励领取未确认：{error}，重试前将重新查询档期"}
+        return {"ok": False, "detail": failure_message("助战奖励领取未确认", error) + "，重试前将重新查询档期"}
     info = response.get("SupportInfo") if isinstance(response, dict) else None
     drop = response.get("Drop") if isinstance(response, dict) else None
     rewards: dict = {}
@@ -3954,7 +4001,7 @@ def _query_redeem_mail(c: GameClient, code: str, *,
         except TaskDeferred:
             raise
         except Exception as error:
-            return None, f"邮件查询失败（{type(error).__name__}）"
+            return None, network_error_message(error, "邮件查询失败") or f"邮件查询失败（{type(error).__name__}）"
         for mail in mails:
             if (mail.get("StaticID") == "RedemptionSuccessful"
                     and mail.get("MailSource") == code):
@@ -3977,9 +4024,16 @@ def task_redeem_codes(client: GameClient, params: dict | None = None,
     if time.time() < ((runtime or {}).get("nextRetryAt") or 0):
         return {"ok": True, "skipped": True, "detail": "尚未到下次兑换检查时间"}
     state = redeem_codes.get_state()
-    codes = state.get("codes") or []
+    codes = list(state.get("codes") or [])
+    # 已由游戏受理但邮件尚未确认的码可能已过期或从公共列表移除。
+    # 保留原来的邮件查询重试，绝不再次提交兑换。
+    current = {entry["code"] for entry in codes}
+    codes.extend({"code": code} for code, record in account_codes.items()
+                 if code not in current and record.get("serverAccepted") and record["status"] == "pending")
+    checked_revision = state.get("revision", 0)
     if not codes:
-        return {"ok": True, "skipped": True, "detail": "当前没有可兑换码"}
+        return {"ok": True, "skipped": True, "checkedRevision": checked_revision,
+                "detail": "当前没有可兑换码"}
     lines: list[str] = []
 
     def report(detail: str, ok: bool = True) -> None:
@@ -4033,9 +4087,10 @@ def task_redeem_codes(client: GameClient, params: dict | None = None,
             except TaskDeferred:
                 raise
             except Exception as error:
+                message = network_error_message(error, "兑换请求失败") or f"兑换请求失败（{type(error).__name__}）"
                 record.update({"status": "pending", "errorReason": "transient",
                                "updatedAt": datetime.now(timezone.utc).isoformat(),
-                               "message": f"兑换请求失败（{type(error).__name__}）"})
+                               "message": message})
                 report(f"{code}：{record['message']}", ok=False)
                 retryable = True
                 time.sleep(0.5)
@@ -4065,6 +4120,7 @@ def task_redeem_codes(client: GameClient, params: dict | None = None,
                else f"{code}：获得 {detail}（发送至邮箱）")
         time.sleep(0.5)
     return {"ok": not retryable, "retryable": retryable, "skipped": not lines,
+            "checkedRevision": checked_revision,
             "detail": "；".join(lines) if lines else "当前兑换码均已处理",
             "lines": lines, "liveLogged": emit is not None}
 
@@ -4111,7 +4167,7 @@ TASKS: dict[str, dict] = {
     },
     "shop_free": {
         "name": "秘密商店刷新(免费)", "desc": "每小时用免费额度刷新，按配置购买目标道具或显示装备",
-        "fn": task_shop_free, "kind": "toggle", "wantsBuyTargets": True,
+        "fn": task_shop_free, "kind": "toggle", "wantsBuyTargets": True, "wantsRuntime": True,
     },
     # needsFreshState：判定只看账号快照里的"每日重置"字段（同步器补充 / 免费额度），
     # 而快照只在 bootstrap 时刷新 —— 后台调度据此每天在重置后重登一次，否则挂机过夜后
@@ -4151,12 +4207,12 @@ TASKS: dict[str, dict] = {
         "wantsRuntime": True, "streamsResults": True,
     },
     "redeem_code": {
-        "name": "兑换码领取", "desc": "自动抓取并兑换最新兑换码奖励",
+        "name": "兑换码领取", "desc": "自动领取最新兑换码奖励",
         "fn": task_redeem_codes, "kind": "toggle", "wantsRuntime": True, "ui": "redeem_code",
         "streamsResults": True,
     },
     "claim_mail": {
-        "name": "一键领邮件", "desc": "领取邮箱内所有未领奖励",
+        "name": "邮件领取", "desc": "单封或一键领取邮件奖励",
         "fn": task_claim_mail, "kind": "manual", "ui": "mail",
     },
     "store_buy": {
@@ -4172,7 +4228,7 @@ TASKS: dict[str, dict] = {
         "kind": "manual", "ui": "starshop",
     },
     "customized_equip": {
-        "name": "装备活动刷新", "desc": "自选套装、部位与主属性，按筛选方案刷新副属性",
+        "name": "装备制作活动", "desc": "定制 85 级传说装备",
         "kind": "manual", "ui": "customizedequip",
     },
     "hunt_sweep": {
@@ -4213,7 +4269,7 @@ def run_task(client: GameClient, task_id: str, params: dict | None = None,
         if meta.get("streamsResults"):
             return fn(client, params, runtime if runtime is not None else {}, on_partial)
         return fn(client, params, runtime if runtime is not None else {})
-    # 只给接受第二个形参的任务传参（shop 系列）
+    # 只给接受第二个形参的任务传参。
     if len(inspect.signature(fn).parameters) >= 2:
         return fn(client, params)
     return fn(client)
@@ -4230,11 +4286,12 @@ def run_auto_tasks(client: GameClient,
         if should_stop is not None and should_stop():
             break
         try:
+            task_step(name=t["name"])
             r = run_task(client, tid)
         except TaskDeferred:
             break
         except Exception as e:
-            r = {"ok": False, "detail": str(e)}
+            r = {"ok": False, "detail": network_error_message(e, "执行失败") or str(e)}
         result = {"id": tid, "name": t["name"], **r}
         results.append(result)
         if on_result is not None:
@@ -4267,7 +4324,7 @@ def run_toggle_tasks(client: GameClient, task_ids: list[str], params: dict | Non
         except TaskDeferred as error:
             r = {"ok": True, "skipped": True, "deferred": True, "detail": str(error)}
         except Exception as e:
-            r = {"ok": False, "detail": str(e)}
+            r = {"ok": False, "detail": network_error_message(e, "执行失败") or str(e)}
         results.append({"id": tid, "name": t["name"], **r})
     return results
 

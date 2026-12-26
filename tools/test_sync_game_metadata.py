@@ -74,6 +74,17 @@ class GameMetadataTests(unittest.TestCase):
         self.write_json(self.data.parent / "资料_原始/manifest.json", {"schema_version": "2.0-raw", "characters": [{"id": "H105"}], "tables": raw_tables})
         self.write_json(self.source / "文本/文本提取报告.json", {"catalog": "tools/work/catalog/catalog_test-current.json", "catalog_build_hash": "original-catalog", "static_table_details": details, "chs_merge": {"final_sha256": metadata.sha256(self.source / "文本/本地化/loc_CHS_FINAL.json")}, "verification_errors": []})
 
+    def test_only_missing_summon_titles_fall_back_to_official_cht(self):
+        rows = [{"Store": "Summon", "Name": key} for key in ("current", "new", "absent")]
+        rows.append({"Store": "Gift", "Name": "gift"})
+        chs = {"current": "组合招募"}
+        self.assertEqual(metadata.summon_localization(self.source, rows, chs), chs)
+        self.write_json(self.source / "文本/本地化/loc_CHT.json",
+                        {"current": "組合招募", "new": "【強化精選】組合招募", "gift": "禮包"})
+        self.assertEqual(metadata.summon_localization(self.source, rows, chs),
+                         {"current": "组合招募", "new": "【強化精選】組合招募"})
+        self.assertEqual(chs, {"current": "组合招募"})
+
     def test_official_level_and_identity_replace_legacy_metadata(self):
         outputs, report = metadata.build_metadata(self.source, previous_root=self.previous)
         self.assertEqual(outputs[metadata.GAME_CONFIG_PATH]["itemRecoverySeconds"], {"3": 300, "4": 3600})

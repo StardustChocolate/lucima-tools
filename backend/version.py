@@ -5,13 +5,14 @@
   - 前端  `/api/config` 下发 `version` → 关于页版本徽章（app.js 注入，HTML 不写死）
   - Android  `app/build.gradle.kts` 构建时正则读取本文件 →
              `versionName` = 本值，`versionCode` = 主*10000+次*100+修订（单调递增）
+  - iOS  `ios/build_client.py` 使用本值生成三段式版本号与构建号
 
 ⚠️ 不要在这里 import 项目内其它模块：Gradle 只做正则匹配、不执行 Python，
    保持本文件是"一个字符串常量"最省事；同时 config.py 也依赖它无副作用。
 """
 from __future__ import annotations
 
-APP_VERSION = "1.3.8"
+APP_VERSION = "1.4.0"
 
 # 版本号三段（Android versionCode 用；非法格式时回退 0，避免构建期炸掉）
 def version_tuple() -> tuple[int, int, int]:

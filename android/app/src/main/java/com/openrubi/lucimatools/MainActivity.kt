@@ -119,6 +119,8 @@ class MainActivity : AppCompatActivity() {
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true          // localStorage（主题/购买目标等）
+            // 本地登录动画在点击后 6 秒才切到循环片，退场音效也由登录结果触发。
+            mediaPlaybackRequiresUserGesture = false
             cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
         }
         webView.addJavascriptInterface(UpdateBridge(), "LucimaUpdate")

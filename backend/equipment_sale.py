@@ -3,10 +3,13 @@ from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 import hashlib
+import threading
+import uuid
 
 from . import runtime_data
 from .chip_craft import reserve_counts
 from .game_client import GameError, GameMessage
+from .logutil import failure_message
 
 LEVEL_STARTS = (1, 29, 43, 58, 72, 85, 86)
 ENHANCE_STARTS = (0, 1, 10, 13)
@@ -14,6 +17,8 @@ PRICE_HALVES = (2, 3, 4, 6, 10)
 SALE_BATCH_SIZE = 200
 POWDER = dict(Weapon='EC14', Head='EC24', Body='EC34', Necklace='EC44', Ring='EC54', Shoes='EC64')
 _active_batch = ContextVar('equipment_drop_batch', default=None)
+# 只保护批次登记和收集中标记。持有时不等待账号锁，也不进行网络请求。
+_batches_lock = threading.Lock()
 
 
 def build_catalog(equipment, items, costs):
@@ -66,13 +71,16 @@ def equipment_id(row):
     return value if isinstance(value, str) and value else None
 
 
-def merge_settlement(state, settlement):
+def merge_settlement(state, settlement, *, changed=None):
     costs = {equipment_id(e.get('Equipment')) for e in settlement.get('CostItems') or [] if isinstance(e, dict)}
     costs.discard(None)
     drops = {equipment_id(e.get('Equipment')): e['Equipment'] for e in
              (settlement.get('Drop') or {}).get('Items') or [] if isinstance(e, dict) and equipment_id(e.get('Equipment'))}
     if not costs and not drops:
         return False
+    if changed is not None:
+        changed.update(costs)
+        changed.update(drops)
     container = state.setdefault('EquipmentContainer', {})
     inventory = [row for row in container.get('Datas') or [] if equipment_id(row) not in costs]
     existing = {equipment_id(row) for row in inventory}
@@ -163,7 +171,7 @@ def sell(client, items):
             pending.difference_update(ids)
             raise GameError(f'已分解 {sold} 件，本批失败：{error}') from error
         except Exception as error:
-            raise GameError(f'已分解 {sold} 件，本批结果待登录同步：{error}') from error
+            raise GameError(failure_message(f'已分解 {sold} 件，本批结果待登录同步', error)) from error
         confirmed = {equipment_id(e.get('Equipment')) for e in response.get('CostItems') or [] if isinstance(e, dict)}
         confirmed.intersection_update(ids)
         sold += len(confirmed)
@@ -174,12 +182,17 @@ def sell(client, items):
 
 
 class DropBatch:
-    def __init__(self, rule):
+    def __init__(self, rule, *, revision=None):
         self.groups = normalize(rule)
         self.ids = set()
+        self.revision = revision
+        self.collecting = False
+
+    def current(self, account):
+        return self.revision is None or self.revision == account.state_revision
 
     def finish(self, account):
-        if not self.ids:
+        if not self.ids or not self.current(account):
             return
         matches = candidates(account.client, self.groups, self.ids)
         self.ids.clear()
@@ -194,22 +207,53 @@ class DropBatch:
         account.push_log({'id': 'equipment_sale', 'name': '装备自动分解', 'ok': ok, 'detail': detail}, '')
 
 
+def start_batch(account, rule):
+    batch = DropBatch(rule, revision=getattr(account, "state_revision", None))
+    key = uuid.uuid4().hex
+    with _batches_lock:
+        account.sale_batches[key] = batch
+    return key
+
+
+def take_batch(account, key):
+    """空批次可以立即撤销。若最后一场还在结算，须在账号锁内等待并处理掉落。"""
+    with _batches_lock:
+        batch = account.sale_batches.pop(key, None)
+        if batch and (batch.collecting or batch.ids):
+            return batch
+    return None
+
+
 @contextmanager
-def collect_drops(account, rule=None, batch_id=None):
-    """The caller holds account.lock across collection and final settlement."""
-    batch = None
-    if batch_id is not None:
-        batch = account.sale_batches.get(batch_id) if isinstance(batch_id, str) else None
-        if batch is None:
-            raise GameError('本轮装备分解已结束，请重新开始任务')
-    elif rule is not None:
-        batch = DropBatch(rule)
+def capture_drops(batch):
+    """只收集当前执行上下文的掉落，批次可跨多次账号锁。"""
     handle = _active_batch.set(batch)
     try:
         yield
     finally:
         _active_batch.reset(handle)
-        if batch is not None and batch_id is None:
+
+
+@contextmanager
+def collect_drops(account, rule=None, batch_id=None):
+    """The caller holds account.lock across collection and final settlement."""
+    batch = None
+    if batch_id is not None:
+        with _batches_lock:
+            batch = account.sale_batches.get(batch_id) if isinstance(batch_id, str) else None
+            if batch is None or not batch.current(account):
+                raise GameError('本轮装备分解已结束，请重新开始任务')
+            batch.collecting = True
+    elif rule is not None:
+        batch = DropBatch(rule)
+    try:
+        with capture_drops(batch):
+            yield
+    finally:
+        if batch_id is not None:
+            with _batches_lock:
+                batch.collecting = False
+        elif batch is not None:
             batch.finish(account)
 
 

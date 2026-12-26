@@ -16,7 +16,7 @@ import shutil
 from collections.abc import Iterable
 from pathlib import Path
 
-from encyclopedia_catalog import HERO_ID, load_character_records
+from encyclopedia_catalog import DEFAULT_ARK2_ROOT, HERO_ID, load_character_records
 
 
 ICON_SPRITE = re.compile(r"Icon_Skill_[A-Za-z0-9_]+\Z")
@@ -230,7 +230,7 @@ def stage_resources(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ark2-root", type=Path, default=Path(r"E:\Project\ark2"))
+    parser.add_argument("--ark2-root", type=Path, default=DEFAULT_ARK2_ROOT)
     parser.add_argument(
         "--output", type=Path,
         default=Path(__file__).resolve().parents[1] / "build" / "encyclopedia-resources",

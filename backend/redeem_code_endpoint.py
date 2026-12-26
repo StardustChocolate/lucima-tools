@@ -4,7 +4,15 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
+
+
+DEFAULT_API_URL = "https://api.openrubi.com/redeem-codes"
+# Older installations may still bundle one of these retired public routes.
+_RETIRED_API_URLS = {
+    "https://www.openrubi.com/api/redeem-codes",
+    "https://api.openrubi.com/api/redeem-codes",
+}
 
 
 def _url(value: object) -> str:
@@ -44,11 +52,11 @@ def _read_url(filename: str, field: str) -> str:
 
 
 def api_url() -> str:
-    """Dedicated configuration takes priority over the existing update host."""
-    explicit = _url(os.environ.get("LUCIMA_REDEEM_CODES_URL", "")) \
-        or _read_url("redeem-codes-endpoint.json", "apiUrl")
-    if explicit:
-        return explicit
-    update = _url(os.environ.get("LUCIMA_UPDATE_URL", "")) \
-        or _read_url("update-endpoint.json", "manifestUrl")
-    return urljoin(update, "/api/redeem-codes") if update else ""
+    """The public code service is independent of the software update host."""
+    override = _url(os.environ.get("LUCIMA_REDEEM_CODES_URL", ""))
+    if override:
+        return override
+    configured = _read_url("redeem-codes-endpoint.json", "apiUrl")
+    if not configured or configured.rstrip("/") in _RETIRED_API_URLS:
+        return DEFAULT_API_URL
+    return configured

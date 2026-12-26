@@ -13,7 +13,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from encyclopedia_catalog import load_character_records
+from encyclopedia_catalog import DEFAULT_ARK2_ROOT, load_character_records
 
 
 ELEMENT_LABELS = {
@@ -326,7 +326,7 @@ def build_bundle(ark2_root: Path, output_root: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ark2-root", type=Path, default=Path(r"E:\Project\ark2"))
+    parser.add_argument("--ark2-root", type=Path, default=DEFAULT_ARK2_ROOT)
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1] / "build/encyclopedia-bundle/encyclopedia")
     args = parser.parse_args()
     build_bundle(args.ark2_root, args.output)

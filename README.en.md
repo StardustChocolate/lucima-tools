@@ -11,6 +11,7 @@
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB.svg?style=flat-square&logo=python&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4.svg?style=flat-square&logo=windows11&logoColor=white)
 ![Android](https://img.shields.io/badge/Android-7.0%2B-3DDC84.svg?style=flat-square&logo=android&logoColor=white)
+![iOS](https://img.shields.io/badge/iOS-15%2B-222222.svg?style=flat-square&logo=apple&logoColor=white)
 [![License: GPL v3](https://img.shields.io/badge/License-GPL%20v3-blue.svg?style=flat-square)](LICENSE)
 [![QQ Group](https://img.shields.io/badge/QQ%20Group-1032070842-5865F2.svg?style=flat-square)](https://qm.qq.com/q/YsvXane7Wq)
 [![Discord](https://img.shields.io/badge/Discord-NnTce6zvKY-5865F2.svg?style=flat-square&logo=discord&logoColor=white)](https://discord.com/invite/NnTce6zvKY)
@@ -53,10 +54,13 @@ LucimaTools is an open-source project built to reduce the daily grind for *Ark R
 
 ## Quick Start
 
-Download the [release for your platform](https://github.com/StardustChocolate/lucima-tools/releases) and run it directly.
+Download the [release for your platform](https://github.com/StardustChocolate/lucima-tools/releases).
+On ARM64 devices running iOS 15 or later, sign the IPA and all embedded frameworks before installing.
+Keep the same signing identity and bundle ID for upgrades. The optional quiet surf loop in background
+settings is off by default. It can increase battery use, and iOS may still suspend the app.
 
 Your password is used only to obtain a login token and is never stored on disk. The token is
-protected by Windows DPAPI or Android Keystore.
+protected by Windows DPAPI, Android Keystore, or iOS Keychain.
 
 ### Developer Build
 
@@ -71,13 +75,16 @@ python -m pip install -r requirements.txt
 **Local development**: Run `.\start.bat` and open <http://127.0.0.1:27843> in your browser.
 Alternatively, run `python -m desktop.run` to launch the desktop window (requires Edge / WebView2).
 
-**Test builds**: Windows packaging requires PyInstaller. Android builds also require JDK 17 and the Android SDK (API 34).
+Windows packaging requires PyInstaller. Android builds require JDK 17 and the Android SDK (API 34).
+Building the iOS app on Windows x64 requires Pillow. The first build downloads and verifies the compiler and Python runtime.
 
 ```powershell
 python -m pip install pyinstaller==6.20.0  # Windows packaging only
+python -m pip install Pillow==12.2.0      # iOS packaging
 .\build-debug.bat win                     # Windows ZIP
 .\build-debug.bat android                 # Android APK
-.\build-debug.bat all                     # Both platforms
+.\build-debug.bat ios                     # Unsigned iOS IPA
+.\build-debug.bat all                     # All three platforms (default)
 ```
 
 Test packages are saved to `debug/<version>/` and do not connect to the production update service.

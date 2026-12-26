@@ -45,11 +45,15 @@ class MainStoryTests(unittest.TestCase):
 
         account = SimpleNamespace(email="main-story-support-fixture", client=self.client,
                                   support_cache=cache, lock=RefreshOnLock())
+        def run_first_stage(*args, stage_turn, **kwargs):
+            with stage_turn():
+                return {"ok": True}
+
         with (
             patch.object(appcore, "_require", return_value=account),
             patch.object(appcore, "_status_snapshot", return_value={}),
             patch.object(appcore.config, "load_support_favs", return_value={"42": saved}),
-            patch.object(main_story, "run", return_value={"ok": True}) as run,
+            patch.object(main_story, "run", side_effect=run_first_stage) as run,
         ):
             appcore.main_story_run(account.email, "T", "42")
             self.assertIs(run.call_args.args[2], saved)
@@ -336,7 +340,7 @@ class MainStoryTests(unittest.TestCase):
     def test_same_account_run_is_rejected_and_cancel_targets_active_session(self):
         account = SimpleNamespace(email="main-story-fixture", lock=Lock(), client=self.client, push_log=Mock())
 
-        def active_run(client, team_id, entry, *, include_side, replay_incomplete, cancel_event, on_clear, on_progress, on_stage):
+        def active_run(client, team_id, entry, *, include_side, replay_incomplete, cancel_event, on_clear, on_progress, on_stage, stage_turn):
             self.assertFalse(include_side)
             self.assertFalse(replay_incomplete)
             stage = {"id": "1_6_4", "name": "第 1 部 · 6-4", "serverBattle": True, "replay": False}

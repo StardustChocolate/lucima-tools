@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from . import runtime_data as resources
 
+from contextlib import nullcontext
 from copy import deepcopy
-import random
 import re
 import time
 import uuid
@@ -13,6 +13,8 @@ from . import config
 from . import game_clock
 from .abyss_state import metadata
 from .game_client import GameError, GameMessage
+from .logutil import network_error_message
+from .task_state import task_step, WaitCancelled
 from .game_data import activity_open, enabled
 
 
@@ -147,46 +149,49 @@ def finish_once(client, info: dict, scene: dict) -> dict:
 
 @resources.pinned
 def run(client, family: str, team_id: str, support_entry=None, *, cancel_event, on_progress=None,
-        on_partial=None) -> dict:
+        on_partial=None, stage_turn=nullcontext) -> dict:
     from .tasks import _build_support
     from .abyss_battle import run_activity_battle
-    state = client.account_state
     if not re.fullmatch(r"BH\d+", family or ""):
         raise GameError("请选择当前活动")
-    pending = getattr(client, "_activity_pending", None)
-    if pending and pending[0] is state:
-        raise GameError(f"关卡 {pending[1]} 结果未确认，等待登录同步刷新")
-    now = game_clock.now_ms(client) / 1000
-    initial = scenes(state, family, now=now)
-    if not initial:
-        raise GameError("当前活动没有开放的关卡")
     support = _build_support(support_entry) if support_entry else None
-    # Validate all open stage references before spending resources on the first one.
-    for stage in initial:
-        if not stage["cleared"]:
-            validate_scene(stage["id"])
     completed, lines, current = [], [], ""
-    progress = {"family": family, "sceneId": "", "total": len(initial),
-                "completed": sum(stage["cleared"] for stage in initial)}
+    progress = {"family": family, "sceneId": ""}
 
     def publish(**extra):
         now = game_clock.now_ms(client) / 1000
-        live = scenes(state, family, now=now)
+        live = scenes(client.account_state, family, now=now)
         progress.update(sceneId=current, total=len(live), completed=sum(s["cleared"] for s in live), **extra)
         if on_progress:
             on_progress(deepcopy(progress))
 
     def result(ok, detail):
-        publish(detail=detail, battle=None)
+        if on_progress:
+            on_progress({**progress, "detail": detail, "battle": None})
         return {"ok": ok, "detail": detail, "lines": lines, "completedScenes": completed,
                 "lastSceneId": current}
 
-    publish(detail="准备推关")
-    while True:
+    def run_one():
+        nonlocal current
         if cancel_event.is_set():
             return result(False, "自动推关已停止")
+        state = client.account_state
+        # 主线与活动共用待确认标记。其他任务可能在两关之间留下尚未确认的结算。
+        pending = getattr(client, "_activity_pending", None)
+        if pending and pending[0] is state:
+            detail = f"关卡 {pending[1]} 结果未确认，等待登录同步刷新"
+            if not completed:
+                raise GameError(detail)
+            return result(False, detail)
         now = game_clock.now_ms(client) / 1000
         live = scenes(state, family, now=now)
+        if not completed:
+            if not live:
+                raise GameError("当前活动没有开放的关卡")
+            for stage in live:
+                if not stage["cleared"]:
+                    validate_scene(stage["id"])
+            publish(detail="准备推关")
         if not live:
             return result(False, "活动已结束，自动推关已停止")
         todo = [stage for stage in live if not stage["cleared"]]
@@ -205,6 +210,7 @@ def run(client, family: str, team_id: str, support_entry=None, *, cancel_event, 
         if scene.get("EnterCost"):
             return result(False, "此关卡有额外入场消耗，暂不支持自动推关")
         info = start_info(state, current, team_id, support, now=game_clock.now_ms(client) / 1000)
+        task_step("准备战斗" if stage["serverBattle"] else "等待结算", stage=stage["name"])
         publish(stageName=stage["name"], detail="挑战中", battle=None)
         if cancel_event.is_set():
             return result(False, "自动推关已停止")
@@ -217,7 +223,8 @@ def run(client, family: str, team_id: str, support_entry=None, *, cancel_event, 
         except Exception as error:
             pending = getattr(client, "_activity_pending", None)
             suffix = "；结果未确认，等待登录同步刷新" if pending and pending[0] is state else ""
-            return result(False, f"{stage['name']}：{error}{suffix}")
+            detail = network_error_message(error, "推关中断") or str(error)
+            return result(False, f"{stage['name']}：{detail}{suffix}")
         if outcome.get("confirmed"):
             client._activity_pending = None
         if not outcome.get("ok") or not outcome.get("confirmed") or not cleared(records(state).get(current)):
@@ -231,8 +238,14 @@ def run(client, family: str, team_id: str, support_entry=None, *, cancel_event, 
         else:
             lines.extend(stage_lines)
         publish(stageName=stage["name"], detail="通关成功", battle=None)
-        delay = config.get_request_delay_config()
-        if delay.get("enabled"):
-            ms = max(0, float(delay.get("ms") or 0) + random.uniform(-1, 1) * float(delay.get("jitter") or 0))
-            if cancel_event.wait(ms / 1000):
-                return result(False, "自动推关已停止")
+
+    while True:
+        try:
+            with stage_turn():
+                outcome = run_one()
+        except WaitCancelled as error:
+            return result(False, str(error))
+        if outcome is not None:
+            return outcome
+        if cancel_event.wait(config.request_delay_seconds()):
+            return result(False, "自动推关已停止")

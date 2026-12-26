@@ -51,14 +51,15 @@ class ActivityProgressUITests(unittest.TestCase):
         self.page.set_content('<base href="https://activity-progress.invalid"><main id="widgets" style="padding:16px"></main>'
                               '<div class="message-toast-region" id="messageToastRegion"></div>')
         self.page.add_style_tag(path=str(ROOT / "frontend/style.css"))
+        self.page.add_script_tag(path=str(ROOT / "frontend/task-status.js"))
         self.page.add_script_tag(path=str(ROOT / "frontend/reward-track.js"))
         self.page.add_script_tag(path=str(ROOT / "frontend/equipment-sale.js"))
         activity = SOURCE[SOURCE.index('const ACT_LS ='):SOURCE.index('const itemIcon =')]
         sweep = SOURCE[SOURCE.index('const SWEEP_LS ='):SOURCE.index('// ---------- 虚构深渊')]
         shared = "\n".join(function_source(name) for name in (
-            "filterEscape", "heroPortraitHTML", "abyssBattleHTML",
+            "filterEscape", "requestFailure", "logRequestFailure", "heroPortraitHTML", "abyssBattleHTML",
             "renderStoryBattle", "bindAccountPanel", "accountPanelKey", "bindStandardAccountPanels",
-            "applyStateSyncMeta"))
+            "applyStateSyncMeta", "logResult", "resourceGaugeValue", "applyResourceGauges"))
         main_story = "\n".join(function_source(name) for name in (
             "renderMainStoryWidget", "bindMainStoryWidget", "applyMainStoryProgress",
             "reloadMainStoryAfterStateSync", "showMessageToast"))
@@ -80,8 +81,13 @@ class ActivityProgressUITests(unittest.TestCase):
           const checkboxUIHTML = () => '';
           const log = (...args) => logs.push(args);
           const logTo = (...args) => logs.push(args);
-          const logResult = (...args) => logs.push(args);
-          const applyStatus = () => {};
+          const EQUIP_DROPS = {}, GAUGE_META = [{key:'stamina'}];
+          let equipDropSeq = 0;
+          const renderResourceGauges = () => {};
+          const applyStatus = (email, status) => {
+            applyResourceGauges(email, status);
+            ACCOUNTS[email].status = status;
+          };
           const refreshAccountStatus = () => {};
           const clampCount = value => Math.min(999, Math.max(1, Number(value) || 1));
           const TASKS = [{id:'activity_scene', name:'活动关卡', desc:'选择当期活动、队伍与助战好友，按次数扫荡或自动推进已开放关卡'}];
@@ -90,6 +96,10 @@ class ActivityProgressUITests(unittest.TestCase):
             activities:[{id:'BH610',name:'活动测试',completed:2,total:13}]};
           const sweepTasks = [{id:'hunt_sweep', name:'讨伐扫荡', sweepKind:'hunt'},
             {id:'element_sweep', name:'元素探索', sweepKind:'elf'}];
+          TASKS.push(...sweepTasks);
+          const rounds = [];
+          let finishCleanup, finishRound;
+          const summaries = () => logs.filter(([,msg]) => typeof msg === 'string' && msg.includes('剩余体力'));
           const sweepData = {elements:[{id:'fire',name:'火'},{id:'water',name:'水'}],
             scenes:[{id:'stage1', name:'关卡 1', element:'water'}], teams:structuredClone(DATA.teams)};
           let failSweepOptions = false, holdSweepOptions = false, finishSweepOptions;
@@ -110,10 +120,28 @@ class ActivityProgressUITests(unittest.TestCase):
             teams:DATA.teams, running:false, pending:false};
           const supportData = {supports:[{cuid:'51',name:'新助战',hero:{name:'队长',level:60,grade:'SS',avatar:'/assets/avatars/H009.png'}}],
             favorites:[{cuid:'42',name:'收藏好友甲',online:false,hero:{name:'队长',level:50,grade:'A',avatar:'/assets/avatars/H001.png'}}]};
+          const supportPeople = [
+            {cuid:'61', name:'好友乙', avatar:'/assets/avatars/H001.png'},
+            {cuid:'62', name:'好友丙', avatar:'/assets/avatars/H009.png'},
+            {cuid:'91', name:'搜索到的玩家', avatar:'/assets/avatars/H001.png'},
+          ];
+          const supportProfile = person => ({...person, isFriend:person.cuid !== '91', online:true,
+            hero:{level:57, grade:'SS', avatar:'/assets/avatars/H009.png'}});
+          let holdSearch = false, finishSearch, failFriends = false;
           const api = async (url, body) => {
             const [path, query] = url.split('?');
             const email = new URLSearchParams(query).get('account') || activeAccount;
             calls.push({path:url, body, account: email});
+            if (path === '/api/sweep/run' || path === '/api/activity/run') {
+              const next = rounds.shift();
+              if (next === 'pending') return new Promise(resolve => {finishRound = resolve;});
+              if (next instanceof Error) throw next;
+              return next || {ok:true};
+            }
+            if (path === '/api/activity/urgent/clear' && rounds[0] === 'cleanup') {
+              rounds.shift();
+              return new Promise(resolve => {finishCleanup = resolve;});
+            }
             if (path === '/api/sweep/options') {
               if (failSweepOptions) throw new Error('offline');
               const snapshot = structuredClone(sweepData);
@@ -129,8 +157,20 @@ class ActivityProgressUITests(unittest.TestCase):
               if (holdSupports) return new Promise((resolve, reject) => {finishSupports = {resolve, reject};});
               return structuredClone(supportData);
             }
+            if (path === '/api/support/friends') {
+              if (failFriends) throw new Error('好友列表加载失败');
+              return {players: structuredClone(supportPeople.slice(0, 2))};
+            }
+            if (path === '/api/support/search') {
+              if (holdSearch) return new Promise((resolve, reject) => {finishSearch = {resolve, reject};});
+              if (body.query === '88') throw new Error('该玩家未设置可用的助战角色');
+              const person = supportPeople.find(p => p.cuid === body.query);
+              if (person) return {support:supportProfile(person), friendCuids:['42','51','61','62']};
+              return {players:structuredClone(supportPeople.filter(p => p.name.includes(body.query)))};
+            }
             if (path === '/api/support/favorite') {
-              return {ok:true, favorite:{...supportData.supports[0], online:true}};
+              const person = supportPeople.find(p => p.cuid === body.cuid);
+              return {ok:true, favorite:person ? supportProfile(person) : {...supportData.supports[0], online:true}};
             }
             if (path === '/api/activity/progress/run') return new Promise(resolve => {finishRun = resolve;});
             if (path === '/api/main-story/options') {
@@ -190,6 +230,32 @@ class ActivityProgressUITests(unittest.TestCase):
 
     def select_progress(self):
         self.page.click('[data-act-mode="progress"]')
+
+    def test_stage_and_team_pickers_share_activity_dimensions(self):
+        widths = (320, 390, 480, 481, 900)
+
+        def dimensions(selector):
+            result = {}
+            for width in widths:
+                self.page.set_viewport_size({'width': width, 'height': 844})
+                result[width] = self.page.locator(selector).evaluate(
+                    'el => [el.getBoundingClientRect().left, el.offsetWidth, getComputedStyle(el).minHeight]')
+            return result
+
+        reference = dimensions('.act-scene .dd-btn')
+        self.assertGreater(reference[390][1], 220)
+        self.select_progress()
+        self.assertEqual(dimensions('.act-family .dd-btn'), reference)
+        self.assertEqual(dimensions('.act-team .dd-btn'), reference)
+        self.page.evaluate('mountMainStory(); mountSweep()')
+        self.page.locator('#main_story .shop-toggle').click()
+        self.assertEqual(dimensions('.main-story-picker .dd-btn'), reference)
+        for panel in ('#sweep-hunt_sweep', '#sweep-element_sweep'):
+            self.page.locator(f'{panel} .sweep-toggle').click()
+            for field in ('element', 'scene', 'team'):
+                with self.subTest(panel=panel, field=field):
+                    self.assertEqual(dimensions(f'{panel} .sweep-{field} .dd-btn'), reference)
+        self.assertEqual(self.errors, [])
 
     def test_sweeps_update_after_snapshot_sync_and_keep_valid_selections(self):
         self.page.evaluate('mountSweep()')
@@ -252,6 +318,133 @@ class ActivityProgressUITests(unittest.TestCase):
         hunt.get_by_text('最新队伍', exact=True).first.wait_for()
         self.assertTrue(retry.is_hidden())
         self.assertEqual(start.bounding_box(), start_position)
+        self.assertEqual(self.errors, [])
+
+    def test_sweeps_log_one_summary_with_the_final_balance_and_keep_drop_links(self):
+        self.page.evaluate("mountSweep()")
+        for task, title, remaining in [('hunt_sweep', '讨伐扫荡', 0), ('element_sweep', '元素探索', 128)]:
+            with self.subTest(task=task):
+                self.page.evaluate("""async ([task, remaining]) => {
+                    logs.length = 0;
+                    setSweepCfg(task, {sceneId:'stage1', teamId:'T', count:2});
+                    rounds.push({ok:true, detail:'获得金币', status:{stamina:{current:remaining+10}}},
+                        {ok:true, lines:[{type:'drop', equips:[{text:'装备', card:{}}]}],
+                         status:{stamina:{current:remaining,max:100}}});
+                    await runSweep(task);
+                }""", [task, remaining])
+                self.assertEqual(self.page.evaluate("summaries()"),
+                                 [['alpha', f'[{title}] 已完成 2/2 次，剩余体力 {remaining}', 'ok']])
+                self.assertIn('equip-link', self.page.evaluate('logs.at(-2)[1]'))
+                self.assertEqual(self.page.locator(f'#sweepSummary-{task}').text_content(), '完成 2/2 次')
+        self.assertEqual(self.errors, [])
+
+    def test_hunt_and_element_can_run_together_stop_separately_and_keep_batches(self):
+        self.page.evaluate("""async () => {
+            mountSweep();
+            const held = {};
+            window.replies = held;
+            window.batches = [];
+            window.started = 0;
+            startSaleBatch = async email => email + "-" + ++window.started;
+            finishSaleBatch = async (email,id) => batches.push(id);
+            for (const task of sweepTasks) {
+              setSweepCfg(task.id, {sceneId:'stage1',teamId:'T',count:2,autoSale:true});
+            }
+            rounds.push(new Promise(resolve=>held.hunt=resolve),new Promise(resolve=>held.elf=resolve));
+            window.hunting = runSweep('hunt_sweep');
+            window.elements = runSweep('element_sweep');
+            await runSweep('hunt_sweep');
+        }""")
+        self.page.wait_for_function("calls.filter(c=>c.path==='/api/sweep/run').length===2")
+        self.page.evaluate("""async () => {
+            requestSweepStop('hunt_sweep','alpha');
+            replies.hunt({ok:false,cancelled:true});
+            await hunting;
+        }""")
+        self.assertTrue(self.page.evaluate("!ACCOUNTS.alpha.sweepRuns.hunt_sweep && !ACCOUNTS.alpha.sweepRuns.element_sweep.stopRequested"))
+        self.assertEqual(self.page.evaluate("batches"), ["alpha-1"])
+        self.page.evaluate("replies.elf({ok:true,detail:'完成'}); elements")
+        self.assertEqual(self.page.evaluate("batches"), ["alpha-1", "alpha-2"])
+        self.assertEqual(self.page.evaluate("calls.filter(c=>c.path==='/api/sweep/run').map(c=>[c.body.sweepRun.kind,c.body.batchId])"),
+                         [["hunt","alpha-1"],["elf","alpha-2"],["elf","alpha-2"]])
+        self.assertTrue(self.page.evaluate("""calls.find(c=>c.path==='/api/tasks/cancel-wait').body.requestIds[0] ===
+            calls.find(c=>c.path==='/api/sweep/run').body.sweepRun.requestId"""))
+        self.assertEqual(self.errors, [])
+
+    def test_sweep_stop_in_flight_counts_the_last_result_for_the_originating_account(self):
+        self.page.evaluate("""() => {
+            mountSweep();
+            setSweepCfg('hunt_sweep', {sceneId:'stage1',teamId:'T',count:4});
+            rounds.push('pending');
+            window.pendingSweep = runSweep('hunt_sweep');
+        }""")
+        self.page.wait_for_function("!!finishRound")
+        self.page.evaluate("""async () => {
+            requestSweepStop('hunt_sweep', 'alpha');
+            activeAccount = 'beta';
+            applyStatus('beta', {stamina:{current:90}});
+            finishRound({ok:true,detail:'获得金币',status:{stamina:{current:17}}});
+            await pendingSweep;
+        }""")
+        self.assertEqual(self.page.evaluate("calls.filter(c => c.path === '/api/sweep/run').length"), 1)
+        self.assertEqual(self.page.evaluate("summaries()"),
+                         [['alpha', '[讨伐扫荡] 已停止扫荡，已完成 1/4 次，剩余体力 17', 'warn']])
+        self.assertEqual(self.errors, [])
+
+    def test_activity_waits_for_urgent_cleanup_before_logging_the_balance(self):
+        self.page.evaluate("""() => {
+            setActCfg({sceneId:'BH610_1_12',teamId:'T',count:3,urgentEnabled:true});
+            rounds.push({ok:true,detail:'获得金币',status:{stamina:{current:8}}},
+              {ok:false,precheckStop:true,detail:'体力不足（8/27，含紧急任务预留 3），已停止扫荡',
+               status:{stamina:{current:8}}}, 'cleanup');
+            window.pendingSweep = runActivity('activity_scene');
+        }""")
+        self.page.wait_for_function("!!finishCleanup")
+        self.assertEqual(self.page.evaluate("summaries()"), [])
+        self.page.evaluate("""async () => {
+            finishCleanup({ok:true,results:[{ok:true,urgentName:'金币特化',detail:'获得金币'}],
+                           status:{stamina:{current:6}}});
+            await pendingSweep;
+        }""")
+        self.assertEqual(self.page.evaluate("logs.filter(([,msg]) => msg.includes('体力不足')).length"), 1)
+        self.assertIn('金币特化', self.page.evaluate('logs.at(-2)[1]'))
+        self.assertEqual(self.page.evaluate("summaries()"),
+                         [['alpha', '[活动关卡] 体力不足（8/27，含紧急任务预留 3），已停止扫荡，已完成 1/3 次，剩余体力 6', 'warn']])
+        self.assertEqual(self.errors, [])
+
+    def test_activity_summary_uses_latest_gauge_and_respects_recovery(self):
+        self.page.evaluate("""async () => {
+            setActCfg({sceneId:'BH610_1_12',teamId:'T',count:1,urgentEnabled:false});
+            applyResourceGauges('alpha', {stamina:{current:13, max:60, sampledAtMs:200,
+                                 recovery:{intervalMs:300000,nextInMs:0}}});
+            rounds.push({ok:true,detail:'获得金币',status:{stamina:{current:12,sampledAtMs:100}}});
+            await runActivity('activity_scene');
+        }""")
+        self.assertEqual(self.page.evaluate('summaries()'),
+                         [['alpha', '[活动关卡] 已完成 1/1 次，剩余体力 14', 'ok']])
+        self.assertEqual(self.errors, [])
+
+    def test_sweep_error_preserves_reason_and_does_not_invent_a_balance(self):
+        self.page.evaluate("""async () => {
+            mountSweep();
+            setSweepCfg('element_sweep', {sceneId:'stage1',teamId:'T',count:3});
+            rounds.push(new Error('连接中断'));
+            await runSweep('element_sweep');
+            rounds.push({ok:true,detail:'获得金币',status:{stamina:{current:41}}},
+                        {ok:false,detail:'背包已满',status:{stamina:{current:40}}});
+            await runSweep('element_sweep');
+            rounds.push(new Error('暂时不可用'));
+            await runSweep('element_sweep');
+            rounds.push(Object.assign(new Error('网络连接异常：ReadTimeout'), {networkError:true}));
+            await runSweep('element_sweep');
+        }""")
+        self.assertEqual(self.page.evaluate('summaries()'), [
+            ['alpha', '[元素探索] 扫荡出错：连接中断，已完成 0/3 次，剩余体力待同步', 'err'],
+            ['alpha', '[元素探索] 第 2 次：背包已满，已完成 1/3 次，剩余体力 40', 'err'],
+            ['alpha', '[元素探索] 扫荡出错：暂时不可用，已完成 0/3 次，剩余体力 40（上次同步）', 'err'],
+            ['alpha', '[元素探索] 扫荡失败，网络连接异常：ReadTimeout，已完成 0/3 次，剩余体力 40（上次同步）', 'err'],
+        ])
+        self.assertFalse(self.page.evaluate("logs.some(([,msg]) => msg.includes('未获得掉落'))"))
         self.assertEqual(self.errors, [])
 
     def test_sweep_counts_request_a_numeric_keyboard_and_keep_integer_limits(self):
@@ -481,9 +674,12 @@ class ActivityProgressUITests(unittest.TestCase):
         self.page.evaluate("""() => {
             DATA.activities[0].completed = 3;
             DATA.scenes.unshift({id:'BH610_1_13', name:'刚解锁的关卡'});
-            finishRun({ok:true, detail:'挑战完成', activityProgress:{running:false}});
+            finishRun({ok:true, detail:'挑战完成', completedScenes:['BH610_1_13'], status:{stamina:{current:29}},
+                       activityProgress:{running:false}});
         }""")
         self.page.get_by_text('活动测试 · 已通关 3/13', exact=True).first.wait_for()
+        self.assertEqual(self.page.evaluate("summaries()"),
+                         [['alpha', '[活动自动推关] 挑战完成，本次通关 1 关，剩余体力 29', 'ok']])
         self.assertEqual(self.page.locator('.act-team .dd-cur').inner_text(), '第二队')
         self.page.click('[data-act-mode="sweep"]')
         self.assertEqual(self.page.locator('.act-scene .dd-cur').inner_text(), '困难')
@@ -630,10 +826,13 @@ class ActivityProgressUITests(unittest.TestCase):
         self.assertTrue(side.is_disabled())
         self.assertEqual(self.page.evaluate("calls.find(c => c.path === '/api/main-story/cancel').body"), {'account': 'alpha'})
         self.page.evaluate("""mainStoryData.stage = {id:'1_6_6', name:'第 1 部 · 6-6', serverBattle:false};
-            finishMainStory({ok:false, detail:'自动推关已停止'});""")
+            finishMainStory({ok:false, detail:'自动推关已停止',completedScenes:['1_6_4','1_6_5'],
+                             status:{stamina:{current:23}}});""")
         self.page.wait_for_function("document.querySelector('.main-story-stage').textContent.endsWith('6-6')")
         self.assertFalse(button.is_disabled())
         self.assertEqual(self.page.locator('.message-toast.warn .message-toast-text').inner_text(), '自动推关已停止')
+        self.assertEqual(self.page.evaluate("summaries()"),
+                         [['alpha', '[主线关卡] 自动推关已停止，本次通关 2 关，剩余体力 23', 'warn']])
         self.assertFalse(story.locator('.main-story-battle').is_visible())
         story.locator('.main-story-side-toggle').click()
         self.page.wait_for_function("!document.querySelector('.main-story-replay').disabled")
@@ -795,8 +994,8 @@ class ActivityProgressUITests(unittest.TestCase):
             empty_heights[width] = support_row.evaluate(row_height)
         story.locator('.support-open').click()
         dialog = story.get_by_role('dialog')
-        self.assertTrue(dialog.get_by_role('heading', name='收藏好友', exact=True).is_visible())
-        self.assertTrue(dialog.get_by_role('heading', name='助战列表', exact=True).is_visible())
+        self.assertTrue(dialog.get_by_role('heading', name='我的收藏', exact=True).is_visible())
+        self.assertTrue(dialog.get_by_role('heading', name='推荐助战', exact=True).is_visible())
         fresh = dialog.locator('.sup-card[data-cuid="51"]')
         self.assertEqual(fresh.locator('.hero-pic .hero-lv').inner_text(), '60')
         self.assertEqual(fresh.locator('.sup-meta').inner_text().splitlines(), ['新助战', 'UID 51'])
@@ -844,6 +1043,150 @@ class ActivityProgressUITests(unittest.TestCase):
         self.page.mouse.click(2, 2)
         self.assertTrue(dialog.is_hidden())
         self.assertEqual(story.locator('.support-current').inner_text(), '未选择')
+        self.assertEqual(self.errors, [])
+
+    def test_all_friends_load_one_profile_on_demand_and_share_favorite_not_selection(self):
+        self.page.evaluate("mountMainStory()")
+        story = self.page.locator("#main_story")
+        story.locator(".shop-toggle").click()
+        story.locator(".support-open").click()
+        dialog = story.get_by_role("dialog")
+        extra_calls = "calls.filter(c => c.path.startsWith('/api/support/')).map(c => c.path)"
+        self.assertEqual(self.page.evaluate(extra_calls), [])
+        dialog.get_by_role("button", name="全部好友").click()
+        self.assertEqual(dialog.locator(".sup-player").count(), 2)
+        self.assertEqual(self.page.evaluate(extra_calls), ["/api/support/friends?account=alpha"])
+        dialog.locator('[data-player-cuid="61"]').click()
+        card = dialog.locator('[data-cuid="61"]')
+        self.assertEqual(card.locator(".hero-lv").inner_text(), "57")
+        self.assertEqual(card.locator(".sup-guest").count(), 0)
+        self.assertEqual(dialog.locator(".sup-player").count(), 1)
+        self.assertEqual(self.page.evaluate(extra_calls), ["/api/support/friends?account=alpha", "/api/support/search"])
+        card.locator(".sup-star").click()
+        self.assertTrue(card.locator(".sup-star.on").is_visible())
+        card.locator(".sup-pick").click()
+        self.page.mouse.click(2, 2)
+        self.assertEqual(story.locator(".support-current .sup-uid").inner_text(), "UID 61")
+        activity = self.page.locator("#act-activity_scene")
+        activity.locator(".act-toggle").click()
+        self.assertEqual(activity.locator(".support-current").inner_text(), "未选择")
+        activity.locator(".support-open").click()
+        self.assertEqual(activity.locator('.sup-card[data-cuid="61"]').count(), 1)
+        self.assertTrue(activity.locator('[data-cuid="61"] .sup-star.on').is_visible())
+        activity.locator(".support-confirm").click()
+        story.locator(".main-story-start").click()
+        self.assertEqual(self.page.evaluate("calls.find(c => c.path === '/api/main-story/run').body.supportCuid"), "61")
+        self.page.evaluate("finishMainStory({ok:true})")
+        self.assertEqual(self.errors, [])
+
+    def test_uid_search_guest_survives_refresh_and_can_be_deselected(self):
+        self.page.set_viewport_size({"width": 320, "height": 590})
+        self.page.click(".support-open")
+        self.page.click('[data-support-tab="search"]')
+        self.page.fill(".support-search input", " 91 ")
+        self.page.press(".support-search input", "Enter")
+        card = self.page.locator('.sup-card[data-cuid="91"]')
+        self.assertEqual(card.locator(".sup-guest").inner_text(), "非好友")
+        self.assertTrue(self.page.locator(".support-dialog").evaluate(
+            "d => d.scrollWidth <= d.clientWidth && d.querySelector('.support-list').scrollWidth <= d.clientWidth"))
+        card.locator(".sup-pick").click()
+        self.page.click(".support-confirm")
+        self.page.evaluate("async () => { await loadBattleSupports('alpha', 0); mount(); await loadActivityStages('activity_scene'); }")
+        self.assertEqual(self.page.evaluate("getActCfg().supportCuid"), "91")
+        self.assertEqual(self.page.locator(".support-current .sup-nm").inner_text(), "搜索到的玩家")
+        self.page.evaluate("setActCfg({count:1,urgentEnabled:false})")
+        self.page.click(".act-start")
+        self.assertEqual(self.page.evaluate("calls.find(c => c.path === '/api/activity/run').body.supportCuid"), "91")
+        self.page.click(".support-open")
+        self.assertEqual(card.locator(".sup-pick").get_attribute("aria-pressed"), "true")
+        card.locator(".sup-star").click()
+        card.locator(".sup-star.on").click()
+        self.assertEqual(card.count(), 1)
+        card.locator(".sup-pick").click()
+        self.page.click(".support-confirm")
+        self.assertEqual(self.page.evaluate("getActCfg().supportCuid"), "")
+        self.assertEqual(self.errors, [])
+
+    def test_directory_uses_existing_support_and_tabs_keep_their_position(self):
+        self.page.evaluate("supportPeople[0]=supportProfile(supportPeople[0])")
+        self.page.click(".support-open")
+        tabs = self.page.locator(".support-tabs")
+        for width, height in [(320, 570), (900, 780)]:
+            self.page.set_viewport_size({"width": width, "height": height})
+            start = tabs.bounding_box()
+            self.page.click('[data-support-tab="friends"]')
+            self.assertEqual(tabs.bounding_box(), start)
+            self.assertTrue(self.page.locator('[data-cuid="61"] .hero-lv').is_visible())
+            self.assertEqual(self.page.locator(".sup-player").count(), 1)
+            self.page.click('[data-support-tab="search"]')
+            self.assertEqual(tabs.bounding_box(), start)
+            self.assertTrue(self.page.locator(".support-hint").is_visible())
+            self.page.click('[data-support-tab="list"]')
+            self.assertEqual(tabs.bounding_box(), start)
+        self.assertFalse(self.page.evaluate("calls.some(c=>c.path==='/api/support/search')"))
+        self.assertEqual(self.errors, [])
+
+    def test_lookup_while_preloading_survives_a_late_recommendation_response(self):
+        self.page.evaluate("holdSupports=true")
+        self.page.click(".support-open")
+        self.page.click('[data-support-tab="search"]')
+        self.page.fill(".support-search input", "91")
+        self.page.press(".support-search input", "Enter")
+        self.page.click('[data-cuid="91"] .sup-pick')
+        self.page.click(".support-confirm")
+        self.page.evaluate("finishSupports.resolve(structuredClone(supportData))")
+        self.page.wait_for_function("!battleSupportState('alpha').pending")
+        self.assertEqual(self.page.evaluate("getActCfg().supportCuid"), "91")
+        self.assertEqual(self.page.locator(".support-current .sup-nm").inner_text(), "搜索到的玩家")
+        self.assertEqual(self.errors, [])
+
+    def test_name_results_retry_and_no_support_do_not_clear_selection(self):
+        self.page.click(".support-open")
+        self.page.click('[data-cuid="51"] .sup-pick')
+        self.page.evaluate("failFriends=true")
+        self.page.click('[data-support-tab="friends"]')
+        self.assertIn("加载失败", self.page.locator(".support-status").inner_text())
+        self.page.evaluate("failFriends=false")
+        self.page.click(".support-status .act-options-retry")
+        self.assertEqual(self.page.locator(".sup-player").count(), 2)
+        self.page.click('[data-support-tab="search"]')
+        self.page.fill(".support-search input", "好友")
+        self.page.click(".support-search [type=submit]")
+        self.assertEqual(self.page.locator(".sup-player").count(), 2)
+        self.page.click('[data-player-cuid="62"]')
+        self.assertTrue(self.page.locator('.sup-card[data-cuid="62"]').is_visible())
+        self.assertEqual(self.page.evaluate("calls.filter(c=>c.path==='/api/support/search').map(c=>c.body.query)"), ["好友", "62"])
+        self.page.fill(".support-search input", "无人")
+        self.page.press(".support-search input", "Enter")
+        self.assertIn("未找到", self.page.locator(".sup-empty").inner_text())
+        self.page.fill(".support-search input", "88")
+        self.page.press(".support-search input", "Enter")
+        self.assertIn("未设置", self.page.locator(".support-status").inner_text())
+        self.page.click(".support-search .encyclopedia-search-clear")
+        self.assertEqual(self.page.locator(".support-search input").input_value(), "")
+        self.page.click(".support-confirm")
+        self.assertEqual(self.page.evaluate("getActCfg().supportCuid"), "51")
+        self.assertEqual(self.errors, [])
+
+    def test_lookup_pending_is_shared_and_late_results_do_not_replace_new_tab_or_account(self):
+        self.page.evaluate("holdSearch=true")
+        self.page.click(".support-open")
+        self.page.click('[data-support-tab="search"]')
+        self.page.fill(".support-search input", "91")
+        self.page.press(".support-search input", "Enter")
+        self.page.click('[data-support-tab="friends"]')
+        self.page.click('[data-support-tab="search"]')
+        self.page.press(".support-search input", "Enter")
+        self.assertEqual(self.page.evaluate("calls.filter(c=>c.path==='/api/support/search').length"), 1)
+        self.page.click('[data-support-tab="friends"]')
+        self.page.evaluate("finishSearch.resolve({support:supportProfile(supportPeople[2])})")
+        self.assertEqual(self.page.locator(".sup-player").count(), 2)
+        self.page.click('[data-player-cuid="61"]')
+        self.page.evaluate("""activeAccount='beta'; window.dispatchEvent(new CustomEvent('lucima:account-change'));
+            mount(); finishSearch.resolve({support:supportProfile(supportPeople[0])});""")
+        self.page.click(".support-open")
+        self.assertEqual(self.page.locator('[data-cuid="61"], [data-cuid="91"]').count(), 0)
+        self.assertEqual(self.page.evaluate("battleSupportState('beta').profiles.size"), 0)
         self.assertEqual(self.errors, [])
 
     def test_main_story_reuses_in_flight_and_recent_supports_per_account(self):

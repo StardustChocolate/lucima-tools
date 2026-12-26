@@ -8,6 +8,7 @@ from . import config, game_clock, runtime_data as resources
 from .game_client import GameError, GameMessage, TaskDeferred
 from .game_data import activity_open, timestamp
 from .game_table_dsl import DSLParser
+from .logutil import network_error_message
 
 
 def build_catalog(quests, activities, drops, names, loc, catalog_version=''):
@@ -215,7 +216,8 @@ def task(client, params=None, runtime=None, on_partial=None):
             raise
         except Exception as error:
             waiting = aid in runtime.get('waitingForLogin', {})
-            errors.append(f'{error}，等待登录同步刷新' if waiting else str(error))
+            detail = network_error_message(error, '请求失败') or str(error)
+            errors.append(f'{detail}，等待登录同步刷新' if waiting else detail)
     return {'ok': not errors, 'skipped': not details and not errors,
             'lines': lines + errors,
             'detail': '；'.join(([] if on_partial else details) + errors) or status(

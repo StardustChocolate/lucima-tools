@@ -21,7 +21,7 @@ from typing import Any, Callable
 import httpx
 
 from . import config, game_clock
-from .logutil import format_payload, log
+from .logutil import failure_message, format_payload, log, request_error_text
 
 # 要把完整请求/响应体写进开发者日志的 route（花资源、需要事后核对真实价格与
 # 服务器裁决的操作）。其余 route 不记——巡检每 5 分钟一轮，全记会把日志刷爆。
@@ -173,7 +173,7 @@ class GameClient:
         # repeated-task loops, not by the transport layer.
         self._request_serial_lock = threading.Lock()
         self._call_serial_lock = threading.RLock()
-        # 开发者控制台保留最近 30 条，响应也保存在内存中供复制/复刻。
+        # 请求与响应历史仅保存在内存中。
         self._request_history: deque[dict[str, Any]] = deque(maxlen=30)
         self._request_history_lock = threading.Lock()
         self._request_history_seq = 0
@@ -394,7 +394,7 @@ class GameClient:
                 return
 
     def recent_requests(self, limit: int = 30) -> list[dict[str, Any]]:
-        """Return newest-first snapshots for the gated developer console."""
+        """Return recent request snapshots, newest first."""
         self._ensure_request_history()
         count = max(0, min(30, int(limit or 30)))
         with self._request_history_lock:
@@ -482,9 +482,7 @@ class GameClient:
                 elif isinstance(error, (GameError, GameMessage)):
                     stage = "guard"
                 error_type = type(error).__name__
-                detail = format_payload(str(error))
-                # Proxy errors can include a URL with credentials in its authority.
-                detail = re.sub(r"(://)[^/\s?#@]+@", r"\1[REDACTED]@", detail)
+                detail = request_error_text(error)
                 log.warning("%s elapsed_ms=%d [game!] %s%s stage=%s error_type=%s%s %s",
                             prefix, (time.monotonic() - started) * 1000, route,
                             f" HTTP {status}" if status is not None else "", stage, error_type,
@@ -513,8 +511,7 @@ class GameClient:
             maintenance_service.require_open()
         if not login and route != bootstrap_route and not self._login_in_progress and not self.is_connected():
             self.require_connection()
-        # route 下拉框仅记录 route 名称，开发者模式下登录 route 也可用于排查流程；
-        # 完整请求历史仍由下面的 record_request 保持登录请求排除。
+        # 登录流程只记录路由名称，不保存完整请求。
         history_id = None
         if not login:
             history_id = self.record_request(
@@ -769,6 +766,9 @@ class GameClient:
             self._inventory_items: dict[str, dict] = {}
             self._inventory_changed: dict[str, int] = {}
             self._inventory_source_state = None
+            self._equipment_revision = 0
+            # Only retain instance IDs. A long absence falls back to one full read.
+            self._equipment_changes: deque[set[str]] = deque(maxlen=64)
         with self._inventory_lock:
             state = getattr(self, "account_state", None)
             if isinstance(state, dict) and state is not self._inventory_source_state:
@@ -799,6 +799,8 @@ class GameClient:
         self._inventory_revision += 1
         self._inventory_baseline_revision = self._inventory_revision
         self._inventory_changed.clear()
+        self._equipment_revision += 1
+        self._equipment_changes.clear()
         self._resource_missing_timer = set()
         self._resource_empty_at = {}
         self._resource_frozen_server_ms = None
@@ -858,11 +860,40 @@ class GameClient:
         with self._inventory_lock:
             self._resource_empty_at[sid] = now
 
-    def inventory_meta(self) -> dict:
+    def inventory_meta(self, *, include_equipment=False) -> dict:
         self._ensure_inventory_state()
         with self._inventory_lock:
-            return {"inventoryEpoch": self._inventory_epoch,
+            meta = {"inventoryEpoch": self._inventory_epoch,
                     "inventoryRevision": self._inventory_revision}
+            if include_equipment:
+                container = (self.account_state or {}).get("EquipmentContainer") or {}
+                meta.update(equipmentRevision=self._equipment_revision,
+                            equipmentCount=len(container.get("Datas") or []))
+            return meta
+
+    def equipment_snapshot(self, since: int | None = None, epoch: str | None = None) -> dict:
+        """Read owned equipment, independently of stackable item balances."""
+        self._ensure_inventory_state()
+        with self._inventory_lock:
+            state = self.account_state or {}
+            rows = (state.get("EquipmentContainer") or {}).get("Datas") or []
+            revision = self._equipment_revision
+            full = not (epoch == self._inventory_epoch and type(since) is int
+                        and revision - len(self._equipment_changes) <= since <= revision)
+            changed = set()
+            if not full and since < revision:
+                for ids in list(self._equipment_changes)[since - revision:]:
+                    changed.update(ids)
+            items = {}
+            if full or changed:
+                for index, row in enumerate(rows):
+                    key = _instance_id(row) or f"@{index}"
+                    if isinstance(row, dict) and (full or key in changed):
+                        items[key] = row.copy()
+            roles = (state.get("RoleDataContainer") or {}).get("Roles") or []
+            owners = {key: role.get("StaticID") for role in roles if (key := _instance_id(role))} if items else {}
+            return {"epoch": self._inventory_epoch, "revision": revision, "full": full,
+                    "items": items, "removed": sorted(changed.difference(items)), "owners": owners}
 
     def inventory_snapshot(self, since: int | None = None, epoch: str | None = None) -> dict:
         """Return a detached full baseline or cumulative absolute item changes.
@@ -941,10 +972,19 @@ class GameClient:
         artifacts = [entry.get("Artifact") for entry in entries if isinstance(entry, dict)]
         artifacts.extend((settlement.get("Artifact"), settlement.get("NewArtifact")))
         self._merge_instance_updates("Artifacts", "Datas", _instance_costs(settlement, "Artifact"), artifacts)
-        # Existing equipment can move between roles; its current owner also
-        # participates in deciding whether a role can be sold.
+
+    def _apply_equipment_inventory(self, settlement):
+        from .equipment_sale import merge_settlement
+        # Ownership, lock or enhancement changes need not grant an item.
         equips = [*(settlement.get("NewEquips") or []), settlement.get("Equip")]
-        self._merge_instance_updates("EquipmentContainer", "Datas", (), equips)
+        changed = {key for row in equips if (key := _instance_id(row))}
+        with self._inventory_lock:
+            dropped = merge_settlement(self.account_state, settlement, changed=changed)
+            self._merge_instance_updates("EquipmentContainer", "Datas", (), equips)
+            if changed:
+                self._equipment_revision += 1
+                self._equipment_changes.append(changed)
+        return dropped
 
     def _apply_now_items(self, body: dict):
         """Merge confirmed balances only, once per response, including batch rewards."""
@@ -955,10 +995,13 @@ class GameClient:
         results = body.get("Results")
         settlements = [body] + ([entry for entry in results if isinstance(entry, dict)]
                                 if isinstance(results, list) else [])
-        from .equipment_sale import merge_settlement
+        # 定制装备的操作回包还可能把制作点的 CostItems 与进度一起放在 Data 中。
+        data = body.get("Data")
+        if isinstance(data, dict) and isinstance(data.get("CustomizedEquipData"), dict):
+            settlements.append(data)
         for settlement in settlements:
-            equipment_dropped = merge_settlement(self.account_state, settlement)
             self._apply_character_inventory(settlement)
+            equipment_dropped = self._apply_equipment_inventory(settlement)
             on_equipment = getattr(self, 'equipment_drop_callback', None)
             if equipment_dropped and callable(on_equipment):
                 on_equipment()
@@ -1121,7 +1164,7 @@ class GameClient:
                 pending.difference_update(requested)
                 raise InventorySaleError(str(error)) from error
             except Exception as error:
-                raise InventorySaleError(f"本批分解结果待重新登录同步：{error}") from error
+                raise InventorySaleError(failure_message("本批分解结果待重新登录同步", error)) from error
             confirmed = requested & _instance_costs(result, kind) if isinstance(result, dict) else set()
             pending.difference_update(confirmed)
             if confirmed != requested:

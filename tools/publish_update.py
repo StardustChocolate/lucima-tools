@@ -13,7 +13,6 @@ import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
 
 try:
     from cryptography.hazmat.primitives import hashes, serialization
@@ -24,18 +23,19 @@ except ImportError as exc:  # pragma: no cover - release workstation setup
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from backend.update_endpoint import STABLE_PATH, check_download_origin, update_origin  # noqa: E402
 from backend.update_security import verify_manifest_envelope  # noqa: E402
-from tools.package_release import expected_endpoint, validate_android  # noqa: E402
+from tools.package_release import expected_endpoint, validate_android, validate_windows  # noqa: E402
 from tools.package_release import write_checksums  # noqa: E402
 from tools.build_update_delta import build_android, build_windows  # noqa: E402
-from backend.updater import _validate_artifact, _version_key  # noqa: E402
+from backend.updater import RELEASE_FORMATS, _validate_artifact, _version_key  # noqa: E402
+from ios.client_package import filename as ipa_filename, validate_ipa  # noqa: E402
 
 
 DEFAULT_PRIVATE_KEY = Path.home() / ".lucimatools" / "update-signing" / "private.pem"
 DEFAULT_PUBLIC_KEY = ROOT / "backend" / "update_public_key.json"
 DEFAULT_OUTPUT = ROOT / "releases"
-DEFAULT_MANIFEST = DEFAULT_OUTPUT / "preview.json"
-DEFAULT_BASE_URL = os.environ.get("LUCIMA_UPDATE_BASE_URL", "").strip()
+DEFAULT_MIN_SUPPORTED = "1.2.1"
 VERSION_RE = re.compile(r'APP_VERSION\s*=\s*["\']([^"\']+)["\']')
 SAFE_VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]*$")
 
@@ -87,6 +87,35 @@ def artifact(path: Path, base_url: str, version: str, kind: str) -> dict:
     }
 
 
+def release_prefix(payload: dict) -> str:
+    """Keep published objects immutable even when revising an unpromoted preview."""
+    prefix = f"releases/{payload['latestVersion']}"
+    if "previewRevision" not in payload and "previousPreviewSha256" not in payload:
+        return prefix
+    revision = payload.get("previewRevision")
+    if type(revision) is not int or not 2 <= revision <= 9999 or not re.fullmatch(
+            r"[0-9a-f]{64}", str(payload.get("previousPreviewSha256") or "")):
+        raise ValueError("Invalid preview revision")
+    return f"{prefix}/r{revision}"
+
+
+def revise_preview(payload: dict, previous_raw: bytes, public: dict, base_url: str) -> None:
+    """Bind a replacement to the exact signed preview the publisher intends to supersede."""
+    previous = verify_manifest_envelope(previous_raw, public_key=public)
+    check_download_origin(previous.get("platforms", {}), base_url)
+    if previous.get("channel") != "preview" or previous.get("development") or payload.get("development") \
+            or previous.get("latestVersion") != payload["latestVersion"]:
+        raise ValueError("Revision requires a production preview of the same version")
+    release_prefix(previous)
+    payload["previewRevision"] = previous.get("previewRevision", 1) + 1
+    payload["previousPreviewSha256"] = hashlib.sha256(previous_raw).hexdigest()
+    prefix = release_prefix(payload)
+    for item in payload["platforms"].values():
+        if item:
+            for descriptor in (item, *item.get("deltas", [])):
+                descriptor["url"] = f"{base_url.rstrip('/')}/{prefix}/{descriptor['fileName']}"
+
+
 def sign_payload(payload: dict, private_key_path: Path, public_key_path: Path) -> dict:
     private_key = serialization.load_pem_private_key(
         private_key_path.read_bytes(), password=None
@@ -123,10 +152,11 @@ def release_notes(version: str) -> list[str]:
     return notes
 
 
-def existing_manifest(path: Path) -> dict:
-    for candidate in (path, path.parent / "stable.json", ROOT / "deploy" / "update-server" / "stable.json"):
+def existing_manifest(path: Path, *, public_key: dict | None = None) -> dict:
+    """Inherit metadata only from this release directory's signed records."""
+    for candidate in (path, path.parent / "stable.json"):
         if candidate.is_file():
-            return verify_manifest_envelope(candidate.read_bytes())
+            return verify_manifest_envelope(candidate.read_bytes(), public_key=public_key)
     return {}
 
 
@@ -140,8 +170,17 @@ def write_manifest(path: Path, envelope: dict) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def release_formats(version: str, platforms: dict):
+    """Only pre-iOS manifests may omit the iOS platform on promotion."""
+    legacy = _version_key(version) < _version_key("1.4.0")
+    for platform, kind in RELEASE_FORMATS.items():
+        if legacy and platform == "ios" and platform not in platforms:
+            continue
+        yield platform, kind
+
+
 def prepare_promotion(source: Path, destination: Path, output: Path,
-                      private_key: Path, public_key: Path) -> tuple[dict, dict | None]:
+                      private_key: Path, public_key: Path, *, base_url: str) -> tuple[dict, dict | None]:
     """Validate and sign a promotion without changing local release records."""
     if destination.name != "stable.json" or source.resolve() == destination.resolve():
         raise SystemExit("Promotion must write a separate stable.json")
@@ -165,11 +204,16 @@ def prepare_promotion(source: Path, destination: Path, output: Path,
             raise SystemExit("Cannot promote an older release")
         if previous["latestVersion"] == version and previous["platforms"] != payload["platforms"]:
             raise SystemExit("Cannot replace immutable stable artifacts with different bytes")
-    for platform in ("windows", "android"):
+    if not isinstance(payload.get("platforms"), dict):
+        raise SystemExit("Promotion requires platform information")
+    try:
+        check_download_origin(payload["platforms"], update_origin(base_url))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    for platform, expected_format in release_formats(version, payload["platforms"]):
         item = _validate_artifact(payload["platforms"].get(platform), platform)
-        expected_format = "android-apk" if platform == "android" else "windows-portable-zip"
         if item is None or item["format"] != expected_format:
-            raise SystemExit("Promotion requires both platform packages")
+            raise SystemExit(f"Promotion requires a valid {platform} package")
         for descriptor in [item, *item["deltas"]]:
             path = output / version / descriptor["fileName"]
             if not path.is_file() or path.stat().st_size != descriptor["size"] \
@@ -193,8 +237,10 @@ def save_promotion(destination: Path, output: Path, envelope: dict,
     write_manifest(destination, envelope)
 
 
-def promote(source: Path, destination: Path, output: Path, private_key: Path, public_key: Path) -> None:
-    envelope, previous_envelope = prepare_promotion(source, destination, output, private_key, public_key)
+def promote(source: Path, destination: Path, output: Path, private_key: Path, public_key: Path,
+            *, base_url: str) -> None:
+    envelope, previous_envelope = prepare_promotion(source, destination, output, private_key, public_key,
+                                                    base_url=base_url)
     public = json.loads(public_key.read_text(encoding="utf-8"))
     save_promotion(destination, output, envelope, previous_envelope, public)
     print(f"Promoted verified artifacts locally: {destination.resolve()}")
@@ -262,75 +308,88 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", default=current_version())
     parser.add_argument("--min-supported", default=os.environ.get("LUCIMA_MIN_SUPPORTED"))
-    parser.add_argument("--release-dir", type=Path, help="Use already validated ZIP/APK files without repackaging")
+    parser.add_argument("--release-dir", type=Path, help="Use verified ZIP/APK/IPA files without repackaging")
     parser.add_argument("--update-url", default=os.environ.get("LUCIMA_UPDATE_URL", ""))
     parser.add_argument("--windows-dir", type=Path)
     parser.add_argument("--android-apk", type=Path)
+    parser.add_argument("--ios-ipa", type=Path)
     parser.add_argument("--allow-empty", action="store_true")
     parser.add_argument("--development", action="store_true")
     parser.add_argument("--private-key", type=Path, default=DEFAULT_PRIVATE_KEY)
     parser.add_argument("--public-key", type=Path, default=DEFAULT_PUBLIC_KEY)
-    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument("--manifest", type=Path, help="Defaults to preview.json in the output directory")
     parser.add_argument("--promote", type=Path, help="Promote a verified preview manifest locally; no rebuild or upload")
+    parser.add_argument("--revise-preview", type=Path, default=os.environ.get("LUCIMA_REVISE_PREVIEW") or None,
+                        help="Exact signed preview being replaced without changing the app version")
     parser.add_argument("--delta-from", type=Path, action="append", help="Baseline directory (default: last 2 stable releases plus latest local candidate)")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    parser.add_argument("--base-url", default=os.environ.get("LUCIMA_UPDATE_BASE_URL", ""))
     parser.add_argument(
         "--encyclopedia-resources", type=Path,
         help="JSON object merged into the signed manifest's optional resources field",
     )
     args = parser.parse_args()
 
+    try:
+        args.base_url = update_origin(args.base_url)
+        configured = os.environ.get("LUCIMA_UPDATE_BASE_URL", "").strip()
+        if configured and update_origin(configured) != args.base_url:
+            raise ValueError("--base-url 与 LUCIMA_UPDATE_BASE_URL 不一致")
+        args.update_url = args.update_url.strip() or args.base_url + STABLE_PATH
+        if args.update_url != args.base_url + STABLE_PATH:
+            raise ValueError("更新入口与当前更新服务器不一致")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
     if args.promote:
-        destination = args.manifest
-        if destination == DEFAULT_MANIFEST:
-            destination = args.output_dir / "stable.json"
+        destination = args.manifest or args.output_dir / "stable.json"
         promote(args.promote.resolve(), destination.resolve(), args.output_dir.resolve(),
-                args.private_key.expanduser().resolve(), args.public_key.resolve())
+                args.private_key.expanduser().resolve(), args.public_key.resolve(), base_url=args.base_url)
         return 0
 
+    args.manifest = args.manifest or args.output_dir / "preview.json"
     version = args.version.strip()
     if args.manifest.name == "stable.json":
         raise SystemExit("Candidate cannot overwrite stable.json; use preview.json and --promote after testing")
+    if not args.public_key.is_file():
+        raise SystemExit(f"Update public key not found: {args.public_key}")
+    public = json.loads(args.public_key.read_text(encoding="utf-8"))
     stable_path = args.output_dir / "stable.json"
-    if stable_path.is_file() and verify_manifest_envelope(stable_path.read_bytes()).get("latestVersion") == version:
+    if stable_path.is_file() and verify_manifest_envelope(stable_path.read_bytes(), public_key=public).get("latestVersion") == version:
         raise SystemExit("This version is already promoted to stable. Increment APP_VERSION before generating artifacts.")
-    previous = existing_manifest(args.manifest)
-    min_supported = str(args.min_supported or previous.get("minSupportedVersion") or "0.0.0").strip()
+    previous = existing_manifest(args.manifest, public_key=public)
+    try:
+        check_download_origin(previous.get("platforms", {}), args.base_url)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    min_supported = str(args.min_supported or previous.get("minSupportedVersion") or DEFAULT_MIN_SUPPORTED).strip()
     if not SAFE_VERSION_RE.fullmatch(version) or not SAFE_VERSION_RE.fullmatch(min_supported):
         raise SystemExit("Version contains unsupported characters")
     if version != current_version():
         raise SystemExit("Published version must match backend/version.py")
     if not args.private_key.expanduser().is_file():
         raise SystemExit(f"Update signing key not found: {args.private_key.expanduser()}")
-    if not args.public_key.is_file():
-        raise SystemExit(f"Update public key not found: {args.public_key}")
-    if not args.base_url.strip():
-        raise SystemExit("Update base URL is required; pass --base-url or LUCIMA_UPDATE_BASE_URL")
-    parsed_base = urlsplit(args.base_url.strip())
-    if parsed_base.scheme not in {"https", "http"} or not parsed_base.hostname \
-            or parsed_base.username or parsed_base.password or parsed_base.query or parsed_base.fragment:
-        raise SystemExit("Update base URL must be an HTTP(S) address without credentials, query, or fragment")
-    if args.release_dir and (args.windows_dir or args.android_apk):
+    if args.release_dir and (args.windows_dir or args.android_apk or args.ios_ipa):
         raise SystemExit("Use --release-dir or platform inputs, not both")
 
     release_dir = args.output_dir.resolve() / version
     release_dir.mkdir(parents=True, exist_ok=True)
     files: list[Path] = []
-    platforms: dict[str, dict | None] = {"windows": None, "android": None}
+    platforms: dict[str, dict | None] = dict.fromkeys(RELEASE_FORMATS)
 
     if args.release_dir:
-        if not args.update_url:
-            raise SystemExit("--release-dir requires --update-url or LUCIMA_UPDATE_URL")
         for platform, filename, kind in (
             ("windows", f"LucimaTools-windows-x64-{version}.zip", "windows-portable-zip"),
             ("android", f"LucimaTools-android-{version}.apk", "android-apk"),
+            ("ios", ipa_filename(version), RELEASE_FORMATS["ios"]),
         ):
             path = args.release_dir.resolve() / filename
             if not path.is_file():
                 continue
             if platform == "android":
                 validate_android(path, args.update_url)
+            elif platform == "ios":
+                validate_ipa(path, debug=False, update_url=args.update_url)
             else:
                 with zipfile.ZipFile(path) as archive:
                     names = archive.namelist()
@@ -343,6 +402,7 @@ def main() -> int:
             files.append(path)
 
     if args.windows_dir:
+        validate_windows(args.windows_dir, args.update_url)
         windows_zip = release_dir / f"LucimaTools-windows-x64-{version}.zip"
         create_windows_archive(args.windows_dir, windows_zip)
         files.append(windows_zip)
@@ -353,16 +413,23 @@ def main() -> int:
         source_apk = args.android_apk.resolve()
         if not source_apk.is_file():
             raise SystemExit(f"Android APK not found: {source_apk}")
+        validate_android(source_apk, args.update_url)
         android_apk = release_dir / f"LucimaTools-android-{version}.apk"
         shutil.copy2(source_apk, android_apk)
         files.append(android_apk)
         platforms["android"] = artifact(android_apk, args.base_url, version, "android-apk")
+    if args.ios_ipa:
+        validate_ipa(args.ios_ipa, debug=False, update_url=args.update_url)
+        ios_ipa = release_dir / ipa_filename(version)
+        if args.ios_ipa.resolve() != ios_ipa.resolve():
+            shutil.copy2(args.ios_ipa, ios_ipa)
+        files.append(ios_ipa)
+        platforms["ios"] = artifact(ios_ipa, args.base_url.strip(), version, RELEASE_FORMATS["ios"])
     if not files and not (args.allow_empty and args.development):
         raise SystemExit("No release artifacts supplied; use --allow-empty only for development")
 
     add_deltas(platforms, files, release_dir, args.output_dir.resolve(), version,
-               args.base_url.strip(), args.delta_from,
-               public_key=json.loads(args.public_key.read_text(encoding="utf-8")))
+               args.base_url, args.delta_from, public_key=public)
 
     resources = previous.get("resources")
     if args.encyclopedia_resources:
@@ -388,6 +455,8 @@ def main() -> int:
     }
     if resources is not None:
         payload["resources"] = resources
+    if args.revise_preview:
+        revise_preview(payload, args.revise_preview.read_bytes(), public, args.base_url)
     envelope = sign_payload(
         payload, args.private_key.expanduser().resolve(), args.public_key.resolve()
     )

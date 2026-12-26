@@ -1,6 +1,7 @@
 """Offline event-shop settlement and scheduler checks; no game connections."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -66,6 +67,51 @@ class ReplayClient(GameClient):
                   'Drop': {'Items': [{'Item': {'StaticID': definition['item'],
                                               'Count': count * definition['amount']}}]}}
         return self.transform(result) if self.transform else result
+
+
+class StoreUpgradeTests(unittest.TestCase):
+    def setUp(self):
+        self.bundled = json.loads((ROOT / 'assets/game_config.json').read_bytes())['activityStores']
+        self.source = json.loads((ROOT / 'assets/ark2_skill_static.json').read_bytes())['source']
+        self.legacy = deepcopy(self.bundled)
+        for sid in shop.REGULAR_STORES:
+            self.legacy['stores'].pop(sid)
+        self.manifest = {'catalog': self.bundled['catalog'], 'buildVersion': 18,
+                         'sources': {'staticdata': {'hash': self.source['staticdata_content_hash']}}}
+        self.enterContext(patch.dict(os.environ, {'ARK_ASSET_ROOT': str(ROOT)}))
+
+    def snapshot(self, data):
+        return runtime_data.Snapshot('old', {'assets/game_config.json': {'activityStores': data}}, self.manifest)
+
+    def test_event_only_cache_recovers_regular_shelves_before_rebuild(self):
+        snapshot = self.snapshot(self.legacy)
+        account = state()
+        account['ActivityDBSettingContainer']['SettingList'].append(
+            {'ActivityID': 'Version_VIPGIFT', 'IsIgnoreTime': True})
+        with patch.object(runtime_data, 'snapshot', return_value=snapshot):
+            self.assertEqual(shop.catalog(), self.bundled)
+            self.assertIs(shop.catalog(), shop.catalog())
+            visible = shop.status(account, now_ms=NOW)
+        self.assertEqual({s['id'] for s in visible['stores'] if s.get('regular')}, set(shop.REGULAR_STORES))
+        self.assertFalse(set(shop.REGULAR_STORES).intersection(self.legacy['stores']))
+        self.assertEqual(visible['dataVersion'], 'old')
+
+    def test_different_catalog_or_replaced_static_data_keeps_original_prices(self):
+        for kind in ('catalog', 'source'):
+            manifest = deepcopy(self.manifest)
+            if kind == 'catalog':
+                manifest['catalog'] = 'catalog_9999999'
+            else:
+                manifest['sources']['staticdata']['hash'] = '0' * 32
+            with self.subTest(kind=kind), patch.object(runtime_data, 'snapshot', return_value=runtime_data.Snapshot(
+                    kind, {'assets/game_config.json': {'activityStores': self.legacy}}, manifest)):
+                self.assertIs(shop.catalog(), self.legacy)
+
+    def test_complete_runtime_config_is_not_replaced(self):
+        current = deepcopy(self.bundled)
+        current['stores']['Normal']['goods'][0]['price'] += 1
+        with patch.object(runtime_data, 'snapshot', return_value=self.snapshot(current)):
+            self.assertIs(shop.catalog(), current)
 
 
 class ActivityStoreTests(unittest.TestCase):

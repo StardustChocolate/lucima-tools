@@ -41,27 +41,32 @@ class MaintenanceUITests(unittest.TestCase):
             <div class="acc-item" data-email="beta"><span class="acc-connection"></span></div>
           </div>''')
         self.page.add_style_tag(path=str(ROOT / 'frontend/style.css'))
+        self.page.add_script_tag(path=str(ROOT / 'frontend/shop-refresh.js'))
         self.page.add_script_tag(content='''
           let activeAccount = 'alpha';
           const $ = id => document.getElementById(id);
           const ACCOUNTS = {alpha:{connection:{connected:true}}, beta:{connection:{connected:true}}};
-          const shopRunning = {alpha:true, beta:true}, shopStopRequested = {};
-          const starSourceRunning = {alpha:true, beta:true}, starSourceStopRequested = {};
-          const customizedEquipRunning = {alpha:true, beta:true}, customizedEquipStopRequested = {};
-          const sweepRunning = {alpha:true, beta:true}, sweepStopRequested = {};
+          const sweeps = email => Object.values(ACCOUNTS[email].sweepRuns);
+          const stopped = email => sweeps(email).every(run=>run.stopRequested);
           const actRunning = {alpha:true, beta:true}, actStopReason = {};
           const DEV_LOOP_STATES = new Map([['alpha', {running:true, wake:() => wakes++}]]);
           const decisions = [], logs = [], toasts = [];
           let wakes = 0;
-          const setSecretShopStartState = () => {};
-          const setStarSourceStartState = () => {};
+          const api = async () => ({ok:true});
           const logTo = (...args) => logs.push(args);
           const showMessageToast = (...args) => toasts.push(args);
-          ACCOUNTS.alpha.secretShopPending = {id:'shop', resolve:decision => decisions.push(decision)};
-          ACCOUNTS.alpha.starSourcePending = {id:'star', resolve:decision => decisions.push(decision)};
+          const shops = email => ACCOUNTS[email].shopRuns;
+          for (const email of ['alpha','beta']) {
+            ACCOUNTS[email].shopRuns = {};
+            ACCOUNTS[email].customizedEquipRun = {stopRequested:false};
+            ACCOUNTS[email].sweepRuns = {hunt_sweep: {}, element_sweep: {}};
+            for (const id of ['secret','star']) {
+              shops(email)[id] = {email, id, star:id==='star', running:true, requests:new Set(),
+                pending:decision => decisions.push(decision)};
+            }
+          }
         ''' + '\n'.join(function_source(name) for name in (
-            'connectionBlockedMessage', 'stopManualTasksForMaintenance',
-            'resolveSecretShopPending', 'resolveStarSourcePending',
+            'connectionBlockedMessage', 'stopManualTasksForMaintenance', 'stopAccountSweeps', 'requestSweepStop',
             'renderConnectionState', 'applyConnectionState', 'updateAccountConnectionIndicator')))
 
     def tearDown(self):
@@ -73,11 +78,12 @@ class MaintenanceUITests(unittest.TestCase):
 
     def test_maintenance_stops_loops_and_pending_choices_without_affecting_other_accounts(self):
         self.maintenance()
-        self.assertEqual(self.page.evaluate('''[shopStopRequested.alpha, starSourceStopRequested.alpha,
-          customizedEquipStopRequested.alpha, sweepStopRequested.alpha, actStopReason.alpha === "connection",
+        self.assertEqual(self.page.evaluate('''[shops('alpha').secret.stopRequested, shops('alpha').star.stopRequested,
+          ACCOUNTS.alpha.customizedEquipRun.stopRequested, stopped('alpha'), actStopReason.alpha === "connection",
           DEV_LOOP_STATES.get('alpha').stopRequested]'''), [True] * 6)
-        self.assertFalse(self.page.evaluate('!!shopStopRequested.beta || !!sweepStopRequested.beta'))
-        self.assertEqual(self.page.evaluate('decisions.map(item => item.action)'), ['stop', 'stop'])
+        self.assertFalse(self.page.evaluate("Object.values(shops('beta')).some(run => run.stopRequested) || sweeps('beta').some(run=>run.stopRequested)"))
+        self.assertFalse(self.page.evaluate("ACCOUNTS.beta.customizedEquipRun.stopRequested"))
+        self.assertEqual(self.page.evaluate('decisions'), ['stop', 'stop'])
         self.assertEqual(self.page.evaluate('wakes'), 1)
         self.assertEqual(self.page.locator('#connStatus').inner_text(), '维护中')
         self.assertFalse(self.page.locator('#refreshBtn').is_enabled())
@@ -90,12 +96,12 @@ class MaintenanceUITests(unittest.TestCase):
         self.assertTrue(self.page.locator('#refreshBtn').is_enabled())
         self.page.evaluate("applyConnectionState('alpha', {connected:true, maintenanceEpoch:1})")
         self.assertEqual(self.page.locator('#connStatus').inner_text(), '已连接')
-        self.assertTrue(self.page.evaluate('shopStopRequested.alpha && sweepStopRequested.alpha && actStopReason.alpha'))
+        self.assertTrue(self.page.evaluate("shops('alpha').secret.stopRequested && stopped('alpha') && actStopReason.alpha"))
         self.assertEqual(self.page.evaluate('decisions.length'), 2)
 
     def test_browser_resuming_after_a_whole_maintenance_cycle_still_stops_old_loops(self):
         self.page.evaluate("applyConnectionState('alpha', {connected:true, maintenanceEpoch:1})")
-        self.assertTrue(self.page.evaluate('shopStopRequested.alpha && starSourceStopRequested.alpha'))
+        self.assertTrue(self.page.evaluate("shops('alpha').secret.stopRequested && shops('alpha').star.stopRequested"))
         self.assertEqual(self.page.locator('#connStatus').inner_text(), '已连接')
         self.assertEqual(self.page.evaluate('logs.length'), 0)
 

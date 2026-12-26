@@ -18,8 +18,9 @@ if "%TARGET%"=="" set "TARGET=all"
 if /i "%TARGET%"=="win"     goto do_win
 if /i "%TARGET%"=="windows" goto do_win
 if /i "%TARGET%"=="android" goto do_android
+if /i "%TARGET%"=="ios"     goto do_ios
 if /i "%TARGET%"=="all"     goto do_all
-echo Unknown target "%TARGET%". Use: win / android / all
+echo Unknown target "%TARGET%". Use: win / android / ios / all
 pause
 exit /b 1
 
@@ -27,6 +28,8 @@ exit /b 1
 call :win
 if errorlevel 1 goto failed
 call :android
+if errorlevel 1 goto failed
+call :ios
 if errorlevel 1 goto failed
 call :package_all
 if errorlevel 1 goto failed
@@ -46,11 +49,23 @@ call :package_android
 if errorlevel 1 goto failed
 goto summary
 
+:do_ios
+call :ios
+if errorlevel 1 goto failed
+call :package_ios
+if errorlevel 1 goto failed
+goto summary
+
+:ios
+echo.
+echo === [iOS] Building unsigned IPA for user signing ===
+python -B -X utf8 ios\build_client.py
+exit /b %errorlevel%
+
 :win
 echo.
 echo === [Windows] Building release package ===
-taskkill /F /IM LucimaTools.exe >nul 2>&1
-if exist "build\windows\dist\LucimaTools" rmdir /s /q "build\windows\dist\LucimaTools"
+REM PyInstaller --noconfirm replaces its own output. Do not stop a running client.
 python -m PyInstaller desktop\LucimaTools.spec --noconfirm --clean --distpath build\windows\dist --workpath build\windows\work
 exit /b %errorlevel%
 
@@ -74,7 +89,7 @@ popd
 exit /b %GRADLE_RESULT%
 
 :package_all
-python tools\package_release.py --clean --windows-dir build\windows\dist\LucimaTools --android-apk android\app\build\outputs\apk\release\app-release.apk --update-url "%LUCIMA_UPDATE_URL%"
+python tools\package_release.py --clean --windows-dir build\windows\dist\LucimaTools --android-apk android\app\build\outputs\apk\release\app-release.apk --ios-ipa build\ios\release\LucimaTools.ipa --update-url "%LUCIMA_UPDATE_URL%"
 exit /b %errorlevel%
 
 :package_win
@@ -83,6 +98,10 @@ exit /b %errorlevel%
 
 :package_android
 python tools\package_release.py --android-apk android\app\build\outputs\apk\release\app-release.apk --update-url "%LUCIMA_UPDATE_URL%"
+exit /b %errorlevel%
+
+:package_ios
+python tools\package_release.py --ios-ipa build\ios\release\LucimaTools.ipa --update-url "%LUCIMA_UPDATE_URL%"
 exit /b %errorlevel%
 
 :summary

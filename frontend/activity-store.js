@@ -70,11 +70,19 @@ function activityStoreHeadingHTML({ shops, shop, daysLeft, offset }, required) {
         aria-label="${s.regular ? name : '活动商店 · ' + name}${remaining ? '，' + remaining : ''}" title="${name}">
         <img src="${icon}" alt=""><span class="activity-store-tab-copy">${label}${remaining ? `<small>${remaining}</small>` : ''}</span></button>`;
     }).join('')}</div>
-    <div class="activity-store-heading">
+    <div class="activity-store-heading${shop.endMs == null ? '' : ' has-deadline'}">
       <div class="guild-store-balances">${Object.entries(shop.wallet || {}).map(([sid, count]) =>
-        `<span title="${required ? '持有数量 / 所需数量' : '持有数量'}"><img src="${itemIcon(sid)}" alt=""><b>${fmtNum2(count)}</b>${required ? `<span>/ ${fmtNum2(required[sid])}</span>` : ''}</span>`).join('')}</div>
-      <span class="tdesc">${shop.endMs == null ? '' : `兑换截止：${fmtClock(shop.endMs + offset)}`}</span>
+        `<span title="${required ? '持有数量 / 所需数量' : '持有数量'}"><img src="${itemIcon(sid)}" alt=""><span class="activity-store-amount"><b>${fmtNum2(count)}</b>${required ? `<span>/ ${fmtNum2(required[sid])}</span>` : ''}</span></span>`).join('')}</div>
+      ${shop.endMs == null ? '' : `<span class="activity-store-deadline">兑换截止<span>：</span><time>${fmtClock(shop.endMs + offset)}</time></span>`}
+      <label class="bt-opt activity-store-all">全选<input type="checkbox">${checkboxUIHTML()}</label>
     </div>`;
+}
+
+function syncActivityStoreAll(input, goods, isPicked, disabled = false) {
+  const count = goods.filter(isPicked).length;
+  input.disabled = disabled || !goods.length;
+  input.checked = count > 0 && count === goods.length;
+  input.indeterminate = count > 0 && count < goods.length;
 }
 
 function activityStoreProductParts(good, shop, extraNote = '') {
@@ -117,6 +125,7 @@ function renderActivityStoreProgress(id = 'activity_store', data = null) {
   const shape = JSON.stringify([email, state, shop?.id, daysLeft, [...selected], periods]);
   if (root._activityStoreShape === shape) return;
   root._activityStoreShape = shape;
+  root._activityStoreState = state;
   if (!shop) {
     host.innerHTML = `<div class="tdesc">${filterEscape(state.stores?.length ? '暂无开放的商店' : state.note || '暂无开放的商店')}</div>`;
     return;
@@ -146,22 +155,54 @@ function renderActivityStoreProgress(id = 'activity_store', data = null) {
     ui.activityStoreTab = button.dataset.eventStore;
     renderActivityStoreProgress(id, state);
   }));
-  host.querySelectorAll('[data-event-good] input').forEach(input => input.addEventListener('change', async () => {
+  const savePicks = async (targets, checked) => {
     const account = ACCOUNTS[email];
-    if (!account || email !== activeAccount) return;
-    const items = new Set(account.params?.[id]?.items || []);
-    const sid = input.closest('[data-event-good]').dataset.eventGood;
-    const periods = {...account.params?.[id]?.periods};
+    if (email !== activeAccount || accountUiState(email) !== ui || !host.isConnected) return;
+    const previous = account.params?.[id];
+    const items = new Set(previous?.items || []);
+    const periods = {...previous?.periods};
     if (shop.id in periods && periods[shop.id] !== shop.startMs)
       shop.goods.forEach(g => items.delete(g.id));
     if (!shop.regular) periods[shop.id] = shop.startMs;
-    input.checked ? items.add(sid) : items.delete(sid);
-    account.params = {...account.params, [id]: {...account.params?.[id], items: [...items], periods}};
-    renderActivityStoreProgress(id, state);
+    for (const good of targets) checked ? items.add(good.id) : items.delete(good.id);
+    const next = {...previous, items: [...items], periods};
+    account.params = {...account.params, [id]: next};
+    renderActivityStoreProgress(id, root._activityStoreState);
     try {
-      await api('/api/toggles', {account: email, toggles: account.toggles, params: {[id]: account.params[id]}});
-    } catch (error) { logTo(email, `保存购买目标失败：${error.message}`, 'err'); }
-  }));
+      await api('/api/toggles', {account: email, toggles: account.toggles, params: {[id]: next}});
+    } catch (error) {
+      if (account.params?.[id] === next) {
+        if (previous) account.params[id] = previous;
+        else delete account.params[id];
+        if (email === activeAccount && ACCOUNTS[email] === account) renderActivityStoreProgress(id);
+      }
+      logRequestFailure(email, '保存购买目标失败', error);
+    }
+  };
+  host.querySelectorAll('[data-event-good] input').forEach((input, i) => {
+    input.addEventListener('change', () => savePicks([goods[i]], input.checked));
+  });
+  const all = host.querySelector('.activity-store-all input');
+  syncActivityStoreAll(all, goods, isPicked);
+  all.addEventListener('change', async () => {
+    if (!all.checked) return savePicks(goods, false);
+    syncActivityStoreAll(all, goods, isPicked);
+    const confirmed = await openConfirmDialog({
+      title: '全选当前商店商品？', message: '全选会实时生效，确定商店中没有不想购买的物品吗？',
+      confirmLabel: '确认全选', icon: 'ui-circle-check', tone: 'warning', returnFocus: all,
+    });
+    if (!confirmed || !host.isConnected || email !== activeAccount || accountUiState(email) !== ui) return;
+    // Stock and balances may refresh while the dialog is open. Only accept the same shelf.
+    const current = activityStoreView(root._activityStoreState, ui.activityStoreTab);
+    const ids = new Set(goods.map(g => g.id));
+    if (current.shop?.id !== shop.id || current.shop.startMs !== shop.startMs ||
+        current.goods.length !== ids.size || current.goods.some(g => !ids.has(g.id))) {
+      renderActivityStoreProgress(id, root._activityStoreState);
+      showMessageToast('商店已更新，请重新选择商品', 'warn');
+      return;
+    }
+    await savePicks(goods, true);
+  });
 }
 
 function renderStoreWidget(t) {
@@ -199,6 +240,37 @@ function reloadStoreAfterStateSync(email) {
   const root = $('store-store_buy');
   if (root?._manualStoreAccount === email && !root.querySelector('.shop-body').classList.contains('hidden')) {
     return loadManualStore('store_buy');
+  }
+}
+
+// A game-data rebuild can finish after login, without changing the account or
+// producing a task log. Both panels use the same locally computed shelf.
+async function syncStoreDataVersion(email, version) {
+  if (!version || email !== activeAccount) return;
+  const ui = accountUiState(email), auto = $('auto-activity_store');
+  if (!ui || ui.manualStoreLoad || ui.manualStorePurchase || auto?._activityStoreLoading || ui.storeSync) return;
+  const stale = shelf => shelf?.dataVersion && shelf.dataVersion !== version;
+  const refreshAuto = accountPanelExpanded('auto:activity_store') && stale(auto?._activityStoreState);
+  const refreshManual = accountPanelExpanded('manual:store_buy') && stale(ui.manualStore);
+  if (!refreshAuto && !refreshManual) return;
+  if (Date.now() < ui.storeSyncRetryAt) return;
+  ui.storeSync = true;
+  try {
+    const shelf = await api('/api/activity-store/options?account=' + encodeURIComponent(email));
+    if (activeAccount !== email || accountUiState(email) !== ui || shelf.dataVersion !== version ||
+        ui.manualStorePurchase || ui.manualStoreLoad || auto?._activityStoreLoading) return;
+    setAccountOptionCache('activityStore', shelf, email);
+    if (stale(NEXT_CLAIMS.activity_store)) NEXT_CLAIMS.activity_store = shelf;
+    if (refreshAuto && stale(auto._activityStoreState)) renderActivityStoreProgress('activity_store', shelf);
+    if (refreshManual && stale(ui.manualStore)) {
+      ui.manualStore = shelf;
+      renderManualStore('store_buy');
+    }
+  } catch (error) {
+    ui.storeSyncRetryAt = Date.now() + 30000;
+    logRequestFailure(email, '更新商店货架失败', error);
+  } finally {
+    ui.storeSync = false;
   }
 }
 
@@ -270,9 +342,9 @@ function renderManualStore(id) {
     if (!Number.isSafeInteger(count) || count < 1) return good.limit > 0 ? good.limit : 1;
     return good.limit > 0 ? Math.min(count, good.limit) : count;
   };
-  const saveItem = (good, patch) => {
+  const saveItems = (targets, patch) => {
     const items = itemsFor(shop) || {};
-    items[good.id] = { ...items[good.id], ...patch };
+    for (const good of targets) items[good.id] = { ...items[good.id], ...patch };
     settings.stores[shop.id] = { startMs: shop.startMs ?? null, items };
     saveSettings();
   };
@@ -309,9 +381,12 @@ function renderManualStore(id) {
     <button type="button" class="btn primary manual-store-buy">${purchase ? '购买中…' : '批量购买'}</button>
   </div>`;
   bindActivityStoreImages(host);
+  const all = host.querySelector('.activity-store-all input');
+  const rows = host.querySelectorAll('[data-manual-good]');
   const summary = host.querySelector('.manual-store-summary');
   const buyButton = host.querySelector('.manual-store-buy');
   const updateSummary = () => {
+    syncActivityStoreAll(all, goods, good => isChosen(shop, good), purchase);
     const selection = selectedItems();
     const costs = new Map();
     for (const { shop, good } of selection) {
@@ -324,7 +399,7 @@ function renderManualStore(id) {
     summary.querySelector('b').textContent = selection.length ? `已选 ${selection.length} 项` : '未选择商品';
     summary.querySelector('.guild-store-balances').innerHTML = [...costs].map(([currency, { price, balance }]) =>
       `<span class="${price > balance ? 'short' : ''}" title="预计花费 / 持有数量"><img src="${itemIcon(currency)}" alt="">
-        <b>${fmtNum2(price)}</b><span>/ ${fmtNum2(balance)}</span></span>`).join('');
+        <span class="activity-store-amount"><b>${fmtNum2(price)}</b><span>/ ${fmtNum2(balance)}</span></span></span>`).join('');
     buyButton.disabled = purchase || !selection.length;
   };
   updateSummary();
@@ -336,7 +411,15 @@ function renderManualStore(id) {
     saveSettings();
     renderManualStore(id);
   }));
-  host.querySelectorAll('[data-manual-good]').forEach((row, i) => {
+  all.addEventListener('change', () => {
+    saveItems(goods, { chosen: all.checked });
+    rows.forEach(row => {
+      row.querySelector('input[type="checkbox"]').checked = all.checked;
+      row.classList.toggle('selected', all.checked);
+    });
+    updateSummary();
+  });
+  rows.forEach((row, i) => {
     const good = goods[i];
     const input = row.querySelector('.count-in');
     const check = row.querySelector('input[type="checkbox"]');
@@ -344,7 +427,7 @@ function renderManualStore(id) {
       const saveCount = count => {
         if (Number.isSafeInteger(count)) {
           const requested = Math.max(1, count);
-          saveItem(good, { count: good.limit > 0 ? Math.min(requested, good.limit) : requested });
+          saveItems([good], { count: good.limit > 0 ? Math.min(requested, good.limit) : requested });
         }
         updateSummary();
       };
@@ -356,7 +439,7 @@ function renderManualStore(id) {
       }));
     }
     check.addEventListener('change', () => {
-      saveItem(good, { chosen: check.checked });
+      saveItems([good], { chosen: check.checked });
       row.classList.toggle('selected', check.checked);
       updateSummary();
     });
@@ -389,7 +472,7 @@ async function purchaseManualStoreGoods(id, ui, picks) {
     logResult({ ...result, name: '商店购买', lines }, '', email);
   } catch (error) {
     ui.manualStore = null;
-    logTo(email, `商店购买失败：${error.message}`, 'err');
+    logRequestFailure(email, '商店购买失败', error);
   } finally {
     ui.manualStorePurchase = null;
     if (activeAccount === email && accountUiState(email) === ui) {

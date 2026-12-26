@@ -290,7 +290,7 @@ function applyGuildSnapshot(account, value) {
       applyStatus(account, data.status, data.nextClaims, data.arena, data.connection, data.redeemCodes);
     } catch (error) {
       if (ACCOUNTS[account] === session) {
-        logTo(account, `[佣兵团] 刷新失败：${error.message}`, 'err');
+        logRequestFailure(account, '[佣兵团] 刷新失败', error);
       }
     } finally {
       st.refreshPending = false;
@@ -345,7 +345,7 @@ function applyGuildSnapshot(account, value) {
           const holder = $('guildAidItem');
           delete holder.dataset.selection;
           holder.textContent = '材料加载失败，请重新打开选项重试';
-          logTo(account, `[佣兵团] ${error.message}`, 'err');
+          logTo(account, `[佣兵团] ${filterEscape(error.message)}`, 'err');
         }
     }});
     $('guildAidChoices').innerHTML = Object.entries(aidLabels).map(([key, label]) =>

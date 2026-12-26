@@ -20,7 +20,7 @@ class ReleaseDistributionTests(unittest.TestCase):
         self.directory = self.enterContext(tempfile.TemporaryDirectory(prefix="lucima-release-"))
         self.root = Path(self.directory)
 
-    def test_manifest_reuses_exact_archive_and_retains_minimum_version(self):
+    def test_manifest_reuses_exact_archive_and_defaults_to_current_minimum(self):
         version = publish_update.current_version()
         release = self.root / version
         release.mkdir()
@@ -51,15 +51,18 @@ class ReleaseDistributionTests(unittest.TestCase):
             serialization.NoEncryption(),
         ))
         public_path.write_text(json.dumps(public))
+        legacy = self.root / "deploy/update-server/stable.json"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_bytes(b"obsolete manifest must never be read")
         arguments = [
             "publish_update", "--release-dir", str(release), "--update-url", endpoint,
-            "--base-url", "https://download.example", "--manifest", str(manifest),
+            "--base-url", "https://download.example",
             "--output-dir", str(self.root),
             "--private-key", str(private_path), "--public-key", str(public_path),
         ]
+        env = {"LUCIMA_MIN_SUPPORTED": "", "LUCIMA_UPDATE_BASE_URL": "", "LUCIMA_REVISE_PREVIEW": ""}
         with patch.object(publish_update, "ROOT", self.root), \
-                patch.object(sys, "argv", arguments), patch.dict(os.environ, {"LUCIMA_MIN_SUPPORTED": ""}), \
-                patch.object(publish_update, "existing_manifest", return_value={"minSupportedVersion": "1.2.1"}):
+                patch.object(sys, "argv", arguments), patch.dict(os.environ, env):
             self.assertEqual(publish_update.main(), 0)
         payload = verify_manifest_envelope(manifest.read_bytes(), public_key=public)
         artifact = payload["platforms"]["windows"]
@@ -72,6 +75,38 @@ class ReleaseDistributionTests(unittest.TestCase):
         self.assertEqual(payload["channel"], "preview")
         self.assertFalse((self.root / "stable.json").exists())
         self.assertIsNone(payload["platforms"]["android"])
+
+        def write_previous(path, channel, minimum):
+            prior = {**payload, "latestVersion": "1.3.8", "channel": channel, "minSupportedVersion": minimum}
+            publish_update.write_manifest(path, publish_update.sign_payload(prior, private_path, public_path))
+
+        stable = self.root / "stable.json"
+        write_previous(stable, "stable", "1.2.3")
+        stable_bytes = stable.read_bytes()
+        with patch.object(publish_update, "ROOT", self.root), \
+                patch.object(sys, "argv", arguments), patch.dict(os.environ, env):
+            for source, expected in (("stable", "1.2.3"), ("preview", "1.2.4"), ("explicit", "1.2.5")):
+                with self.subTest(source=source):
+                    if source == "stable":
+                        manifest.unlink()
+                    elif source == "preview":
+                        write_previous(manifest, "preview", expected)
+                    else:
+                        os.environ["LUCIMA_MIN_SUPPORTED"] = expected
+                    self.assertEqual(publish_update.main(), 0)
+                    result = verify_manifest_envelope(manifest.read_bytes(), public_key=public)
+                    self.assertEqual(result["minSupportedVersion"], expected)
+                    self.assertEqual(stable.read_bytes(), stable_bytes)
+            # Even a valid signature must not let an obsolete server supply metadata.
+            old_artifact = {**artifact, "url": "https://other.example/releases/old.zip"}
+            old = {**payload, "platforms": {"windows": old_artifact}}
+            publish_update.write_manifest(manifest, publish_update.sign_payload(old, private_path, public_path))
+            old_bytes = manifest.read_bytes()
+            with self.assertRaisesRegex(SystemExit, "当前更新服务器"):
+                publish_update.main()
+            self.assertEqual(manifest.read_bytes(), old_bytes)
+            self.assertEqual(stable.read_bytes(), stable_bytes)
+        self.assertEqual(archive_path.read_bytes(), original)
 
     def test_release_notes_do_not_reuse_another_version(self):
         (self.root / "CHANGELOG.md").write_text("## [1.2.5]\n- Existing notes\n", encoding="utf-8")

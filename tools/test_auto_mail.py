@@ -3,6 +3,8 @@
 import unittest
 from unittest.mock import Mock, call, patch
 
+import httpx
+
 from backend import accounts, appcore, config, tasks
 from backend.game_client import GameClient, GameError, GameMessage
 from backend.updater import service as update_service
@@ -60,6 +62,31 @@ class AutoMailTests(unittest.TestCase):
 
     def cached(self):
         return tasks._cached_mails(self.client.account_state)
+
+    def test_mail_network_failure_has_context_and_original_text_without_an_extra_request(self):
+        self.enable()
+        raw = "[Errno 11001] getaddrinfo failed"
+        self.client.call.side_effect = [httpx.ConnectError(raw), {"Mails": []}]
+        result, = self.account.run_due()
+        detail = f"邮件查询失败，网络连接异常：{raw}"
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["detail"], detail)
+        entry, = self.account.logs_since(0)
+        self.assertEqual(entry["result"]["lines"], [detail])
+        self.assertEqual(self.account.run_due(), [])
+        self.client.call.assert_called_once()
+        self.now += tasks.TASK_RETRY_MS
+        self.assertTrue(self.account.run_due()[0]["ok"])
+        self.assertEqual(self.client.call.call_count, 2)
+
+    def test_daily_relogin_retains_retry_hint_on_disconnect(self):
+        self.account._state_refresh_at = 0
+        raw = "Server disconnected without sending a response."
+        self.client.bootstrap.side_effect = httpx.RemoteProtocolError(raw)
+        self.assertFalse(self.account._refresh_state_if_due())
+        entry, = self.account.logs_since(0)
+        self.assertEqual(entry["result"]["detail"],
+                         f"重登失败，网络连接异常：{raw}，沿用旧快照，自动任务等待重登，5 分钟后重试")
 
     def test_enable_claims_cached_mail_first_then_fetches_with_latest_cursor(self):
         old = mail("old", sent=NOW - 3000, received=True)
@@ -306,6 +333,70 @@ class AutoMailTests(unittest.TestCase):
         other.client.call.assert_not_called()
         self.assertEqual(self.client.call.call_args_list, [
             call(QUERY, {"MailID": "new"}), call(CLAIM, {"MailIDList": ["new"]}),
+        ])
+
+    def test_manual_single_mail_uses_only_selected_id_and_ignores_auto_reservation(self):
+        chosen = mail("chosen", items=("3",), expires=NOW + 36 * 3600_000)
+        other = mail("other", items=("2",))
+        self.cache(other, chosen, mail("expired", expires=NOW))
+        self.account.params[TASK] = {"reserveStamina": True, "expiryHours": 8}
+        self.assertEqual(self.account.mail_claim_status()["reservedCount"], 1)
+        self.client.call.return_value = confirmations(other, chosen, chosen)
+        before = tasks.mailbox_snapshot(self.client)
+        with patch.object(appcore, "_require", return_value=self.account):
+            result, = appcore.run(self.account.email, ["claim_mail"],
+                                  {"claim_mail": {"mailId": "chosen"}})["results"]
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["name"], tasks.TASKS[TASK]["name"])
+        self.assertEqual(result["detail"], "共领取 1 封邮件")
+        self.assertEqual(len(result["raw"]), 1)
+        self.client.call.assert_called_once_with(CLAIM, {"MailIDList": ["chosen"]})
+        after = tasks.mailbox_snapshot(self.client)
+        self.assertGreater(after["revision"], before["revision"])
+        self.assertEqual([m["id"] for m in after["mails"]], ["other"])
+        self.assertEqual(self.account.mail_claim_status()["reservedCount"], 0)
+
+    def test_invalid_or_stale_single_mail_id_never_falls_back_to_all(self):
+        self.cache(mail("available"), mail("received", received=True), mail("expired", expires=NOW))
+        for mid in ("received", "expired", "gone"):
+            with self.subTest(mid=mid):
+                result = tasks.task_claim_mail(self.client, {"mailId": mid})
+                self.assertTrue(result["skipped"])
+        for params in ({"mailId": None}, {"mailId": ""}, {"mailId": " "}, {"mailId": ["available"]},
+                       {"id": "available"}, [], "available"):
+            with self.subTest(params=params):
+                self.assertFalse(tasks.task_claim_mail(self.client, params)["ok"])
+        self.client.call.assert_not_called()
+        self.assertFalse(self.cached()["available"]["IsReceived"])
+
+    def test_retry_single_mail_reconciles_lost_response_before_any_resubmission(self):
+        selected = mail("selected")
+        self.cache(selected, mail("other"))
+        self.client.call.side_effect = [GameError("lost"), {"Mails": []},
+                                        {"Mails": [mail("selected", received=True)]}]
+        params = {"mailId": "selected"}
+        self.assertFalse(tasks.task_claim_mail(self.client, params)["ok"])
+        self.assertFalse(tasks.task_claim_mail(self.client, params)["ok"])
+        self.assertTrue(tasks.task_claim_mail(self.client, params)["skipped"])
+        self.assertEqual(self.client.call.call_args_list, [
+            call(CLAIM, {"MailIDList": ["selected"]}),
+            call(QUERY, {"MailID": "other"}), call(QUERY, {"MailID": "other"}),
+        ])
+        self.assertTrue(self.cached()["selected"]["IsReceived"])
+        self.assertFalse(self.cached()["other"]["IsReceived"])
+
+    def test_single_mail_retry_only_reclaims_after_confirmation_then_batch_claims_rest(self):
+        chosen, rest = mail("chosen"), mail("rest")
+        self.cache(chosen, rest)
+        self.client.call.side_effect = [confirmations(rest), {"Mails": [chosen]}, confirmations(chosen),
+                                        {"Mails": []}, confirmations(rest)]
+        self.assertFalse(tasks.run_task(self.client, "claim_mail", {"mailId": "chosen"})["ok"])
+        self.assertTrue(tasks.run_task(self.client, "claim_mail", {"mailId": "chosen"})["ok"])
+        self.assertTrue(tasks.run_task(self.client, "claim_mail", {})["ok"])
+        self.assertEqual(self.client.call.call_args_list, [
+            call(CLAIM, {"MailIDList": ["chosen"]}), call(QUERY, {"MailID": "chosen"}),
+            call(CLAIM, {"MailIDList": ["chosen"]}), call(QUERY, {"MailID": "chosen"}),
+            call(CLAIM, {"MailIDList": ["rest"]}),
         ])
 
     def test_manual_mailbox_hides_expired_and_received_messages(self):

@@ -70,7 +70,7 @@
 
 ## 早期集成来源与保留接口
 
-功能来源：[PR #2](https://github.com/StardustChocolate/lucima-tools/pull/2)，提交 `45c0756b35d381e41aeeca72abc8106dd2ffb63d`，作者 `sk <710596173@qq.com>`。
+功能来源：[PR #2](https://github.com/StardustChocolate/lucima-tools/pull/2)，提交 `45c0756b35d381e41aeeca72abc8106dd2ffb63d`，作者 `sk`。
 
 PR 作者记录的协议证据来自第三方参考工具的 ARM64 AOT 反汇编（`libapp.so`、`full.asm`、`pp.txt`）。下述旧接口与地址保留用于核对其记录；本轮没有独立重做该参考工具的反汇编，也没有使用真实账号验证奖励或购买。它们不是当前游戏客户端的通用偏移，当前页面以本文开头的流程为准。
 

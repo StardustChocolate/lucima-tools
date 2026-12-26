@@ -21,6 +21,7 @@ from . import config
 from . import game_clock
 from .game_client import GameError
 from .logutil import log
+from .task_state import task_step
 from .tasks import _abyss_scene_records, _build_role_for_battle, _oid, _to_send_format
 from .abyss_state import (enabled, fantasy_config, initialize_units, metadata as _battle_metadata,
                           status_properties, sync_units, sync_activity_support)
@@ -449,6 +450,7 @@ async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_
     check_cancelled()
     if single_team:
         c._activity_pending = (state, scene_id)
+    task_step("创建战斗房间")
     room = c.call("RoomHandler.CreateRoomByScene", c._auth_data({"SceneID": scene_id}))
     room_id = _room_value(room.get("_id"))
     server_id = room.get("ServerID")
@@ -462,6 +464,7 @@ async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_
     # The platform's default CA store can lack the RoomServer certificate's root.
     tls_options = {"ssl": httpx.create_ssl_context()} if url.startswith("wss://") else {}
     timeout = 20
+    task_step("连接战斗房间")
     async with connect(url, extra_headers=headers, max_size=8 * 1024 * 1024, max_queue=4,
                        read_limit=64 * 1024, write_limit=64 * 1024,
                        compression=None, ping_interval=None, open_timeout=timeout, **tls_options) as ws:
@@ -536,7 +539,10 @@ async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_
             sync_units(msg, units)
             round_result = msg.get("RoundResult") or {}
             if round_result.get("NowWaveIndex") in range(len(fantasy["Waves"])):
-                wave_index = int(round_result["NowWaveIndex"])
+                next_wave = int(round_result["NowWaveIndex"])
+                if wave_index != next_wave:
+                    wave_index = next_wave
+                    task_step(f"第 {wave_index + 1} 波" if single_team else ("下半场" if wave_index else "上半场"))
             if "RoundResult" in msg or "ActionResult" in msg:
                 publish_progress()
             souls = (msg.get("RoundResult") or {}).get("CampSoulList")
@@ -551,6 +557,7 @@ async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_
                             "Index": client_index, "OID": client_oid}
                 await send(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")), {"type": "battle_start"})
                 sent_start = True
+                task_step("第 1 波" if single_team else "上半场")
             if msg.get("HB") == 0:
                 await send('{"HB":1}')
             step = msg.get("Step")
@@ -618,8 +625,10 @@ async def _run(c, scene_id: str, waves: dict, *, use_soul: bool = False, cancel_
             if step in ("StartRound", "RoleAction") and handled_turn is not None and handled_turn[1] is None:
                 handled_turn = None
             if "NetBattleGameOverCmd" in msg:
+                task_step("等待战斗结算")
                 await send(json.dumps(msg, separators=(",", ":")), {"type": "game_over_ack"})
             if "BattleEndData" in msg:
+                task_step("战斗结算")
                 result = msg.get("BattleEndData") or {}
                 reward = msg.get("SceneRewardData") or {}
                 if isinstance(msg.get("SceneRewardData"), dict):

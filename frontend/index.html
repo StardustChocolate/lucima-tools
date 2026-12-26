@@ -4,8 +4,11 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>LucimaTools · 璐茜玛的深层幻影</title>
-  <link rel="icon" type="image/png" href="/assets/app-icon.png?v=77">
-  <link rel="stylesheet" href="/static/style.css?v=397">
+  <link rel="icon" type="image/png" href="/assets/app-icon.png?v=78">
+  <link rel="stylesheet" href="/static/style.css?v=417">
+  <link rel="stylesheet" href="/static/equipment-card.css?v=2">
+  <link rel="stylesheet" href="/static/roster-equipment.css?v=2">
+  <link rel="stylesheet" href="/static/intro/intro.css?v=4">
   <link rel="stylesheet" href="/static/encyclopedia-card.css?v=7">
   <link rel="stylesheet" href="/static/encyclopedia-bond.css?v=1">
 </head>
@@ -204,6 +207,10 @@
       <path d="M9.09 9a3 3 0 1 1 5.83 1c0 2-3 3-3 3"></path>
       <path d="M12 17h.01"></path>
     </symbol>
+    <!-- LucimaTools 四角光纹，单条光纹沿局部 X 轴向外。 -->
+    <defs>
+      <path id="lucima-task-ray" transform="rotate(135)" d="M-319 -283 C-337 -321 -321 -337 -283 -319 C-226 -293 -161 -226 -111 -163 Q-93 -140 -113 -120 L-120 -113 Q-140 -93 -163 -111 C-226 -161 -293 -226 -319 -283 Z"></path>
+    </defs>
   </svg>
   <!-- ===================== 登录视图 ===================== -->
   <div class="login-view" id="loginView">
@@ -308,16 +315,22 @@
             </div>
           </div>
 
-          <!-- 团员 / 物品 -->
+          <!-- 背包 -->
           <div class="card">
-            <div class="card-title"><span class="dot"></span>团员与物品</div>
-            <div class="roster-tabs">
-              <button class="rtab active" data-rtab="heroes">团员<span class="rtab-n" id="heroCount"></span></button>
-              <button class="rtab" data-rtab="items">物品<span class="rtab-n" id="itemCount"></span></button>
+            <div class="card-title"><span class="dot"></span>背包</div>
+            <div class="roster-tabs" role="group" aria-label="背包分类">
+              <button type="button" class="rtab active" data-rtab="heroes" aria-controls="rosterHeroes" aria-pressed="true">团员<span class="rtab-n" id="heroCount"></span></button>
+              <button type="button" class="rtab" data-rtab="items" aria-controls="rosterItems" aria-pressed="false">物品<span class="rtab-n" id="itemCount"></span></button>
+              <button type="button" class="rtab" data-rtab="equipment" aria-controls="rosterEquipment" aria-pressed="false">装备<span class="rtab-n" id="equipmentCount"></span></button>
             </div>
             <div class="roster-body">
               <div class="roster-pane active" id="rosterHeroes"><div class="roster-empty">登录后加载…</div></div>
               <div class="roster-pane" id="rosterItems"><div class="roster-empty">登录后加载…</div></div>
+              <div class="roster-pane" id="rosterEquipment">
+                <div id="rosterEquipmentStatus" class="roster-empty" role="status"></div>
+                <div id="rosterEquipmentFilters" role="group" aria-label="装备筛选" hidden></div>
+                <div id="rosterEquipmentGrid" class="roster-equipment-grid"></div>
+              </div>
             </div>
           </div>
         </section>
@@ -775,6 +788,22 @@
               <span class="dot"></span>运行日志
               <button class="mini" id="clearLogBtn">清空</button>
             </div>
+            <template id="logTaskTemplate">
+              <span class="log-task">
+                <svg class="log-task-mark" aria-hidden="true" viewBox="0 0 740 740" fill="currentColor" stroke="currentColor" stroke-linejoin="round" stroke-width="27">
+                  <g transform="translate(370 370)">
+                    <g class="log-task-turn">
+                      <g transform="rotate(-135)"><use href="#lucima-task-ray"></use></g>
+                      <g transform="rotate(-45)"><use href="#lucima-task-ray"></use></g>
+                      <g transform="rotate(45)"><use href="#lucima-task-ray"></use></g>
+                      <g transform="rotate(135)"><use href="#lucima-task-ray"></use></g>
+                    </g>
+                  </g>
+                </svg>
+                <span class="log-task-label" role="status"></span>
+                <span class="log-task-meta"></span>
+              </span>
+            </template>
             <pre class="log" id="log"></pre>
             <div class="log-dock-setting">
               <span>底部日志</span>
@@ -817,6 +846,7 @@
               <div class="settings-row-content">
                 <div class="field download-path-field">
                   <div class="download-path-row">
+                    <output id="iosDownloadPath" class="hidden" aria-label="下载路径"></output>
                     <input id="downloadPathInput" type="text" aria-label="下载路径" autocomplete="off" spellcheck="false">
                     <button class="btn ghost download-path-button" id="browseDownloadPathBtn" type="button" title="浏览下载路径" aria-label="浏览下载路径"><svg aria-hidden="true"><use href="#ui-folder-open"></use></svg><span>浏览</span></button>
                     <button class="mini download-path-button" id="resetDownloadPathBtn" type="button" title="恢复默认下载路径" aria-label="恢复默认下载路径"><svg aria-hidden="true"><use href="#ui-rotate-ccw"></use></svg><span>恢复默认</span></button>
@@ -827,6 +857,22 @@
             </div>
           </div>
 
+          <div id="iosBackgroundSettings" class="hidden">
+            <h3 class="settings-heading">后台设置</h3>
+            <div class="card settings-group">
+              <label class="settings-row ios-audio-row">
+                <span class="settings-row-copy">
+                  <b>使用极低音频维持后台</b>
+                  <small id="iosAudioHelp">持续播放轻微海浪声，可能增加耗电。播放中断后需手动重新开启。</small>
+                  <small id="iosAudioNotice" role="status"></small>
+                </span>
+                <span class="target-score-toggle">
+                  <input id="iosAudioEnabled" type="checkbox" role="switch" aria-label="使用极低音频维持后台" aria-describedby="iosAudioHelp iosAudioNotice" disabled>
+                  <span class="target-score-switch" aria-hidden="true"></span>
+                </span>
+              </label>
+            </div>
+          </div>
           <h3 class="settings-heading">运行与任务</h3>
           <div class="card settings-group">
             <div class="settings-row settings-row-block">
@@ -857,10 +903,7 @@
             </div>
           </div>
 
-          <!-- 开发者模式入口：一个没有任何标签/提示/按钮的输入框，输对口令才显出下面
-               的控制台卡片。故意不写 placeholder、不加说明文字。口令在后端校验
-               （backend/config.py DEV_PASSPHRASE），前端不写死。 -->
-          <div class="dev-gate"><input id="devGate" type="text" spellcheck="false"
+          <div class="dev-gate"><input id="devGate" type="password" spellcheck="false"
                  autocomplete="off" autocapitalize="off"></div>
           <div class="card" id="devConsoleCard" style="display:none">
             <div class="card-title"><span class="dot"></span>开发者模式</div>
@@ -1168,7 +1211,7 @@
     </div>
   </div>
 
-  <script src="/static/encyclopedia-scaling.js?v=1"></script>
+  <script src="/static/encyclopedia-scaling.js?v=2"></script>
   <script src="/static/encyclopedia-data.js?v=2"></script>
   <script src="/static/encyclopedia-bond-template.js?v=1"></script>
   <script src="/static/encyclopedia-bond.js?v=1"></script>
@@ -1181,12 +1224,19 @@
   <script src="/static/voting.js?v=2"></script>
   <script src="/static/reward-track.js?v=4"></script>
   <script src="/static/anniversary.js?v=3"></script>
-  <script src="/static/activity-store.js?v=17"></script>
-  <script src="/static/gacha.js?v=22"></script>
+  <script src="/static/activity-store.js?v=20"></script>
+  <script src="/static/task-status.js?v=1"></script>
+  <script src="/static/gacha.js?v=23"></script>
   <script src="/static/gacha-history.js?v=31"></script>
-  <script src="/static/equipment-sale.js?v=13"></script>
+  <script src="/static/equipment-card.js?v=4"></script>
+  <script src="/static/roster-equipment.js?v=2"></script>
+  <script src="/static/equipment-sale.js?v=14"></script>
   <script src="/static/saved-login.js?v=2"></script>
-  <script src="/static/app.js?v=348"></script>
+  <script src="/static/intro/tracks.js?v=3"></script>
+  <script src="/static/intro/transition.js?v=3"></script>
+  <script src="/static/intro/intro.js?v=6"></script>
+  <script src="/static/shop-refresh.js?v=4"></script>
+  <script src="/static/app.js?v=374"></script>
   <script src="/static/guild.js?v=16"></script>
   <script src="/static/guild-store.js?v=5"></script>
 </body>

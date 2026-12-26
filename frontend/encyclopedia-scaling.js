@@ -868,7 +868,7 @@
             || stableKey(effect.Target || {}) !== stableKey({})) return null;
         const value = effect.Value;
         const outerGuard = effect.Conditions?.length > 0;
-        const conditionField = Object.hasOwn(value || {}, "Condition") ? "Condition" : "Conditions";
+        const conditionField = Object.prototype.hasOwnProperty.call(value || {}, "Condition") ? "Condition" : "Conditions";
         const targetID = outerGuard ? effect.Conditions[0]?.CheckID
           : conditionField === "Condition" ? value.Condition?.CheckID : value?.Conditions?.[0]?.CheckID;
         const condition = { CheckFun: "SkillID", CheckID: targetID };

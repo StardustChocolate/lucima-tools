@@ -111,6 +111,19 @@ class AboutUpdateUITests(unittest.TestCase):
         self.held_checks.clear()
         self.page.wait_for_function('!updateAboutChecking')
 
+    def test_android_baseline_check_has_no_download_counter(self):
+        self.state.update(available=True, latestVersion='1.3.4', installing=True,
+                          progress={'phase': 'checking-base', 'downloadedBytes': 0, 'totalBytes': 0})
+        self.page.evaluate('state => openUpdateDialog(state)', self.state)
+        expect(self.page.locator('#updateProgressLabel')).to_have_text('正在校验已安装的应用')
+        expect(self.page.locator('#updateProgressValue')).to_have_text('请稍候')
+        self.assertIsNone(self.page.locator('#updateProgressTrack').get_attribute('aria-valuenow'))
+        self.page.evaluate("""renderUpdateProgress({
+            phase:'downloading', downloadedBytes:1048576, totalBytes:2097152, percent:50
+        })""")
+        expect(self.page.locator('#updateProgressLabel')).to_have_text('正在下载更新')
+        expect(self.page.locator('#updateProgressValue')).to_contain_text('1.0 MB / 2.0 MB')
+
     def test_entry_always_checks_silently_and_manual_click_shows_toast(self):
         count = self.checks
         self.open_about()

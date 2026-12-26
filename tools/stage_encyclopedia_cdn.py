@@ -10,6 +10,7 @@ import shutil
 import uuid
 from pathlib import Path
 
+from encyclopedia_catalog import DEFAULT_ARK2_ROOT
 from stage_encyclopedia_resources import missing_skill_sources, resource_sources
 
 
@@ -128,7 +129,7 @@ def stage_cdn(ark2_root: Path, output: Path, version: str, *, source_gaps: Path 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ark2-root", type=Path, default=Path(r"E:\Project\ark2"))
+    parser.add_argument("--ark2-root", type=Path, default=DEFAULT_ARK2_ROOT)
     parser.add_argument("--output", type=Path, default=ROOT / "releases" / "encyclopedia")
     parser.add_argument("--version", required=True)
     parser.add_argument("--source-gaps", type=Path, help="Catalog-bound official missing skill image report")

@@ -15,6 +15,7 @@ function applyGachaJob(email, job) {
   if (previous && (Number(job.sequence || 0) < Number(previous.sequence || 0)
     || job.id === previous.id && Number(job.revision || 0) < Number(previous.revision || 0))) return;
   state.job = job;
+  taskLog.gacha(email, job);
   if (job.params) {
     const pool = state.data?.pools.find(entry => entry.id === job.params.poolId);
     for (const entry of state.data?.pools || []) {

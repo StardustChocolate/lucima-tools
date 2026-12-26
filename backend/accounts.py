@@ -15,6 +15,7 @@ from . import runtime_data as resources
 import random
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, time as datetime_time, timedelta, timezone
 from typing import Any, Callable
@@ -22,7 +23,8 @@ from typing import Any, Callable
 from . import chip_craft, config, game_clock
 from .summon_history import service as summon_history, new_sync as new_summon_history_sync
 from .maintenance import service as maintenance_service
-from .logutil import log as _log
+from .task_state import TaskState, account_task, task_step
+from .logutil import failure_message, log as _log, network_error_message
 from . import redeem_codes
 from .game_client import GameClient, GameError, GameMessage, TaskDeferred
 from .guild import (CAPTAIN_BUFF_STATUS_SYNC_MS, CaptainBuffStatusPending,
@@ -34,10 +36,12 @@ from .guild_quests import GuildWeeklyService, login_personal_week
 from .guild_store import GuildStoreService, store_options
 from .guild_captain_store import GuildCaptainStoreService, captain_store_options
 from .voting import catalog as voting_catalog
+from .secret_shop import ShopGuard, slot_key
 from .tasks import (
     TASKS, run_auto_tasks, run_toggle_tasks, next_claim_times,
     arena_next_times, arena_ready_time, arena_flag_status,
-    achievement_options, auto_mail_status, support_reward_status, TASK_RETRY_MS, SHOP_FREE_COOLDOWN_MS,
+    achievement_options, auto_mail_status, support_reward_status, secret_shop_has_stock,
+    TASK_RETRY_MS, SHOP_FREE_COOLDOWN_MS, secret_shop_records, shop_free_options,
 )
 
 # 调度参数。
@@ -100,6 +104,24 @@ def _next_action_ms(entry: dict):
     return deadline
 
 
+def new_shop_shelf(acc, shop):
+    """在账号锁内替换货架标识。免费刷新与钻石刷新共享秘密商店的货架。"""
+    key = uuid.uuid4().hex
+    vars(acc).setdefault("shop_shelves", {})[shop] = (acc.state_revision, key)
+    return key
+
+
+def sync_secret_shelf(acc, records, *, refreshed):
+    """仅补购道具时，原先等待手动选择的装备仍属同一架，保留购买按钮的有效性。"""
+    current = getattr(acc, "shop_shelves", {}).get("secret")
+    previous = acc.shop_shelf or []
+    unchanged = (not refreshed and current and current[0] == acc.state_revision
+                 and len(previous) == len(records)
+                 and all(slot_key(old, i) == slot_key(records[i], i) for i, old in enumerate(previous)))
+    acc.shop_shelf = records
+    return current[1] if unchanged else new_shop_shelf(acc, "secret")
+
+
 class Account:
     """一个已登录账号的全部运行时状态。"""
 
@@ -107,10 +129,15 @@ class Account:
         self.email = email
         self.client = client
         self.portal = portal
-        self.sale_batches = {}  # 本账号正在扫荡的各轮装备掉落，读写受 self.lock 保护
+        self.sale_batches = {}  # 由 equipment_sale 管理，实际收集与分解仍用账号锁
         self.shop_shelf: list | None = None
-        self.support_cache: dict = {}         # 活动关卡助战列表原始条目 cuid->entry
+        self.shop_guard = ShopGuard()
+        self.support_cache: dict = {}         # 随机推荐，刷新时替换
+        self.support_lookups: dict = {}       # 主动查过的名片，按 UID 保留本会话的单角色快照
+        self.support_directory: tuple[int, float, dict] | None = None  # 快照版本、缓存时间、正式好友
         self.lock = threading.Lock()          # 保护对 client 的并发访问
+        self.task_state = TaskState()
+        self.shop_shelves = {}  # 仅对这次登录中同一份货架开放购买
 
         # 存档中的开关选择优先于默认值。
         rec = config.load_accounts(email).get(email, {})
@@ -128,6 +155,8 @@ class Account:
 
         # 调度线程
         self._shop_free_last = 0.0
+        self._shop_checked_revision = 0
+        self._shop_options = self.params.get("shop_free")
         self._state_refresh_at = _next_daily_state_refresh()
         self.state_revision = 1
         self.summon_history_sync = new_summon_history_sync()
@@ -149,8 +178,8 @@ class Account:
         self._daily_achievement_enabled = bool(self.toggles.get('daily_achievement'))
         self._achievement_options = achievement_options(self.params.get("daily_achievement"))
         self._quest_check_pending = self._daily_achievement_enabled and any(self._achievement_options.values())
-        self._redeem_checked_revision = 0
-        self._redeem_pending = bool(self.toggles.get("redeem_code"))
+        self._redeem_checked_revision = -1
+        self._redeem_pending = False
         self.client.quest_update_callback = self._on_quest_updates
         self._stop = threading.Event()
         # 配置变更（开关/勾选）时置位，让调度线程立刻醒来重算档期并跑一轮，
@@ -207,7 +236,7 @@ class Account:
                 or self._maintenance_attempted == self._maintenance_epoch
                 or self._stop.is_set() or update_service.is_installing()):
             return False
-        with self.lock, resources.pin():
+        with account_task(self, "维护后重登"), resources.pin():
             with maintenance_service.lock:
                 if (maintenance_service.active or not self._maintenance_pending
                         or self._maintenance_attempted == self._maintenance_epoch
@@ -232,7 +261,7 @@ class Account:
                     self.client._mark_disconnected("maintenance")
                 self.state_sync_error = str(error)
                 self.push_log({"id": "maintenance_relogin", "name": "维护后重登", "ok": False,
-                               "detail": f"维护后重登失败：{error}；任务保持停止，请手动重登"}, "自动·")
+                               "detail": failure_message("维护后重登失败", error) + "；任务保持停止，请手动重登"}, "自动·")
                 return False
 
     def _snapshot_time_ms(self):
@@ -338,6 +367,7 @@ class Account:
     def stop_scheduler(self):
         with self._scheduler_lock:
             self._stop.set()
+            self.task_state.stop_stage_batches()
             self._wake.set()    # 把正在等待的线程叫醒，让它看到 _stop 并退出
 
     def _run_startup_tasks(self):
@@ -350,13 +380,11 @@ class Account:
 
         if should_stop():
             return
-        with self.lock, resources.pin():
+        with account_task(self, "登录任务"), resources.pin():
             with self._request_scope():
                 run_auto_tasks(self.client,
                                on_result=lambda result: self.push_log(result, "自动·"),
                                should_stop=should_stop)
-        if not should_stop():
-            redeem_codes.refresh_if_due(initial=True)
 
     def _enabled_ids(self) -> list[str]:
         # Guild rewards belong to the guild page and its entry flow.
@@ -506,7 +534,7 @@ class Account:
         if (delay is None or delay > 0 or self._stop.is_set()
                 or update_service.is_installing() or not self.client.is_connected()):
             return
-        with self.lock, self._request_scope(guild_entry=True):
+        with account_task(self, "佣兵团", "自动巡检"), self._request_scope(guild_entry=True):
             if not self.daily_state_current():
                 return
             delay = self._guild_due_delay()
@@ -517,11 +545,17 @@ class Account:
                 if self.guild_runtime.get("enteredRevision") != self.state_revision:
                     self.refresh_guild_locked(log_success=False)
                 else:
+                    task_step("领取奖励")
                     self._claim_guild_locked()
+                    task_step("自动捐献")
                     self._donate_guild_locked()
+                    task_step("团员援助")
                     self._aid_guild_locked()
+                    task_step("周任务")
                     self._weekly_guild_locked()
+                    task_step("团员商店")
                     self._store_guild_locked()
+                    task_step("团长商店")
                     self._store_captain_guild_locked()
             except TaskDeferred:
                 return
@@ -737,6 +771,9 @@ class Account:
             self._guild_revision += 1
 
     def _on_inventory_increase(self, identifiers):
+        if ('1' in identifiers and self.toggles.get("shop_free") and self.shop_guard.pending
+                and self._shop_shelf_pending()):
+            self._wake.set()
         if self.toggles.get('chip_craft') and '1' in identifiers:
             self._wake.set()
         if self.toggles.get('arena_npc') and '4' in identifiers:
@@ -951,12 +988,17 @@ class Account:
             claims["auto_claim_mail"] = self.mail_claim_status(now_ms, server_now_ms)
         if self.toggles.get("friend_support"):
             claims["friend_support"] = self.friend_support_status(now_ms, server_now_ms)
-        if (shop.get("nextMs") is None and self._shop_free_last
-                and not self._retry_at_ms("shop_free")):
-            shop["nextMs"] = int((self._shop_free_last + SHOP_FREE_MIN_GAP) * 1000)
+        if shop.get("nextMs") is None and self._shop_free_last:
+            shop["nextMs"] = self._shop_fallback_ms()
             shop["ready"] = now_ms >= shop["nextMs"]
+        if hold := self.shop_guard.view(self.client.account_state):
+            shop["hold"] = hold
+            if not self.toggles.get("shop_free") or not self._shop_shelf_pending():
+                shop.update(ready=False, waiting="有待购商品，已暂停刷新")
+            else:
+                shop["note"] = "正在检查待购商品"
         for task_id, entry in claims.items():
-            if task_id in {"auto_claim_mail", "friend_support"}:
+            if task_id in {"auto_claim_mail", "friend_support"} or (task_id == "shop_free" and entry.get("waiting")):
                 continue
             retry_at = self._retry_at_ms(task_id)
             if not retry_at or entry.get("blocked"):
@@ -988,6 +1030,30 @@ class Account:
 
     def _retry_at_ms(self, task_id: str) -> int:
         return int((self.task_runtime.get(task_id) or {}).get("retryAtMs") or 0)
+
+    def _shop_fallback_ms(self) -> int:
+        return int((self._shop_free_last + SHOP_FREE_MIN_GAP) * 1000) if self._shop_free_last else 0
+
+    def _shop_shelf_pending(self) -> bool:
+        """新登录和补够金币都能提前检查当前货架，不改变免费刷新时间。"""
+        if self._shop_checked_revision != self.state_revision:
+            return secret_shop_has_stock(self.client.account_state)
+        if not self.shop_guard.pending:
+            return False
+        wanted, scheme, mode = shop_free_options(self.params.get("shop_free"))
+        return self.shop_guard.auto_ready(self.client.account_state, wanted, mode == "auto" and bool(scheme))
+
+    def _sync_shop_login(self):
+        self.shop_shelf = None
+        self.shop_shelves.pop("secret", None)
+        self.shop_guard.reconcile(secret_shop_records(self.client.account_state), login=True)
+        self.task_runtime.pop("shop_free", None)
+
+    def _redeem_due_at(self) -> float | None:
+        """只检查新码表、首次开启或尚未完成的兑换，重试与码表同步各自计时。"""
+        if not self._redeem_pending and self._redeem_checked_revision == redeem_codes.revision():
+            return None
+        return (self.task_runtime.get("redeem_code") or {}).get("nextRetryAt") or 0
 
     def _on_quest_updates(self):
         self._quest_update_revision += 1
@@ -1037,9 +1103,7 @@ class Account:
     def _due_ids(self) -> list[str]:
         """本轮该跑的已开启任务，统一遵守失败退避。
 
-        shop_free 没有任务内部的到点判断（每次都真发 ResetRandomStore），所以闸门在这里。
-        以货架 LastResetTime + 1h1s 为准；缺少时间戳时也按 1 小时 1 秒兜底。
-        请求失败则按 5 分钟重试，并继续遵守已有的游戏冷却。
+        秘密商店登录时检查当前货架，免费刷新仍按 LastResetTime + 1h1s 排期。
         """
         now_ms = int(time.time() * 1000)
         claims = self.next_claims(now_ms)
@@ -1054,8 +1118,8 @@ class Account:
                     ids.append(tid)
                 continue
             if tid == "redeem_code":
-                retry_at = (self.task_runtime.get("redeem_code") or {}).get("nextRetryAt") or 0
-                if self._redeem_pending and time.time() >= retry_at:
+                retry_at = self._redeem_due_at()
+                if retry_at is not None and time.time() >= retry_at:
                     ids.append(tid)
                 continue
             if tid == 'daily_achievement':
@@ -1070,7 +1134,7 @@ class Account:
                     ids.append(tid)
                 continue
             if tid == "shop_free":
-                if not (claims.get(tid) or {}).get("ready"):
+                if not (claims.get(tid) or {}).get("ready") and not self._shop_shelf_pending():
                     continue
             if tid == "sf_tesseract":
                 entry = claims.get(tid) or {}
@@ -1091,7 +1155,7 @@ class Account:
         if (maintenance_service.active or self._maintenance_pending or self._stop.is_set()
                 or update_service.is_installing() or time.time() < self._state_refresh_at):
             return False
-        with self.lock, resources.pin():
+        with account_task(self, "每日重登"), resources.pin():
             # 手动刷新可能刚在等待锁期间完成；拿到锁后必须重新检查计划。
             now = time.time()
             if (maintenance_service.active or self._maintenance_pending
@@ -1108,13 +1172,15 @@ class Account:
                 _log.warning("账号 %s 刷新快照失败（沿用旧快照）: %s；下次重试=%s",
                              self.email, e, _scheduler_time(self._state_refresh_at))
                 self.push_log({"id": "state_refresh", "name": "每日重登", "ok": False,
-                               "detail": f"重登失败：{e}，沿用旧快照，"
-                                          f"自动任务等待重登，{TASK_RETRY_MS // 60_000} 分钟后重试"}, "自动·")
+                               "detail": failure_message("重登失败", e) + "，沿用旧快照，"
+                                         f"自动任务等待重登，{TASK_RETRY_MS // 60_000} 分钟后重试"}, "自动·")
                 return False
             # 成功取得当日快照后才排到下一个重置日；手动重登也会重排同一档期。
             self._sync_arena_after_login()
             self._state_refresh_at = _next_daily_state_refresh()
             self.state_revision += 1
+            self._sync_shop_login()
+            self.task_state.stop_stage_batches()
             self.state_synced_at = int(time.time() * 1000)
             self._note_guild_login()
             self._queue_meal_check()
@@ -1162,7 +1228,7 @@ class Account:
         delay = self._auto_relogin_delay()
         if delay is None or delay > 0 or self._stop.is_set() or update_service.is_installing():
             return False
-        with self.lock, resources.pin():
+        with account_task(self, "自动重登"), resources.pin():
             # A manual login, logout, or setting change may have happened while waiting.
             delay = self._auto_relogin_delay()
             if delay is None or delay > 0 or self._stop.is_set() or update_service.is_installing():
@@ -1183,7 +1249,7 @@ class Account:
                 self._auto_relogin_at = time.time() + int(cfg["delaySeconds"])
                 self.push_log({
                     "id": "auto_relogin", "name": "自动重登", "ok": False,
-                    "detail": f"重新登录失败：{error}，{cfg['delaySeconds']} 秒后重试",
+                    "detail": failure_message("重新登录失败", error) + f"，{cfg['delaySeconds']} 秒后重试",
                 }, "自动·")
                 return False
 
@@ -1202,7 +1268,7 @@ class Account:
             return []
         # 分步任务每完成一步就写入缓冲，前端不必等整批请求结束才看到日志。
         on_partial = lambda result: self.push_log(result, prefix)
-        with self.lock, resources.pin():
+        with account_task(self, "自动任务"), resources.pin():
             if self._stop.is_set() or not self.daily_state_current():
                 return []
             ids = [task_id for task_id in ids
@@ -1228,15 +1294,25 @@ class Account:
                     break
                 if task_id == 'chip_craft' and not self.toggles.get(task_id):
                     continue
+                runtime = self.task_runtime
+                if task_id == "shop_free":
+                    # 等锁时可能已关停、处理过这份快照，或手动刷新过货架。
+                    if not self.toggles.get(task_id):
+                        continue
+                    if not self._shop_shelf_pending() and not self.next_claims()[task_id]["ready"]:
+                        continue
+                    # 保护属于账号，跨重登核对，不能随普通失败退避一起清空。
+                    runtime = {task_id: {"fallbackNextMs": self._shop_fallback_ms(), "guard": self.shop_guard}}
                 if task_id == "auto_claim_mail" and (
                         not self.toggles.get(task_id) or not self.mail_claim_status()["ready"]):
                     continue
                 if task_id == "friend_support" and (
                         not self.toggles.get(task_id) or not self.friend_support_status()["ready"]):
                     continue
+                task_step(name=TASKS.get(task_id, {}).get("name", "自动任务"))
                 with self._request_scope(login_task=task_id in LOGIN_TASK_IDS):
                     results.extend(run_toggle_tasks(
-                        self.client, [task_id], self.params, self.task_runtime, on_partial=on_partial))
+                        self.client, [task_id], self.params, runtime, on_partial=on_partial))
             for result in results:
                 task_id = result.get("id")
                 if result.get("deferred"):
@@ -1254,30 +1330,36 @@ class Account:
                             self._quest_check_pending = True
                     else:
                         runtime_state.pop("retryAtMs", None)
-                    if task_id == "shop_free" and not failed:
-                        self._shop_free_last = time.time()
+                    if task_id == "shop_free":
+                        # 仅显示模式要按最终货架索引手动购买，货架本身不写进日志。
+                        shelf = result.pop("records", None)
+                        if isinstance(shelf, list):
+                            result["shelfId"] = sync_secret_shelf(
+                                self, shelf, refreshed=result.pop("refreshed", False))
+                            # 补读历史日志时，前端只展示本次登录的装备卡片。
+                            result["stateRevision"] = self.state_revision
+                        if failed:
+                            self.shop_shelves.pop("secret", None)
+                            if any(p.reason == "unknown" for p in self.shop_guard.pending):
+                                runtime_state.pop("retryAtMs", None)
+                                self._shop_checked_revision = self.state_revision
+                                result["detail"] += "，购买结果未确认，请重新登录核对"
+                        else:
+                            self._shop_checked_revision = self.state_revision
+                            if result.pop("refreshAttempted", False):
+                                self._shop_free_last = time.time()
                     continue
                 runtime_state = self.task_runtime.setdefault("redeem_code", {})
-                if not result.get("skipped"):
-                    if result.get("retryable") or not result.get("ok"):
-                        runtime_state["nextRetryAt"] = time.time() + TASK_RETRY_MS / 1000
-                        self._redeem_pending = True
-                    else:
-                        runtime_state.pop("nextRetryAt", None)
-                        self._redeem_checked_revision = redeem_codes.revision()
-                        self._redeem_pending = False
-                elif time.time() >= (runtime_state.get("nextRetryAt") or 0):
-                    self._redeem_checked_revision = redeem_codes.revision()
+                if result.get("retryable") or not result.get("ok"):
+                    runtime_state["nextRetryAt"] = time.time() + TASK_RETRY_MS / 1000
+                    self._redeem_pending = True
+                elif "checkedRevision" in result:
+                    # 只确认任务实际读取的版本。兑换期间同步到的新码仍需在下一轮处理。
+                    runtime_state.pop("nextRetryAt", None)
+                    self._redeem_checked_revision = result["checkedRevision"]
                     self._redeem_pending = False
-                config.save_account(self.email, toggles=self.toggles, params=self.params)
-        # 免费秘密商店的装备卡片需要沿用本轮货架，供"仅显示"模式下的手动购买使用。
-        # 货架只保存在账号运行态，不塞进日志/HTTP 返回，避免把整份购买记录重复传给前端。
-        for result in results:
-            if result.get("id") != "shop_free":
-                continue
-            shelf = result.pop("records", None)
-            if isinstance(shelf, list):
-                self.shop_shelf = shelf
+                if not result.get("skipped"):
+                    config.save_account(self.email, toggles=self.toggles, params=self.params)
         if log_to_buffer:
             for r in results:
                 # 只记"确实向服务器发了请求"的结果：到点未满/未到时间而跳过(skipped)的
@@ -1312,11 +1394,9 @@ class Account:
         用户拨开竞技场开关后再勾 NPC，勾选本身不触发执行；没有这个唤醒，就要等
         下一轮巡检才动，看起来像"隔了几分钟才有日志"。
         """
-        redeem_enabled = bool(self.toggles.get("redeem_code"))
-        if redeem_enabled and not self._redeem_pending:
-            self._redeem_pending = True
-        elif not redeem_enabled:
+        if not self.toggles.get("redeem_code"):
             self._redeem_pending = False
+            self._redeem_checked_revision = -1
         enabled = bool(self.toggles.get('daily_achievement'))
         options = achievement_options(self.params.get("daily_achievement"))
         if enabled and (not self._daily_achievement_enabled or options != self._achievement_options):
@@ -1335,6 +1415,10 @@ class Account:
         if auto_mail_enabled and not self._auto_mail_enabled:
             self._queue_mail_check()
         self._auto_mail_enabled = auto_mail_enabled
+        options = self.params.get("shop_free")
+        if not self.toggles.get("shop_free") or (self.shop_guard.pending and self._shop_options != options):
+            self._shop_checked_revision = 0
+        self._shop_options = options
         self._wake.set()
 
     def note_state_refreshed(self):
@@ -1346,6 +1430,8 @@ class Account:
         self._auto_relogin_at = None
         self._auto_relogin_transition_ms = None
         self.state_revision += 1
+        self._sync_shop_login()
+        self.task_state.stop_stage_batches()
         self.state_synced_at = int(time.time() * 1000)
         self._note_guild_login()
         self._queue_meal_check()
@@ -1401,11 +1487,6 @@ class Account:
         if any(tid in ids and (nc.get(tid) or {}).get("ready") for tid in ("auto_claim_mail", "friend_support")):
             from .updater import service as update_service
             return SCAN_MIN_GAP if update_service.is_installing() else 0.0
-        if "redeem_code" in ids:
-            runtime = self.task_runtime.get("redeem_code") or {}
-            retry_at = runtime.get("nextRetryAt") or 0
-            if self._redeem_pending and now >= retry_at:
-                return 0.0
         if ('daily_achievement' in ids and
                 any(achievement_options(self.params.get("daily_achievement")).values()) and
                 (self._quest_check_pending or
@@ -1413,7 +1494,7 @@ class Account:
                 now_ms >= self._retry_at_ms("daily_achievement")):
             return 0.0
         # 每日快照刷新是账号级调度事件，即使没有开启任何任务也必须参与唤醒计算。
-        cands: list[float] = [max(0.0, self._state_refresh_at - now), redeem_codes.next_refresh_delay()]
+        cands: list[float] = [max(0.0, self._state_refresh_at - now)]
         history_delay = summon_history.delay(self)
         if history_delay == 0:
             # Continue queued history immediately; the next turn still runs
@@ -1426,8 +1507,8 @@ class Account:
             cands.append(guild_delay)
         for tid in ids:
             if tid == "redeem_code":
-                if self._redeem_pending:
-                    retry_at = (self.task_runtime.get(tid) or {}).get("nextRetryAt") or 0
+                retry_at = self._redeem_due_at()
+                if retry_at is not None:
                     cands.append(max(0.0, retry_at - now))
                 continue
             if tid == "daily_achievement":
@@ -1448,10 +1529,14 @@ class Account:
                                  (self._retry_at_ms(tid) - now_ms) / 1000))
                 continue
             e = nc.get(tid) or {}
-            if tid in {"auto_claim_mail", "friend_support"} and e.get("waiting"):
+            if tid in {"auto_claim_mail", "friend_support", "shop_free"} and e.get("waiting"):
                 continue
             if e.get("blocked"):
                 continue                      # 条件不满足（如幻境层数不够）：不排期
+            if tid == "shop_free" and self._shop_shelf_pending():
+                # 当前货架购买失败可先重试，无需等下一次免费刷新。
+                cands.append(max(0.0, (self._retry_at_ms(tid) - now_ms) / 1000))
+                continue
             if e.get("retrying"):
                 cands.append(max(0.0, (e["nextMs"] - now_ms) / 1000))
                 continue
@@ -1546,6 +1631,9 @@ class Account:
             entry = claim_times.get(task_id)
             if not isinstance(entry, dict) or entry.get("blocked") or entry.get("waiting"):
                 continue
+            if task_id == "shop_free" and self._shop_shelf_pending():
+                candidates.append(max(now, self._retry_at_ms(task_id)))
+                continue
             if entry.get("retrying"):
                 candidates.append(max(now, int(entry["nextMs"])))
                 continue
@@ -1636,11 +1724,8 @@ class Account:
                     continue
                 self._auto_relogin_if_due()
                 self._refresh_state_if_due()
-                redeem_codes.refresh_if_due()
                 if self._stop.is_set():
                     break
-                if redeem_codes.revision() > self._redeem_checked_revision:
-                    self._redeem_pending = bool(self.toggles.get("redeem_code"))
                 # 登录任务 → 佣兵团查询/报到/自动任务 → 其余自动任务。
                 prefix = "登录·" if first_pass else "巡检·"
                 self.run_due(prefix, login_only=True)
@@ -1648,6 +1733,8 @@ class Account:
                 if not self._startup_done and not self.automation_wait_reason():
                     self._startup_done = True
                     self._run_startup_tasks()
+                if self._stop.is_set():
+                    break
                 self.run_due(prefix, login_only=False)
                 # History is optional work: one query after all normal tasks,
                 # releasing the account between pools so other work can proceed.
@@ -1655,7 +1742,7 @@ class Account:
             except Exception as e:
                 _log.exception("账号 %s 后台巡检异常: %s", self.email, e)
                 self.push_log({"id": "automation", "name": "自动任务", "ok": False,
-                               "detail": str(e)}, "自动·")
+                               "detail": network_error_message(e, "巡检失败") or str(e)}, "自动·")
             first_pass = False
             if self._stop.is_set():
                 break
@@ -1686,7 +1773,7 @@ class Account:
         self.stop_scheduler()
         maintenance_service.unwatch(self)
         try:
-            with self.lock, resources.pin():
+            with account_task(self, "账号下线"), resources.pin():
                 self.client.close()
         except Exception:
             pass

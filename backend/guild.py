@@ -12,6 +12,7 @@ import time
 from . import game_clock
 from .game_client import GameClient, GameError, GameMessage
 from .game_data import activity_open, public_int
+from .logutil import network_error_message
 
 GUILD_ROUTES = (
     ("guild", "GuildHandler.QueryGuildDataForSync"),
@@ -130,7 +131,7 @@ def positive_int(value, label, maximum):
 
 
 def describe_error(error):
-    message = str(error)
+    message = network_error_message(error, "请求失败") or str(error)
     if isinstance(error, GameMessage):
         if message == "OverCount":
             return "已达到游戏服务器允许的次数或数量上限（OverCount）。"

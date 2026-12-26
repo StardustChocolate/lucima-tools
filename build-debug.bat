@@ -13,8 +13,9 @@ if "%TARGET%"=="" set "TARGET=all"
 if /i "%TARGET%"=="win"     goto do_win
 if /i "%TARGET%"=="windows" goto do_win
 if /i "%TARGET%"=="android" goto do_android
+if /i "%TARGET%"=="ios"     goto do_ios
 if /i "%TARGET%"=="all"     goto do_all
-echo Unknown target "%TARGET%". Use: win / android / all
+echo Unknown target "%TARGET%". Use: win / android / ios / all
 pause
 exit /b 1
 
@@ -22,6 +23,8 @@ exit /b 1
 call :win
 if errorlevel 1 goto failed
 call :android
+if errorlevel 1 goto failed
+call :ios
 if errorlevel 1 goto failed
 call :package_all
 if errorlevel 1 goto failed
@@ -41,11 +44,23 @@ call :package_android
 if errorlevel 1 goto failed
 goto summary
 
+:do_ios
+call :ios
+if errorlevel 1 goto failed
+call :package_ios
+if errorlevel 1 goto failed
+goto summary
+
+:ios
+echo.
+echo === [iOS] Building unsigned IPA for user signing ===
+python -B -X utf8 ios\build_client.py --debug
+exit /b %errorlevel%
+
 :win
 echo.
 echo === [Windows] Building debug package ===
-taskkill /F /IM LucimaTools.exe >nul 2>&1
-if exist "build\windows\dist\LucimaTools" rmdir /s /q "build\windows\dist\LucimaTools"
+REM PyInstaller --noconfirm replaces its own output. Do not stop a running client.
 python -m PyInstaller desktop\LucimaTools.spec --noconfirm --clean --distpath build\windows\dist --workpath build\windows\work
 exit /b %errorlevel%
 
@@ -61,7 +76,7 @@ popd
 exit /b %GRADLE_RESULT%
 
 :package_all
-python tools\package_debug.py --clean --windows-dir build\windows\dist\LucimaTools --android-apk android\app\build\outputs\apk\debug\app-debug.apk
+python tools\package_debug.py --clean --windows-dir build\windows\dist\LucimaTools --android-apk android\app\build\outputs\apk\debug\app-debug.apk --ios-ipa build\ios\debug\LucimaTools.ipa
 exit /b %errorlevel%
 
 :package_win
@@ -70,6 +85,10 @@ exit /b %errorlevel%
 
 :package_android
 python tools\package_debug.py --android-apk android\app\build\outputs\apk\debug\app-debug.apk
+exit /b %errorlevel%
+
+:package_ios
+python tools\package_debug.py --ios-ipa build\ios\debug\LucimaTools.ipa
 exit /b %errorlevel%
 
 :summary

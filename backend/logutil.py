@@ -7,6 +7,7 @@
 数据目录：
 - 桌面：exe 同级（ARK_DATA_DIR，desktop/run.py 设置）
 - Android：app 私有目录 filesDir（android_entry.start 设置）
+- iOS：应用私有的 Library/Application Support/LucimaTools（ios_entry.start 设置）
 """
 from __future__ import annotations
 
@@ -16,6 +17,8 @@ import platform as host_platform
 import queue
 import re
 import shutil
+import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -24,6 +27,13 @@ from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
+
+import httpx
+
+try:
+    from websockets.exceptions import ConnectionClosedError
+except ImportError:  # 缺少房间战依赖时，其他任务仍然可以运行。
+    ConnectionClosedError = None
 
 from . import config
 
@@ -87,6 +97,36 @@ def format_payload(value: Any) -> str:
         return json.dumps(safe, ensure_ascii=False, separators=(",", ":"))
     return str(safe)
 
+
+def request_error_text(error: Exception) -> str:
+    """保留请求错误原文，沿用协议日志的凭证脱敏规则。"""
+    # 代理异常可能把用户名和密码带在 URL 中。
+    return re.sub(r"(://)[^/\s?#@]+@", r"\1[REDACTED]@", format_payload(str(error)))
+
+
+_NETWORK_ERRORS = (
+    httpx.NetworkError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout,
+    httpx.ProxyError, httpx.RemoteProtocolError, ConnectionError, socket.gaierror, ssl.SSLError,
+)
+
+
+def network_error_message(error: Exception, summary: str = "") -> str | None:
+    """仅为连接或传输异常添加用户提示。HTTP 状态、连接池等待和游戏消息另行处理。"""
+    # 未收到关闭帧才按断线提示，保留服务端主动关闭时给出的具体原因。
+    lost_room = (ConnectionClosedError is not None and isinstance(error, ConnectionClosedError)
+                 and error.rcvd is None)
+    if not lost_room and not isinstance(error, _NETWORK_ERRORS):
+        return None
+    detail = request_error_text(error)
+    if not detail.strip():
+        detail = type(error).__name__
+    return (f"{summary}，" if summary else "") + f"网络连接异常：{detail}"
+
+
+def failure_message(summary: str, error: Exception) -> str:
+    return network_error_message(error, summary) or f"{summary}：{error}"
+
+
 class _ConsoleHandler(logging.Handler):
     """Mirror logs without letting a paused terminal block application threads."""
 
@@ -148,7 +188,7 @@ def setup() -> logging.Logger:
     except Exception:
         pass  # 日志目录不可写时不影响主流程
     # 源码运行时也往 stderr 打一份（冻结后无控制台，写文件为主）
-    if not getattr(sys, "frozen", False) and sys.stderr is not None:
+    if config.PLATFORM != "ios" and not getattr(sys, "frozen", False) and sys.stderr is not None:
         sh = _ConsoleHandler(sys.stderr) if config.TEST_SERVER else logging.StreamHandler(sys.stderr)
         sh.setFormatter(logging.Formatter("[%(levelname)s] %(message)s"))
         logger.addHandler(sh)
@@ -160,6 +200,13 @@ def setup() -> logging.Logger:
 
 
 log = logging.getLogger("lucima")
+
+
+def collect_ios_events() -> None:
+    """Drain timestamped native events, including a just-completed background interval."""
+    import _lucima_ios
+    for line in _lucima_ios.sample().splitlines():
+        log.info("[iOS] %s", line)
 
 
 def _copy_retained_logs(output):
@@ -235,6 +282,11 @@ def write_developer_log_archive(destination, entry_name, header):
 
 
 def save_developer_logs() -> Path:
+    if config.PLATFORM == "ios":
+        try:
+            collect_ios_events()
+        except Exception:
+            log.exception("读取 iOS 后台状态失败")
     directory = config.get_download_directory()
     directory.mkdir(parents=True, exist_ok=True)
     base = directory / developer_log_filename()

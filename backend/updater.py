@@ -14,49 +14,29 @@ import time
 import uuid
 import zipfile
 from pathlib import Path
-from urllib.parse import urlparse, urlsplit, urlunsplit
+from urllib.parse import urlparse
 
 import httpx
 
 from . import config
 from .logutil import setup as _setup_log
+from .update_endpoint import check_download_origin, load_manifest_url, manifest_origin
 from .update_security import UpdateSignatureError, verify_manifest_envelope
-from .update_delta import ANDROID_FORMAT, WINDOWS_FORMAT, DeltaError, apply_android, apply_windows
+from .update_delta import (
+    ANDROID_FORMAT, WINDOWS_FORMAT, DeltaError, apply_android_from_stream, apply_windows,
+    select_android_delta,
+)
 
 
 log = _setup_log()
-
-def _load_manifest_url() -> str:
-    """Load the update endpoint from local build/runtime configuration only."""
-    configured = os.environ.get("LUCIMA_UPDATE_URL", "").strip()
-    if configured:
-        return configured
-    asset_root = os.environ.get("ARK_ASSET_ROOT", "").strip()
-    candidates = []
-    if asset_root:
-        candidates.append(Path(asset_root) / "update-endpoint.json")
-    candidates.extend((
-        Path(__file__).resolve().parent / "update-endpoint.json",
-        Path(__file__).resolve().parent.parent / "update-endpoint.json",
-    ))
-    for path in candidates:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            endpoint = str(data.get("manifestUrl") or "").strip()
-            if endpoint:
-                return endpoint
-        except (OSError, ValueError, AttributeError):
-            continue
-    return ""
-
-
-MANIFEST_URL = _load_manifest_url()
+MANIFEST_URL = load_manifest_url()
 # Check for published updates about once per hour while the app is running.
 CHECK_INTERVAL = 60 * 60
 CHECK_JITTER = 15 * 60
 RETRY_INTERVAL = 30 * 60
 MAX_ARTIFACT_SIZE = 1024 * 1024 * 1024
 MAX_EXTRACTED_SIZE = 2 * 1024 * 1024 * 1024
+RELEASE_FORMATS = {"windows": "windows-portable-zip", "android": "android-apk", "ios": "ios-ipa"}
 _VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -86,9 +66,17 @@ def _newer(left: str, right: str) -> bool:
 
 def _http_client(read_timeout: float = 30.0) -> httpx.Client:
     proxy = config.get_proxy() or None
+    origin = manifest_origin(MANIFEST_URL)
+
+    def check_request(request: httpx.Request) -> None:
+        # HTTPX runs the hook before each request, including redirect hops.
+        if not str(request.url).startswith(origin + "/"):
+            raise UpdateError("更新请求不能切换服务器")
+
     return httpx.Client(
         proxy=proxy,
         follow_redirects=True,
+        event_hooks={"request": [check_request]},
         timeout=httpx.Timeout(15.0, connect=15.0, read=read_timeout, write=30.0),
     )
 
@@ -136,6 +124,9 @@ def _validate_artifact(value: object, platform: str, *, delta: bool = False) -> 
             normalized.update(baseSize=value["baseSize"], baseSha256=value["baseSha256"])
     else:
         deltas = value.get("deltas", [])
+        if platform.lower() == "ios" and (normalized["format"] != RELEASE_FORMATS["ios"]
+                                           or not filename.endswith(".ipa") or deltas):
+            raise UpdateError("iOS 只支持完整 IPA 安装包")
         if not isinstance(deltas, list) or len(deltas) > 8 or any(not isinstance(x, dict) for x in deltas):
             raise UpdateError("增量更新列表无效")
         normalized["deltas"] = [_validate_artifact(x, platform, delta=True) for x in deltas]
@@ -264,7 +255,13 @@ class UpdateService:
         normalized_platforms = {
             "windows": _validate_artifact(platforms.get("windows"), "Windows"),
             "android": _validate_artifact(platforms.get("android"), "Android"),
+            "ios": _validate_artifact(platforms.get("ios"), "iOS"),
         }
+        if MANIFEST_URL:
+            try:
+                check_download_origin(normalized_platforms, manifest_origin(MANIFEST_URL))
+            except ValueError as exc:
+                raise UpdateError(str(exc)) from exc
         notes = payload.get("notes") or []
         if not isinstance(notes, list) or any(not isinstance(note, str) for note in notes):
             raise UpdateError("更新说明格式无效")
@@ -336,11 +333,9 @@ class UpdateService:
         return self.status()
 
     def manifest_url(self) -> str:
-        parts = urlsplit(MANIFEST_URL)
-        if self._channel == "stable":
+        if not MANIFEST_URL or self._channel == "stable":
             return MANIFEST_URL
-        path = parts.path.rsplit("/", 1)[0] + "/preview.json"
-        return urlunsplit(parts._replace(path=path, fragment=""))
+        return manifest_origin(MANIFEST_URL) + "/releases/preview.json"
 
     def set_channel(self, channel: str) -> dict:
         if channel not in {"stable", "preview"}:
@@ -375,9 +370,9 @@ class UpdateService:
         available = bool(latest and _newer(latest, current))
         forced = bool(minimum and _newer(minimum, current))
         ignored_version = config.get_ignored_update_version()
-        platform = "android" if config.PLATFORM == "android" else "windows"
+        platform = config.PLATFORM
         artifact = (payload.get("platforms") or {}).get(platform)
-        install_supported = config.PLATFORM == "android" or bool(getattr(sys, "frozen", False))
+        install_supported = platform == "android" or (platform == "windows" and bool(getattr(sys, "frozen", False)))
         return {
             "checked": self._payload is not None,
             # Source-based start.bat runs without a published update manifest.
@@ -399,6 +394,7 @@ class UpdateService:
                 if progress_total else 0,
             },
             "installSupported": install_supported,
+            "manualDownload": platform == "ios",
             "currentVersion": current,
             "latestVersion": latest,
             "minSupportedVersion": minimum,
@@ -422,7 +418,9 @@ class UpdateService:
 
     def is_installing(self) -> bool:
         with self._lock:
-            return self._installing
+            # iOS only exports the IPA. Do not pause unrelated requests while
+            # downloading it. The install lock still prevents a second download.
+            return self._installing and config.PLATFORM != "ios"
 
     def _download(self, artifact: dict, version: str) -> Path:
         update_dir = config.data_dir() / "updates" / "downloads"
@@ -499,7 +497,6 @@ class UpdateService:
         updates.mkdir(parents=True, exist_ok=True)
         token = uuid.uuid4().hex
         helper = updates / f"apply-{version}-{token}.ps1"
-        success = updates / f"launch-success-{token}.flag"
         pending = updates / "pending-launch.json"
         pending.write_text(json.dumps({"token": token}), encoding="utf-8")
         helper.write_text(_WINDOWS_HELPER, encoding="utf-8-sig")
@@ -544,15 +541,25 @@ class UpdateService:
                 artifact = ((self._payload or {}).get("platforms") or {}).get(state["platform"])
             if not state["available"]:
                 raise UpdateError("当前没有可安装的更新")
-            if not state["installSupported"]:
+            if not state["installSupported"] and not state["manualDownload"]:
                 raise UpdateError("当前运行方式不支持自动覆盖更新")
             platform = state["platform"]
             if artifact is None:
                 raise UpdateError("服务器尚未提供当前平台的安装包")
-            expected_format = "android-apk" if platform == "android" else "windows-portable-zip"
-            if artifact["format"] != expected_format:
+            if artifact["format"] != RELEASE_FORMATS.get(platform):
                 raise UpdateError("当前平台的更新包格式不受支持")
             version = str(state["latestVersion"])
+            if platform == "ios":
+                # The user signs a complete, verified IPA outside this app.
+                # Keep the current process and all running accounts alive.
+                package = self._download(artifact, version)
+                directory = config.default_download_directory()
+                directory.mkdir(parents=True, exist_ok=True)
+                destination = directory / package.name
+                if destination.exists():
+                    destination = directory / f"{package.stem}-{uuid.uuid4().hex[:8]}.ipa"
+                package.replace(destination)
+                return {"ok": True, "platform": "ios", "version": version, "fileName": destination.name}
             prepared, is_stage = self._prepare_update(artifact, version, platform)
             if is_stage:
                 prepared_stage = prepared
@@ -588,19 +595,28 @@ class UpdateService:
         options = [x for x in artifact.get("deltas", []) if x["fromVersion"] == config.APP_VERSION
                    and x["format"] == kind and x["size"] < artifact["size"]]
         if options:
-            delta = min(options, key=lambda x: x["size"])
+            options.sort(key=lambda x: x["size"])
             patch = None
             output = None
             try:
-                patch = self._download(delta, version)
-                self._set_progress("applying-delta", downloaded=0, total=0)
                 if platform == "android":
-                    output = patch.parent / f".{uuid.uuid4().hex}.apk.part"
-                    base = Path(os.environ.get("ARK_ANDROID_APK_PATH") or "missing-installed.apk")
-                    apply_android(patch, base, output, artifact, delta)
+                    self._set_progress("checking-base", downloaded=0, total=0)
+                    apk_path = os.environ.get("ARK_ANDROID_APK_PATH")
+                    if not apk_path:
+                        raise DeltaError("无法获取已安装的 APK 路径")
+                    # Keep the verified file open so a path replacement during the
+                    # download cannot switch the baseline or force a second hash.
+                    with Path(apk_path).open("rb") as base:
+                        delta = select_android_delta(base, options)
+                        patch = self._download(delta, version)
+                        self._set_progress("applying-delta", downloaded=0, total=0)
+                        output = patch.parent / f".{uuid.uuid4().hex}.apk.part"
+                        apply_android_from_stream(patch, base, output, artifact, delta)
                     final = patch.parent / artifact["fileName"]
                     os.replace(output, final)
                     return final, False
+                patch = self._download(options[0], version)
+                self._set_progress("applying-delta", downloaded=0, total=0)
                 output = config.data_dir() / "updates" / "staging" / f"{version}-{uuid.uuid4().hex}"
                 apply_windows(patch, Path(sys.executable).resolve().parent, output, version)
                 return output, True

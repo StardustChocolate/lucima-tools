@@ -17,6 +17,7 @@ from .game_client import GameError
 from .game_data import activity_window
 from .summon_rating import combined_percentile
 from .logutil import log
+from .task_state import account_task, task_step
 
 CATEGORIES = {'normal': '常规招募', 'up': 'UP 招募', 'mystic': '神秘招募', 'galaxy': '银河招募'}
 PAGE_SIZE = 20
@@ -558,9 +559,9 @@ class HistoryService:
                 or updater.is_installing() or not acc.client.is_connected() or not acc.daily_state_current()
                 or gacha.manager.status(acc).get('running')):
             return
-        if not acc.lock.acquire(blocking=False):
-            return
-        try:
+        with account_task(acc, "同步抽卡记录", blocking=False) as acquired:
+            if not acquired:
+                return
             with self.lock:
                 sync = self._state(acc)
                 if sync['phase'] not in {'pending', 'syncing'}:
@@ -577,6 +578,7 @@ class HistoryService:
                     sync['phase'] = 'syncing'
                     if sync['queue']:
                         pool = sync['queue'][0]
+                        task_step(f'第 {sync["done"] + 1}/{sync["total"]} 个卡池')
                         mystic = pool['id'] == 'MysticSummon'
                         route = 'SummonLogHandler.' + ('QueryMysticSummonLogs' if mystic else 'QuerySummonLogs')
                         payload = {} if mystic else {'CommodityStaticID': pool['id']}
@@ -594,8 +596,6 @@ class HistoryService:
                 log.warning('[summon-history] sync stopped: %s', error)
             finally:
                 self._changed(acc)
-        finally:
-            acc.lock.release()
 
     @resources.pinned
     def snapshot(self, acc, category='normal', kind='role', page=1, *,

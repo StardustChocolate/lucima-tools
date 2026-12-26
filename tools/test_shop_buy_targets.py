@@ -66,10 +66,13 @@ class ShopPurchaseTests(unittest.TestCase):
     def test_diamond_shop_buys_only_selected_slots(self):
         client = ShopClient()
         self.assertTrue(shop_reset(client, True, ["EC21", "EC51"])["ok"])
-        self.assertEqual(client.purchases, ["EC21", "EC51"])
+        # 当前货架先补购，再购买新货架相同的两个目标。
+        self.assertEqual(client.purchases, ["EC21", "EC51"] * 2)
 
 
-class ShopBuyTargetsUITests(unittest.TestCase):
+class ShopUIFixture(unittest.TestCase):
+    manual_tasks = [DIAMOND]
+
     @classmethod
     def setUpClass(cls):
         cls.playwright = sync_playwright().start()
@@ -113,13 +116,15 @@ class ShopBuyTargetsUITests(unittest.TestCase):
             responses = {
                 "/api/accounts": {"accounts": []}, "/api/preferences": {"settings": {}},
                 "/api/config": {"platform": "windows", "version": "test"},
-                "/api/tasks": {"toggle": [FREE], "manual": [DIAMOND], "buyTargets": BUY_TARGETS},
+                "/api/tasks": {"toggle": [FREE], "manual": self.manual_tasks, "buyTargets": BUY_TARGETS},
                 "/api/update/status": {"testServer": True, "available": False},
                 "/api/update/check": {"testServer": True, "available": False},
                 "/api/resources/status": {"phase": "ready"},
                 "/api/logs/auto": {"entries": [], "logSeq": 0},
                 "/api/toggles": {"ok": True},
                 "/api/shop/reset": {"ok": True, "bought": {}, "legendaryMatches": []},
+                "/api/diagnostics/shop": {"ok": True},
+                "/api/tasks/cancel-wait": {"ok": True},
                 "/api/status": {"status": {}, "nextClaims": {}},
             }
             if path not in responses:
@@ -135,6 +140,8 @@ class ShopBuyTargetsUITests(unittest.TestCase):
             return
         route.fulfill(body=file.read_bytes(), content_type=mimetypes.guess_type(file.name)[0] or "application/octet-stream")
 
+
+class ShopBuyTargetsUITests(ShopUIFixture):
     def open_free(self):
         root = self.page.locator("#auto-shop_free")
         root.locator(".shop-free-toggle").click()
@@ -144,6 +151,44 @@ class ShopBuyTargetsUITests(unittest.TestCase):
     @staticmethod
     def part(root, sid):
         return root.locator(f'label:has(> input[data-shop-part="{sid}"])')
+
+    def test_enabling_free_shop_only_syncs_preferences_and_wakes_scheduler(self):
+        self.page.evaluate("""ACCOUNTS.first.params = {shop_free: {
+            wanted: ["EC21"], equipmentEnabled: false, equipmentMode: "auto"
+        }}; renderAutoPanel(TOGGLE_TASKS)""")
+        with self.page.expect_response("**/api/toggles"):
+            self.page.locator("#auto-shop_free .auto-head .switch-wrap").click()
+        saved = [body for path, body in self.requests if path == "/api/toggles"]
+        self.assertEqual(len(saved), 1)
+        self.assertTrue(saved[0]["toggles"]["shop_free"])
+        self.assertEqual(saved[0]["params"]["shop_free"]["wanted"], ["EC21"])
+        self.assertFalse(saved[0]["params"]["shop_free"]["equipmentEnabled"])
+        self.assertNotIn("/api/tasks/auto", [path for path, _ in self.requests])
+
+    def test_free_shop_syncs_only_its_own_scheme_and_uses_the_original_account(self):
+        with self.page.expect_response("**/api/toggles"):
+            self.page.evaluate("setShopFreeEquipCfg({equipmentEnabled:true, equipmentSchemeId:'plan-secret-shop'})")
+        self.page.evaluate("""() => {
+            setShopFreeEquipCfg({equipmentSchemeId:'plan-secret-shop'});
+            EQUIP_FILTER_SCHEMES_DATA[1].name = '与商店无关';
+            saveEquipmentFilterSchemes();
+        }""")
+        self.assertIsNone(self.page.evaluate("ACCOUNTS.first.shopFreeSchemeSyncTimer"))
+        self.assertEqual(sum(path == "/api/toggles" for path, _ in self.requests), 1)
+        with self.page.expect_response("**/api/toggles"):
+            self.page.evaluate("""() => {
+                const rule = EQUIP_FILTER_SCHEMES_DATA[0].slots.weapon[0];
+                rule.minScore = 39;
+                saveEquipmentFilterSchemes();
+                rule.minScore = 42;
+                saveEquipmentFilterSchemes();
+                activeAccount = 'second';
+            }""")
+        saved = [body for path, body in self.requests if path == "/api/toggles"]
+        self.assertEqual([body["account"] for body in saved], ["first", "first"])
+        scheme = saved[-1]["params"]["shop_free"]["equipmentScheme"]
+        self.assertEqual(scheme["slots"]["weapon"][0]["minScore"], 42)
+        self.assertNotIn("shop_free", self.page.evaluate("activeAcc().params"))
 
     def test_free_slot_selection_survives_other_changes_and_is_sent_exactly(self):
         root = self.open_free()
@@ -214,7 +259,7 @@ class ShopBuyTargetsUITests(unittest.TestCase):
         self.assertEqual(root.locator("[data-shop-part]:checked").count(), 2)
         self.assertEqual(self.page.evaluate("shopWantedIds()"), ["5", "EC11", "EC51"])
         root.locator(".shop-start").click()
-        self.page.wait_for_function("!shopRunning.first")
+        self.page.wait_for_function("!ACCOUNTS.first.shopRuns.shop_diamond.running")
         purchases = [body for path, body in self.requests if path == "/api/shop/reset"]
         self.assertEqual(len(purchases), 1)
         self.assertEqual(purchases[0]["autoBuy"], ["5", "EC11", "EC51"])

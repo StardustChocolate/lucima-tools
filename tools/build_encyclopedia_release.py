@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from build_cloud_encyclopedia import build as build_cloud
 from build_encyclopedia import build_bundle
+from encyclopedia_catalog import DEFAULT_ARK2_ROOT
 from encyclopedia_release import PLAN_NAME, collect_release, read, save_plan
 from stage_encyclopedia_cdn import VERSION, atomic_write, json_bytes, stage_cdn
 
@@ -106,7 +107,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", help="New resource version; independent of the application version")
     parser.add_argument("--collection", choices=("characters", "bonds"), default="characters")
-    parser.add_argument("--ark2-root", type=Path, default=ROOT.parent / "ark2")
+    parser.add_argument("--ark2-root", type=Path, default=DEFAULT_ARK2_ROOT)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--work-dir", type=Path, default=DEFAULT_WORK)
     parser.add_argument("--cards", action="store_true", help="Also build and publish the full finished-card collection")

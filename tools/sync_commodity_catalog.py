@@ -52,6 +52,11 @@ def read_catalog(source: Path) -> dict[str, dict]:
                     "resetType": reset_type or None,
                     "limit": _limit_count(row.get("LimitCount") or "", commodity_id),
                 }
+                if entry["store"] == "SecretShop":
+                    price = (row.get("Price") or "").strip()
+                    if not price.isdigit() or not row.get("PriceItemID"):
+                        raise RuntimeError(f"invalid secret shop price for commodity {commodity_id}")
+                    entry.update(price=int(price), currency=row["PriceItemID"])
                 previous = catalog.get(commodity_id)
                 if previous is not None and previous != entry:
                     raise RuntimeError(f"conflicting duplicate commodity ID: {commodity_id}")

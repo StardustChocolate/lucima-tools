@@ -309,6 +309,16 @@ def build_game_config(tables: dict) -> dict:
     }}
 
 
+def summon_localization(source: Path, commodities: list[dict], localization: dict) -> dict:
+    """Use official CHT for missing pool titles without modifying the CHS table."""
+    missing = {row["Name"] for row in commodities
+               if row.get("Store") == "Summon" and row.get("Name") and not localization.get(row["Name"])}
+    if not missing:
+        return localization
+    fallback = read_object(source / "文本/本地化/loc_CHT.json", optional=True)
+    return {**localization, **{key: fallback[key] for key in missing if fallback.get(key)}}
+
+
 def build_metadata(source: Path, *, previous_root: Path = ROOT, data_root: Path | None = None,
                    source_version: str | None = None) -> tuple[dict[Path, dict], dict]:
     source, previous_root = source.resolve(), previous_root.resolve()
@@ -385,7 +395,7 @@ def build_metadata(source: Path, *, previous_root: Path = ROOT, data_root: Path 
         names = {sid: localization.get(row.get('Name'), sid) for sid, row in items.items()}
         stars = build_stars(battle['tables'])
         outputs[GAME_CONFIG_PATH]['gacha'] = build_gacha_catalog(
-            commodities, activities, drops, names, stars, localization,
+            commodities, activities, drops, names, stars, summon_localization(source, commodities, localization),
             catalog,
             items=items.values(), role_rows=roles.values(), stores=shops,
             server_statuses=list(load_table(source, 'ServerStatus', ('ID', 'Type', 'Value', 'ConditionValue')).values()))

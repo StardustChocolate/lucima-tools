@@ -2,7 +2,7 @@
 
 Run with Python and Playwright's installed Chromium:
     python tools/build_encyclopedia_palette.py
-    python tools/build_encyclopedia_palette.py --source E:/Project/ark2/out/角色图鉴样板/styles.css
+    python tools/build_encyclopedia_palette.py --source ../ark2/out/角色图鉴样板/styles.css
 
 The authored expressions are retained here after the application CSS migrates
 to fixed colors. --source can read a future Ark2 stylesheet instead. No browser
